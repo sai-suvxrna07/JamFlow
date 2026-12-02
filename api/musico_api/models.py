@@ -116,6 +116,11 @@ class Project(Base):
         cascade="all, delete-orphan",
         order_by="MixerInsert.insert_index",
     )
+    automation_clips: Mapped[list["AutomationClip"]] = relationship(
+        back_populates="project",
+        cascade="all, delete-orphan",
+        order_by="AutomationClip.created_at",
+    )
 
 
 class Track(Base):
@@ -663,6 +668,7 @@ class PlaylistItem(Base):
     )
     automation_clip_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
+        ForeignKey("automation_clips.id", ondelete="CASCADE"),
         nullable=True,
     )
     storage_path: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -712,6 +718,56 @@ class MixerInsert(Base):
     )
 
     project: Mapped[Project] = relationship(back_populates="mixer_inserts")
+
+
+class AutomationClip(Base):
+    __tablename__ = "automation_clips"
+    __table_args__ = (
+        CheckConstraint(
+            "target_type IN ('mixer_insert', 'fx_slot', 'channel', 'master')",
+            name="ck_automation_clips_target_type",
+        ),
+        CheckConstraint(
+            "max_val > min_val",
+            name="ck_automation_clips_value_bounds",
+        ),
+        Index("ix_automation_clips_project_id", "project_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    target_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    target_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    param_path: Mapped[str] = mapped_column(String(64), nullable=False)
+    min_val: Mapped[float] = mapped_column(Float, nullable=False, default=0.0, server_default="0.0")
+    max_val: Mapped[float] = mapped_column(Float, nullable=False, default=1.0, server_default="1.0")
+    color: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="#fb7185", server_default="'#fb7185'"
+    )
+    points_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    project: Mapped[Project] = relationship(back_populates="automation_clips")
 
 
 class AiGeneration(Base):

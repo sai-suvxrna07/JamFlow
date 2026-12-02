@@ -404,6 +404,7 @@ class DawSaveRequest(BaseModel):
     patterns: list[PatternWrite] = Field(default_factory=list)
     playlist_lanes: list["PlaylistLaneWrite"] | None = None
     mixer_inserts: list["MixerInsertWrite"] | None = Field(default=None, max_length=17)
+    automation_clips: list["AutomationClipWrite"] | None = Field(default=None, max_length=128)
 
     @model_validator(mode="after")
     def validate_mixer_dag(self) -> "DawSaveRequest":
@@ -616,12 +617,78 @@ def detect_mixer_send_cycle(inserts: list[MixerInsertWrite]) -> str | None:
     return None
 
 
+AutomationTargetType = Literal["mixer_insert", "fx_slot", "channel", "master"]
+AutomationCurveType = Literal["linear", "smooth", "hold"]
+
+
+class AutomationPoint(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    beat: float = Field(ge=0.0, le=1024.0)
+    value: float
+    curve: AutomationCurveType = "linear"
+    tension: float = Field(default=0.0, ge=-1.0, le=1.0)
+
+
+class AutomationClipWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID | None = None
+    name: str = Field(min_length=1, max_length=120)
+    target_type: AutomationTargetType
+    target_id: str = Field(min_length=1, max_length=64)
+    param_path: str = Field(min_length=1, max_length=64)
+    min_val: float = 0.0
+    max_val: float = 1.0
+    color: str = Field(default="#fb7185", min_length=4, max_length=24)
+    points_json: list[AutomationPoint] = Field(default_factory=list, max_length=256)
+
+    @field_validator("name", "target_id", "param_path")
+    @classmethod
+    def strip_required_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Automation clip field must not be blank.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def validate_bounds_and_points(self) -> "AutomationClipWrite":
+        if self.max_val <= self.min_val:
+            raise ValueError("Automation clip max_val must be greater than min_val.")
+        for pt in self.points_json:
+            if pt.value < self.min_val or pt.value > self.max_val:
+                raise ValueError(
+                    f"Automation point value {pt.value} out of bounds "
+                    f"[{self.min_val}, {self.max_val}]."
+                )
+        self.points_json = sorted(self.points_json, key=lambda p: p.beat)
+        return self
+
+
+class AutomationClipRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    project_id: uuid.UUID
+    name: str
+    target_type: AutomationTargetType
+    target_id: str
+    param_path: str
+    min_val: float
+    max_val: float
+    color: str
+    points_json: list[dict[str, Any]]
+    created_at: datetime
+    updated_at: datetime
+
+
 class DawProjectRead(BaseModel):
     project: ProjectRead
     channels: list[ChannelRead]
     patterns: list[PatternRead]
     playlist_lanes: list[PlaylistLaneRead] = Field(default_factory=list)
     mixer_inserts: list[MixerInsertRead] = Field(default_factory=list)
+    automation_clips: list[AutomationClipRead] = Field(default_factory=list)
 
 
 # ── DAW Phase 5: AI Studio (Beat Maker & Context-Aware Project Fill) ─────────

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, selectinload
 from musico_api.auth import AuthenticatedUser, get_authed_db, get_current_user
 from musico_api.models import (
     Asset,
+    AutomationClip,
     Channel,
     MixerInsert,
     Pattern,
@@ -18,6 +19,7 @@ from musico_api.models import (
     Track,
 )
 from musico_api.schemas import (
+    AutomationClipRead,
     ChannelRead,
     DawProjectRead,
     DawSaveRequest,
@@ -46,6 +48,7 @@ def _load_owned_daw_project(
             selectinload(Project.patterns),
             selectinload(Project.playlist_lanes).selectinload(PlaylistLane.items),
             selectinload(Project.mixer_inserts),
+            selectinload(Project.automation_clips),
             selectinload(Project.tracks).selectinload(Track.clips),
         )
         .where(Project.id == project_id, Project.owner_id == owner_id)
@@ -192,6 +195,7 @@ def _serialize_daw(project: Project) -> DawProjectRead:
     sorted_patterns = sorted(project.patterns, key=lambda p: (p.order, p.created_at))
     sorted_lanes = sorted(project.playlist_lanes, key=lambda lane: (lane.order, lane.created_at))
     sorted_inserts = sorted(project.mixer_inserts, key=lambda ins: ins.insert_index)
+    sorted_auto = sorted(project.automation_clips, key=lambda clip: (clip.created_at, str(clip.id)))
     lane_reads: list[PlaylistLaneRead] = []
     for lane in sorted_lanes:
         lane.items.sort(key=lambda item: (item.start_beat, item.created_at))
@@ -203,6 +207,7 @@ def _serialize_daw(project: Project) -> DawProjectRead:
         patterns=[PatternRead.model_validate(pat) for pat in sorted_patterns],
         playlist_lanes=lane_reads,
         mixer_inserts=[MixerInsertRead.model_validate(ins) for ins in sorted_inserts],
+        automation_clips=[AutomationClipRead.model_validate(clip) for clip in sorted_auto],
     )
 
 
@@ -345,6 +350,44 @@ def save_daw_project(
     # Flush patterns first so playlist_items FK references are valid
     db.flush()
 
+    kept_auto_ids: set[uuid.UUID] = {clip.id for clip in project.automation_clips}
+    if payload.automation_clips is not None:
+        existing_auto = {clip.id: clip for clip in project.automation_clips}
+        kept_auto_ids = set()
+        for clip_in in payload.automation_clips:
+            points_data = [pt.model_dump(mode="json") for pt in clip_in.points_json]
+            clip = existing_auto.get(clip_in.id) if clip_in.id else None
+            if clip is None:
+                clip = AutomationClip(
+                    id=clip_in.id or uuid.uuid4(),
+                    project_id=project.id,
+                    name=clip_in.name,
+                    target_type=clip_in.target_type,
+                    target_id=clip_in.target_id,
+                    param_path=clip_in.param_path,
+                    min_val=clip_in.min_val,
+                    max_val=clip_in.max_val,
+                    color=clip_in.color,
+                    points_json=points_data,
+                )
+                project.automation_clips.append(clip)
+            else:
+                clip.name = clip_in.name
+                clip.target_type = clip_in.target_type
+                clip.target_id = clip_in.target_id
+                clip.param_path = clip_in.param_path
+                clip.min_val = clip_in.min_val
+                clip.max_val = clip_in.max_val
+                clip.color = clip_in.color
+                clip.points_json = points_data
+                clip.updated_at = now
+            kept_auto_ids.add(clip.id)
+
+        for clip in list(project.automation_clips):
+            if clip.id not in kept_auto_ids:
+                project.automation_clips.remove(clip)
+        db.flush()
+
     if payload.playlist_lanes is not None:
         for lane_in in payload.playlist_lanes:
             for item_in in lane_in.items:
@@ -354,6 +397,18 @@ def save_daw_project(
                         detail=(
                             "Playlist pattern item references a pattern that does not exist "
                             "in this project."
+                        ),
+                    )
+                if (
+                    item_in.kind == "automation"
+                    and item_in.automation_clip_id is not None
+                    and item_in.automation_clip_id not in kept_auto_ids
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            "Playlist automation item references an automation clip that does "
+                            "not exist in this project."
                         ),
                     )
 
