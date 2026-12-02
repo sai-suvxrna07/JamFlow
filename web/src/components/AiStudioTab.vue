@@ -1,0 +1,1007 @@
+<script setup lang="ts">
+import { computed, onUnmounted, ref } from "vue";
+
+import {
+  type AiBeatGenre,
+  type AiFillMode,
+  type AiGeneratedPart,
+  type AiRole,
+  type BeatGenerateResponse,
+  type FillGenerateResponse,
+  generateBeat,
+  generateContextFill,
+  type QuotaInfo,
+} from "../lib/api";
+import { useAuthStore } from "../stores/auth";
+import { useDawStore } from "../stores/daw";
+import { useTimelineStore } from "../stores/timeline";
+import AiAssistantPanel from "./AiAssistantPanel.vue";
+import StemsPanel from "./StemsPanel.vue";
+
+type SubTab = "beat" | "fill" | "melody" | "stems";
+
+const activeSubTab = ref<SubTab>("beat");
+
+const auth = useAuthStore();
+const timeline = useTimelineStore();
+const daw = useDawStore();
+
+const GENRES: Array<{ id: AiBeatGenre; label: string }> = [
+  { id: "trap", label: "Trap" },
+  { id: "lofi", label: "Lo-Fi" },
+  { id: "house", label: "House" },
+  { id: "boom_bap", label: "Boom Bap" },
+  { id: "pop", label: "Pop" },
+  { id: "rnb", label: "R&B" },
+  { id: "edm", label: "EDM" },
+];
+
+const ROLES: Array<{ id: AiRole; label: string }> = [
+  { id: "drums", label: "Drums" },
+  { id: "bass", label: "Bass" },
+  { id: "chords", label: "Chords" },
+  { id: "lead", label: "Lead" },
+  { id: "pad", label: "Pad" },
+];
+
+// Beat Maker state
+const beatGenre = ref<AiBeatGenre>("trap");
+const beatPrompt = ref("punchy dark beat with bouncy hats and warm sub");
+const beatBars = ref<number>(2);
+const beatIncludeBass = ref(true);
+const beatIncludeMelody = ref(true);
+const beatScaleLock = ref(true);
+const beatPlaceOnPlaylist = ref(true);
+const beatLoading = ref(false);
+const beatError = ref<string | null>(null);
+const beatResult = ref<BeatGenerateResponse | null>(null);
+const beatAppliedNotice = ref<string | null>(null);
+
+// Context Fill state
+const fillMode = ref<AiFillMode>("vertical");
+const fillGenre = ref<AiBeatGenre>("lofi");
+const fillPrompt = ref("add tight drums and warm bass locked to my chords");
+const fillBarStart = ref(0);
+const fillBarEnd = ref(2);
+const fillRoles = ref<AiRole[]>(["drums", "bass"]);
+const fillScaleLock = ref(true);
+const fillPlaceOnPlaylist = ref(true);
+const fillLoading = ref(false);
+const fillError = ref<string | null>(null);
+const fillResult = ref<FillGenerateResponse | null>(null);
+const fillAppliedNotice = ref<string | null>(null);
+
+const latestQuota = ref<QuotaInfo | null>(null);
+
+const projectKey = computed(() => timeline.project?.key ?? "C major");
+const projectBpm = computed(() => timeline.project?.bpm ?? 120);
+const projectTimeSignature = computed(() => timeline.project?.time_signature ?? "4/4");
+
+function toggleFillRole(role: AiRole): void {
+  if (fillRoles.value.includes(role)) {
+    if (fillRoles.value.length > 1) {
+      fillRoles.value = fillRoles.value.filter((r) => r !== role);
+    }
+  } else {
+    fillRoles.value = [...fillRoles.value, role];
+  }
+}
+
+function activeStepCount(part: AiGeneratedPart): number {
+  return part.steps.filter((s) => s.active).length;
+}
+
+async function onGenerateBeat(): Promise<void> {
+  if (!auth.accessToken) return;
+  beatLoading.value = true;
+  beatError.value = null;
+  beatAppliedNotice.value = null;
+  daw.stopAiPreview();
+
+  try {
+    const res = await generateBeat(auth.accessToken, {
+      project_id: daw.projectId,
+      prompt: beatPrompt.value.trim() || `${beatGenre.value} groove`,
+      genre: beatGenre.value,
+      key: projectKey.value,
+      bpm: projectBpm.value,
+      bars: beatBars.value,
+      time_signature: projectTimeSignature.value,
+      include_bass: beatIncludeBass.value,
+      include_melody: beatIncludeMelody.value,
+      scale_lock: beatScaleLock.value,
+    });
+    beatResult.value = res;
+    latestQuota.value = res.quota;
+  } catch (err) {
+    beatError.value = err instanceof Error ? err.message : "Beat generation failed.";
+  } finally {
+    beatLoading.value = false;
+  }
+}
+
+async function onPreviewBeat(): Promise<void> {
+  if (!beatResult.value) return;
+  if (daw.isPreviewingAi) {
+    daw.stopAiPreview();
+    return;
+  }
+  await daw.previewAiParts({
+    patternName: beatResult.value.pattern_name,
+    stepCount: beatResult.value.step_count,
+    lengthBeats: beatResult.value.length_beats,
+    swing: beatResult.value.swing,
+    parts: beatResult.value.parts,
+    withContext: false,
+  });
+}
+
+function onApplyBeat(): void {
+  if (!beatResult.value) return;
+  const applied = daw.applyGeneratedPartsToDaw({
+    patternName: beatResult.value.pattern_name,
+    stepCount: beatResult.value.step_count,
+    lengthBeats: beatResult.value.length_beats,
+    swing: beatResult.value.swing,
+    parts: beatResult.value.parts,
+    targetMode: "new_pattern",
+    placeOnPlaylist: beatPlaceOnPlaylist.value,
+    barStart: 0,
+    reuseExistingChannels: false,
+  });
+  if (applied) {
+    beatAppliedNotice.value = `Applied ${applied.channelIds.length} editable channels to "${beatResult.value.pattern_name}". Press Ctrl/Cmd+Z to undo.`;
+  }
+}
+
+function onDiscardBeat(): void {
+  daw.stopAiPreview();
+  beatResult.value = null;
+  beatAppliedNotice.value = null;
+}
+
+async function onGenerateFill(): Promise<void> {
+  if (!auth.accessToken) return;
+  fillLoading.value = true;
+  fillError.value = null;
+  fillAppliedNotice.value = null;
+  daw.stopAiPreview();
+
+  const start = Math.max(0, Math.floor(fillBarStart.value));
+  const end = Math.max(start + 1, Math.min(start + 4, Math.floor(fillBarEnd.value)));
+  fillBarStart.value = start;
+  fillBarEnd.value = end;
+
+  try {
+    const snapshot = daw.serializeContextSnapshot();
+    const res = await generateContextFill(auth.accessToken, {
+      project_id: daw.projectId,
+      prompt: fillPrompt.value.trim() || `fill ${fillRoles.value.join(", ")}`,
+      genre: fillGenre.value,
+      key: projectKey.value,
+      bpm: projectBpm.value,
+      time_signature: projectTimeSignature.value,
+      fill_mode: fillMode.value,
+      bar_start: start,
+      bar_end: end,
+      target_roles: fillRoles.value,
+      scale_lock: fillScaleLock.value,
+      channels: snapshot.channels,
+      patterns: snapshot.patterns,
+      playlist_lanes: snapshot.playlist_lanes,
+    });
+    fillResult.value = res;
+    latestQuota.value = res.quota;
+  } catch (err) {
+    fillError.value = err instanceof Error ? err.message : "Context fill failed.";
+  } finally {
+    fillLoading.value = false;
+  }
+}
+
+async function onPreviewFillInContext(): Promise<void> {
+  if (!fillResult.value) return;
+  if (daw.isPreviewingAi) {
+    daw.stopAiPreview();
+    return;
+  }
+  await daw.previewAiParts({
+    patternName: fillResult.value.pattern_name,
+    stepCount: fillResult.value.step_count,
+    lengthBeats: fillResult.value.length_beats,
+    swing: fillResult.value.swing,
+    parts: fillResult.value.parts,
+    withContext: true,
+  });
+}
+
+function onAcceptFill(): void {
+  if (!fillResult.value) return;
+  const applied = daw.applyGeneratedPartsToDaw({
+    patternName: fillResult.value.pattern_name,
+    stepCount: fillResult.value.step_count,
+    lengthBeats: fillResult.value.length_beats,
+    swing: fillResult.value.swing,
+    parts: fillResult.value.parts,
+    targetMode: fillResult.value.fill_mode === "vertical" ? "active_pattern" : "new_pattern",
+    placeOnPlaylist: fillPlaceOnPlaylist.value,
+    barStart: fillResult.value.bar_start,
+    reuseExistingChannels: false,
+  });
+  if (applied) {
+    fillAppliedNotice.value = `Accepted ${applied.channelIds.length} editable channels (bars ${fillResult.value.bar_start + 1}–${fillResult.value.bar_end}).`;
+  }
+}
+
+function onDiscardFill(): void {
+  daw.stopAiPreview();
+  fillResult.value = null;
+  fillAppliedNotice.value = null;
+}
+
+onUnmounted(() => {
+  daw.stopAiPreview();
+});
+</script>
+
+<template>
+  <section class="ai-studio" data-testid="ai-studio-tab">
+    <header class="ai-studio-header">
+      <div class="subtab-bar" role="tablist" aria-label="AI Studio tools">
+        <button
+          type="button"
+          role="tab"
+          class="subtab-btn"
+          :class="{ active: activeSubTab === 'beat' }"
+          :aria-selected="activeSubTab === 'beat'"
+          data-testid="ai-subtab-beat"
+          @click="activeSubTab = 'beat'"
+        >
+          Beat Maker
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="subtab-btn"
+          :class="{ active: activeSubTab === 'fill' }"
+          :aria-selected="activeSubTab === 'fill'"
+          data-testid="ai-subtab-fill"
+          @click="activeSubTab = 'fill'"
+        >
+          Context Fill
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="subtab-btn"
+          :class="{ active: activeSubTab === 'melody' }"
+          :aria-selected="activeSubTab === 'melody'"
+          data-testid="ai-subtab-melody"
+          @click="activeSubTab = 'melody'"
+        >
+          Melody &amp; Chords
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="subtab-btn"
+          :class="{ active: activeSubTab === 'stems' }"
+          :aria-selected="activeSubTab === 'stems'"
+          data-testid="ai-subtab-stems"
+          @click="activeSubTab = 'stems'"
+        >
+          Stems
+        </button>
+      </div>
+      <div class="studio-meta">
+        <span class="meta-pill">{{ projectKey }}</span>
+        <span class="meta-pill">{{ projectBpm }} BPM</span>
+        <span v-if="latestQuota" class="meta-pill quota-pill" data-testid="ai-quota-pill">
+          Quota {{ latestQuota.used }}/{{ latestQuota.limit }}
+        </span>
+      </div>
+    </header>
+
+    <!-- BEAT MAKER -->
+    <div v-if="activeSubTab === 'beat'" class="studio-body" data-testid="beat-maker-panel">
+      <div class="control-block">
+        <span class="field-label">Genre</span>
+        <div class="chip-row">
+          <button
+            v-for="g in GENRES"
+            :key="g.id"
+            type="button"
+            class="chip-btn"
+            :class="{ active: beatGenre === g.id }"
+            :data-testid="`beat-genre-${g.id}`"
+            @click="beatGenre = g.id"
+          >
+            {{ g.label }}
+          </button>
+        </div>
+      </div>
+
+      <label class="control-block">
+        <span class="field-label">Beat Prompt</span>
+        <textarea
+          v-model="beatPrompt"
+          rows="2"
+          class="prompt-input"
+          data-testid="beat-prompt-input"
+          placeholder="Describe the vibe, groove, drums, bass, and lead..."
+        />
+      </label>
+
+      <div class="inline-controls">
+        <label class="mini-field">
+          <span>Bars</span>
+          <select v-model.number="beatBars" class="select-input" data-testid="beat-bars-select">
+            <option :value="1">1 bar (16 steps)</option>
+            <option :value="2">2 bars (32 steps)</option>
+            <option :value="4">4 bars (64 steps)</option>
+          </select>
+        </label>
+        <label class="check-field">
+          <input v-model="beatIncludeBass" type="checkbox" />
+          <span>808 / Bass</span>
+        </label>
+        <label class="check-field">
+          <input v-model="beatIncludeMelody" type="checkbox" />
+          <span>Lead Melody</span>
+        </label>
+        <label class="check-field">
+          <input v-model="beatScaleLock" type="checkbox" />
+          <span>Scale Lock</span>
+        </label>
+        <label class="check-field">
+          <input v-model="beatPlaceOnPlaylist" type="checkbox" />
+          <span>Place on Playlist</span>
+        </label>
+      </div>
+
+      <div class="action-row">
+        <button
+          type="button"
+          class="primary-btn"
+          :disabled="beatLoading"
+          data-testid="beat-generate-btn"
+          @click="onGenerateBeat"
+        >
+          {{ beatLoading ? "Generating..." : "Generate Beat" }}
+        </button>
+      </div>
+
+      <p v-if="beatError" class="error-banner" role="alert">{{ beatError }}</p>
+      <p v-if="beatAppliedNotice" class="success-banner" data-testid="beat-applied-notice">
+        {{ beatAppliedNotice }}
+      </p>
+
+      <div v-if="beatResult" class="preview-card" data-testid="beat-preview-card">
+        <div class="preview-head">
+          <div>
+            <strong>{{ beatResult.pattern_name }}</strong>
+            <span class="sub-meta">
+              {{ beatResult.step_count }} steps · {{ beatResult.parts.length }} channels ·
+              {{ beatResult.provider }} ({{ beatResult.latency_ms }}ms)
+            </span>
+          </div>
+          <div class="preview-actions">
+            <button
+              type="button"
+              class="ghost-btn"
+              data-testid="beat-preview-btn"
+              @click="onPreviewBeat"
+            >
+              {{ daw.isPreviewingAi ? "Stop Preview" : "Preview" }}
+            </button>
+            <button
+              type="button"
+              class="accent-btn"
+              data-testid="beat-apply-btn"
+              @click="onApplyBeat"
+            >
+              Apply to DAW
+            </button>
+            <button type="button" class="ghost-btn" @click="onGenerateBeat">Regenerate</button>
+            <button type="button" class="ghost-btn danger-text" @click="onDiscardBeat">
+              Discard
+            </button>
+          </div>
+        </div>
+        <ul class="parts-list">
+          <li v-for="(part, idx) in beatResult.parts" :key="`${part.name}-${idx}`" class="part-row">
+            <span class="part-dot" :style="{ backgroundColor: part.color }"></span>
+            <span class="part-name">{{ part.name }}</span>
+            <span class="part-tag">{{ part.role }}</span>
+            <span class="part-tag">{{ part.kind }}</span>
+            <span class="part-stat">
+              <template v-if="part.notes.length > 0">{{ part.notes.length }} MIDI notes</template>
+              <template v-else>{{ activeStepCount(part) }} steps</template>
+            </span>
+            <span class="part-insert">INS {{ part.mixer_insert_index }}</span>
+          </li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- CONTEXT FILL -->
+    <div v-else-if="activeSubTab === 'fill'" class="studio-body" data-testid="context-fill-panel">
+      <div class="mode-switch">
+        <button
+          type="button"
+          class="mode-btn"
+          :class="{ active: fillMode === 'vertical' }"
+          data-testid="fill-mode-vertical"
+          @click="fillMode = 'vertical'"
+        >
+          <strong>Vertical Fill</strong>
+          <span>Add missing parts under existing bars</span>
+        </button>
+        <button
+          type="button"
+          class="mode-btn"
+          :class="{ active: fillMode === 'horizontal' }"
+          data-testid="fill-mode-horizontal"
+          @click="fillMode = 'horizontal'"
+        >
+          <strong>Horizontal Fill</strong>
+          <span>Extend arrangement into next bars</span>
+        </button>
+      </div>
+
+      <div class="inline-controls">
+        <label class="mini-field">
+          <span>Genre</span>
+          <select v-model="fillGenre" class="select-input" data-testid="fill-genre-select">
+            <option v-for="g in GENRES" :key="g.id" :value="g.id">{{ g.label }}</option>
+          </select>
+        </label>
+        <label class="mini-field">
+          <span>From Bar</span>
+          <input
+            v-model.number="fillBarStart"
+            type="number"
+            min="0"
+            max="124"
+            class="num-input"
+            data-testid="fill-bar-start"
+          />
+        </label>
+        <label class="mini-field">
+          <span>To Bar</span>
+          <input
+            v-model.number="fillBarEnd"
+            type="number"
+            min="1"
+            max="128"
+            class="num-input"
+            data-testid="fill-bar-end"
+          />
+        </label>
+        <label class="check-field">
+          <input v-model="fillScaleLock" type="checkbox" />
+          <span>Scale Lock</span>
+        </label>
+        <label class="check-field">
+          <input v-model="fillPlaceOnPlaylist" type="checkbox" />
+          <span>Place on Playlist</span>
+        </label>
+      </div>
+
+      <div class="control-block">
+        <span class="field-label">Instruments to Fill</span>
+        <div class="chip-row">
+          <button
+            v-for="r in ROLES"
+            :key="r.id"
+            type="button"
+            class="chip-btn"
+            :class="{ active: fillRoles.includes(r.id) }"
+            :data-testid="`fill-role-${r.id}`"
+            @click="toggleFillRole(r.id)"
+          >
+            {{ r.label }}
+          </button>
+        </div>
+      </div>
+
+      <label class="control-block">
+        <span class="field-label">Direction / Prompt</span>
+        <textarea
+          v-model="fillPrompt"
+          rows="2"
+          class="prompt-input"
+          data-testid="fill-prompt-input"
+          placeholder="e.g., Add syncopated drums and warm sub-bass that follow my piano chords..."
+        />
+      </label>
+
+      <div class="action-row">
+        <button
+          type="button"
+          class="primary-btn"
+          :disabled="fillLoading"
+          data-testid="fill-generate-btn"
+          @click="onGenerateFill"
+        >
+          {{ fillLoading ? "Analyzing & Generating..." : "Generate Context Fill" }}
+        </button>
+      </div>
+
+      <p v-if="fillError" class="error-banner" role="alert">{{ fillError }}</p>
+      <p v-if="fillAppliedNotice" class="success-banner" data-testid="fill-applied-notice">
+        {{ fillAppliedNotice }}
+      </p>
+
+      <div v-if="fillResult" class="preview-card" data-testid="fill-preview-card">
+        <div class="context-summary" data-testid="fill-context-summary">
+          <div class="context-badges">
+            <span class="ctx-pill">Key: {{ fillResult.context.key }}</span>
+            <span class="ctx-pill">Density: {{ fillResult.context.rhythmic_density }}</span>
+            <span class="ctx-pill">
+              Existing:
+              {{
+                fillResult.context.existing_roles.length
+                  ? fillResult.context.existing_roles.join(", ")
+                  : "none"
+              }}
+            </span>
+          </div>
+          <div v-if="fillResult.context.bar_chords.length" class="chord-strip">
+            <span v-for="bc in fillResult.context.bar_chords" :key="bc.bar" class="chord-chip">
+              Bar {{ bc.bar + 1 }}: <strong>{{ bc.symbol }}</strong>
+            </span>
+          </div>
+        </div>
+
+        <div class="preview-head">
+          <div>
+            <strong>{{ fillResult.pattern_name }}</strong>
+            <span class="sub-meta">
+              {{ fillResult.fill_mode }} · bars {{ fillResult.bar_start + 1 }}–{{
+                fillResult.bar_end
+              }}
+              · {{ fillResult.parts.length }} channels
+            </span>
+          </div>
+          <div class="preview-actions">
+            <button
+              type="button"
+              class="ghost-btn"
+              data-testid="fill-preview-btn"
+              @click="onPreviewFillInContext"
+            >
+              {{ daw.isPreviewingAi ? "Stop Preview" : "Preview in Context" }}
+            </button>
+            <button
+              type="button"
+              class="accent-btn"
+              data-testid="fill-accept-btn"
+              @click="onAcceptFill"
+            >
+              Accept &amp; Apply
+            </button>
+            <button type="button" class="ghost-btn" @click="onGenerateFill">Regenerate</button>
+            <button type="button" class="ghost-btn danger-text" @click="onDiscardFill">
+              Discard
+            </button>
+          </div>
+        </div>
+
+        <ul class="parts-list">
+          <li v-for="(part, idx) in fillResult.parts" :key="`${part.name}-${idx}`" class="part-row">
+            <span class="part-dot" :style="{ backgroundColor: part.color }"></span>
+            <span class="part-name">{{ part.name }}</span>
+            <span class="part-tag">{{ part.role }}</span>
+            <span class="part-tag">{{ part.kind }}</span>
+            <span class="part-stat">
+              <template v-if="part.notes.length > 0">{{ part.notes.length }} MIDI notes</template>
+              <template v-else>{{ activeStepCount(part) }} steps</template>
+            </span>
+            <span class="part-insert">INS {{ part.mixer_insert_index }}</span>
+          </li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- MELODY & CHORDS -->
+    <div v-else-if="activeSubTab === 'melody'" class="studio-body">
+      <AiAssistantPanel />
+    </div>
+
+    <!-- STEMS -->
+    <div v-else class="studio-body">
+      <StemsPanel />
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.ai-studio {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--daw-surface, #161b22);
+  color: var(--daw-text, #f0f4f8);
+}
+
+.ai-studio-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.45rem 0.65rem;
+  border-bottom: 1px solid var(--daw-border, #262d3a);
+  background: #12171f;
+}
+
+.subtab-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+
+.subtab-btn {
+  padding: 0.3rem 0.65rem;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--daw-text-muted, #94a3b8);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.subtab-btn:hover {
+  color: var(--daw-text, #f0f4f8);
+  background: #1d2431;
+}
+
+.subtab-btn.active {
+  background: rgba(255, 122, 47, 0.16);
+  border-color: rgba(255, 122, 47, 0.45);
+  color: #ffb178;
+}
+
+.studio-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.meta-pill {
+  padding: 0.15rem 0.45rem;
+  border-radius: 4px;
+  border: 1px solid var(--daw-border, #262d3a);
+  background: #0e1117;
+  font-size: 0.72rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--daw-text-muted, #94a3b8);
+}
+
+.quota-pill {
+  color: #2dd4bf;
+  border-color: rgba(45, 212, 191, 0.35);
+}
+
+.studio-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0.7rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.control-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.field-label {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--daw-text-muted, #94a3b8);
+  font-weight: 600;
+}
+
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.chip-btn {
+  padding: 0.25rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--daw-border, #262d3a);
+  background: #0e1117;
+  color: var(--daw-text-muted, #94a3b8);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.chip-btn.active {
+  background: rgba(45, 212, 191, 0.16);
+  border-color: #2dd4bf;
+  color: #ccfbf1;
+}
+
+.prompt-input {
+  width: 100%;
+  resize: vertical;
+  border-radius: 6px;
+  border: 1px solid var(--daw-border, #262d3a);
+  background: #0e1117;
+  color: var(--daw-text, #f0f4f8);
+  padding: 0.5rem 0.6rem;
+  font-size: 0.82rem;
+  font-family: inherit;
+}
+
+.inline-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.mini-field {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.76rem;
+  color: var(--daw-text-muted, #94a3b8);
+}
+
+.select-input,
+.num-input {
+  border-radius: 5px;
+  border: 1px solid var(--daw-border, #262d3a);
+  background: #0e1117;
+  color: var(--daw-text, #f0f4f8);
+  padding: 0.25rem 0.45rem;
+  font-size: 0.78rem;
+}
+
+.num-input {
+  width: 4.2rem;
+}
+
+.check-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.78rem;
+  color: var(--daw-text, #f0f4f8);
+  cursor: pointer;
+}
+
+.mode-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.45rem;
+}
+
+.mode-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.15rem;
+  padding: 0.5rem 0.65rem;
+  border-radius: 6px;
+  border: 1px solid var(--daw-border, #262d3a);
+  background: #0e1117;
+  color: var(--daw-text-muted, #94a3b8);
+  text-align: left;
+  cursor: pointer;
+}
+
+.mode-btn strong {
+  font-size: 0.8rem;
+  color: var(--daw-text, #f0f4f8);
+}
+
+.mode-btn span {
+  font-size: 0.72rem;
+}
+
+.mode-btn.active {
+  border-color: #ff7a2f;
+  background: rgba(255, 122, 47, 0.12);
+}
+
+.action-row {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.primary-btn {
+  padding: 0.45rem 0.9rem;
+  border-radius: 6px;
+  border: 1px solid #ff7a2f;
+  background: #ff7a2f;
+  color: #0e1117;
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.primary-btn:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.accent-btn {
+  padding: 0.32rem 0.7rem;
+  border-radius: 5px;
+  border: 1px solid #2dd4bf;
+  background: #2dd4bf;
+  color: #0e1117;
+  font-size: 0.76rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.ghost-btn {
+  padding: 0.32rem 0.6rem;
+  border-radius: 5px;
+  border: 1px solid var(--daw-border, #262d3a);
+  background: #1b2230;
+  color: var(--daw-text, #f0f4f8);
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.danger-text {
+  color: #fca5a5;
+}
+
+.error-banner {
+  margin: 0;
+  padding: 0.45rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fecaca;
+  font-size: 0.78rem;
+}
+
+.success-banner {
+  margin: 0;
+  padding: 0.45rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid rgba(34, 197, 94, 0.45);
+  background: rgba(34, 197, 94, 0.12);
+  color: #bbf7d0;
+  font-size: 0.78rem;
+}
+
+.preview-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 0.65rem;
+  border-radius: 8px;
+  border: 1px solid var(--daw-border, #262d3a);
+  background: #0e1117;
+}
+
+.preview-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.sub-meta {
+  display: block;
+  font-size: 0.72rem;
+  color: var(--daw-text-muted, #94a3b8);
+}
+
+.preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.context-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.45rem 0.55rem;
+  border-radius: 6px;
+  background: #161b22;
+  border: 1px solid var(--daw-border, #262d3a);
+}
+
+.context-badges,
+.chord-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.ctx-pill {
+  font-size: 0.72rem;
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  border-radius: 4px;
+  padding: 0.12rem 0.4rem;
+}
+
+.chord-chip {
+  font-size: 0.72rem;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 4px;
+  padding: 0.12rem 0.4rem;
+}
+
+.parts-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.part-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.32rem 0.5rem;
+  border-radius: 5px;
+  background: #161b22;
+  font-size: 0.77rem;
+}
+
+.part-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.part-name {
+  font-weight: 600;
+  color: var(--daw-text, #f0f4f8);
+}
+
+.part-tag {
+  padding: 0.08rem 0.35rem;
+  border-radius: 4px;
+  background: #232b38;
+  color: var(--daw-text-muted, #94a3b8);
+  font-size: 0.68rem;
+  text-transform: uppercase;
+}
+
+.part-stat {
+  margin-left: auto;
+  font-size: 0.72rem;
+  color: #2dd4bf;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.part-insert {
+  font-size: 0.7rem;
+  padding: 0.08rem 0.35rem;
+  border-radius: 4px;
+  background: rgba(255, 122, 47, 0.15);
+  color: #ffb178;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+</style>

@@ -196,6 +196,108 @@ test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll
     });
   });
 
+  await page.route("http://127.0.0.1:8000/api/ai/beat", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        pattern_name: "AI Trap Beat",
+        step_count: 16,
+        length_beats: 4,
+        swing: 0.08,
+        parts: [
+          {
+            role: "drums",
+            name: "AI Trap Kick",
+            kind: "sampler",
+            color: "#ff7a2f",
+            instrument_json: { sampleUrl: "/samples/kick-punch.wav", rootNote: 60 },
+            mixer_insert_index: 1,
+            steps: Array.from({ length: 16 }, (_, i) => ({
+              active: i === 0 || i === 6 || i === 10,
+              velocity: 0.92,
+              pitch_offset: 0,
+            })),
+            notes: [],
+          },
+        ],
+        provider: "mock",
+        attempts: 1,
+        latency_ms: 4,
+        cost_estimate: 0,
+        quota: { date: "2026-12-01", used: 2, limit: 20, remaining: 18 },
+      }),
+    });
+  });
+
+  await page.route("http://127.0.0.1:8000/api/ai/fill", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        pattern_name: "AI Vertical Fill (B1-2)",
+        step_count: 32,
+        length_beats: 8,
+        swing: 0.14,
+        bar_start: 0,
+        bar_end: 2,
+        fill_mode: "vertical",
+        parts: [
+          {
+            role: "drums",
+            name: "AI Lo-Fi Kick",
+            kind: "sampler",
+            color: "#ff7a2f",
+            instrument_json: { sampleUrl: "/samples/kick-punch.wav", rootNote: 60 },
+            mixer_insert_index: 1,
+            steps: Array.from({ length: 32 }, (_, i) => ({
+              active: i % 8 === 0 || i % 16 === 10,
+              velocity: 0.9,
+              pitch_offset: 0,
+            })),
+            notes: [],
+          },
+          {
+            role: "bass",
+            name: "AI Warm Sub Bass",
+            kind: "synth",
+            color: "#a78bfa",
+            instrument_json: { waveform: "triangle", rootNote: 36 },
+            mixer_insert_index: 5,
+            steps: [],
+            notes: [
+              { pitch: 36, start: 0, duration: 1.5, velocity: 0.88 },
+              { pitch: 43, start: 2, duration: 1.5, velocity: 0.84 },
+              { pitch: 41, start: 4, duration: 1.5, velocity: 0.86 },
+              { pitch: 43, start: 6, duration: 1.5, velocity: 0.84 },
+            ],
+          },
+        ],
+        context: {
+          key: "C major",
+          scale_pitch_classes: [0, 2, 4, 5, 7, 9, 11],
+          bpm: 120,
+          time_signature: "4/4",
+          bar_start: 0,
+          bar_end: 2,
+          rhythmic_density: "medium",
+          existing_roles: ["drums", "lead"],
+          bar_chords: [
+            { bar: 0, symbol: "C", root_pitch_class: 0 },
+            { bar: 1, symbol: "G", root_pitch_class: 7 },
+          ],
+          total_notes_analyzed: 6,
+          summary: "Key: C major | 120 BPM | Chords: C - G",
+        },
+        provider: "mock",
+        attempts: 1,
+        latency_ms: 5,
+        cost_estimate: 0,
+        quota: { date: "2026-12-01", used: 3, limit: 20, remaining: 17 },
+      }),
+    });
+  });
+
   // 1. Log in via magic link flow.
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Sign in to Musico" })).toBeVisible();
@@ -215,9 +317,11 @@ test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll
   await expect(page.getByRole("heading", { name: "Playwright Synth Sketch" })).toBeVisible();
 
   await page.getByRole("button", { name: "Open Studio" }).click();
-  await expect(page.getByRole("heading", { name: "AI Melody Generator" })).toBeVisible();
+  await expect(page.getByTestId("ai-studio-tab")).toBeVisible();
 
-  // 3. Generate AI melody.
+  // 3. Generate AI melody inside AI Studio -> Melody & Chords sub-tab.
+  await page.getByTestId("ai-subtab-melody").click();
+  await expect(page.getByRole("heading", { name: "AI Melody Generator" })).toBeVisible();
   await page.fill(
     'input[placeholder="e.g. bright synthwave arpeggio lead"]',
     "bright synthwave arpeggio",
@@ -354,4 +458,33 @@ test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll
     page.getByTestId("export-wav-btn").click(),
   ]);
   expect(wavDownload.suggestedFilename()).toMatch(/\.wav$/i);
+
+  // 9. DAW Phase 5: AI Studio Tab -> Context Fill (drums + bass) -> inspect analyzed context ->
+  //    Accept & Apply -> verify editable channels appear in Channel Rack & Piano Roll -> Save & reload.
+  await page.getByLabel("Layout preset").selectOption("aiCoWrite");
+  await expect(page.getByTestId("ai-studio-tab")).toBeVisible();
+  await page.getByTestId("ai-subtab-fill").click();
+  await page.getByTestId("fill-generate-btn").click();
+  await expect(page.getByTestId("fill-preview-card")).toBeVisible();
+  await expect(page.getByTestId("fill-context-summary")).toContainText("Key: C major");
+  await expect(page.getByTestId("fill-preview-card")).toContainText("AI Warm Sub Bass");
+
+  await page.getByTestId("fill-accept-btn").click();
+  await expect(page.getByTestId("fill-applied-notice")).toContainText(
+    "Accepted 2 editable channels",
+  );
+
+  // Verify the generated bass & kick are real editable channels in Channel Rack & Piano Roll
+  await page.getByLabel("Layout preset").selectOption("arrangement");
+  await expect(page.getByLabel("Piano Roll channel")).toContainText("AI Warm Sub Bass");
+  await page.getByLabel("Piano Roll channel").selectOption({ label: "AI Warm Sub Bass" });
+  await expect(page.getByTestId("piano-roll-note-count")).toHaveText("4 notes");
+
+  // Save & reload to confirm AI-generated editable channels persist
+  await page.getByRole("button", { name: /Save/ }).click();
+  await expect(page.getByRole("button", { name: "Saved", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "← Projects" }).click();
+  await page.getByRole("button", { name: "Open Studio" }).click();
+  await page.getByLabel("Piano Roll channel").selectOption({ label: "AI Warm Sub Bass" });
+  await expect(page.getByTestId("piano-roll-note-count")).toHaveText("4 notes");
 });
