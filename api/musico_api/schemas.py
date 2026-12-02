@@ -2,7 +2,7 @@ import uuid
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ProfileRead(BaseModel):
@@ -393,9 +393,100 @@ class DawSaveRequest(BaseModel):
     playback_mode: Literal["pat", "song"] | None = None
     channels: list[ChannelWrite] = Field(default_factory=list)
     patterns: list[PatternWrite] = Field(default_factory=list)
+    playlist_lanes: list["PlaylistLaneWrite"] | None = None
+
+
+PlaylistItemKind = Literal["pattern", "audio", "automation"]
+
+
+class PlaylistItemWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID | None = None
+    kind: PlaylistItemKind
+    name: str = Field(min_length=1, max_length=120)
+    color: str = Field(default="#2dd4bf", min_length=4, max_length=16)
+    start_beat: float = Field(default=0.0, ge=0.0)
+    length_beats: float = Field(default=4.0, gt=0.0, le=1024.0)
+    offset_beats: float = Field(default=0.0, ge=0.0)
+    pattern_id: uuid.UUID | None = None
+    asset_id: uuid.UUID | None = None
+    automation_clip_id: uuid.UUID | None = None
+    storage_path: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def strip_item_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Playlist item name must not be blank.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def validate_kind_ref(self) -> "PlaylistItemWrite":
+        if self.kind == "pattern" and self.pattern_id is None:
+            raise ValueError("Pattern playlist items require pattern_id.")
+        return self
+
+
+class PlaylistItemRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    lane_id: uuid.UUID
+    kind: PlaylistItemKind
+    name: str
+    color: str
+    start_beat: float
+    length_beats: float
+    offset_beats: float
+    pattern_id: uuid.UUID | None
+    asset_id: uuid.UUID | None
+    automation_clip_id: uuid.UUID | None
+    storage_path: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class PlaylistLaneWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID | None = None
+    name: str = Field(min_length=1, max_length=120)
+    color: str = Field(default="#2dd4bf", min_length=4, max_length=16)
+    muted: bool = False
+    solo: bool = False
+    height_px: int = Field(default=64, ge=32, le=240)
+    order: int = Field(default=0, ge=0)
+    items: list[PlaylistItemWrite] = Field(default_factory=list)
+
+    @field_validator("name")
+    @classmethod
+    def strip_lane_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Playlist lane name must not be blank.")
+        return cleaned
+
+
+class PlaylistLaneRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    project_id: uuid.UUID
+    name: str
+    color: str
+    muted: bool
+    solo: bool
+    height_px: int
+    order: int
+    items: list[PlaylistItemRead]
+    created_at: datetime
+    updated_at: datetime
 
 
 class DawProjectRead(BaseModel):
     project: ProjectRead
     channels: list[ChannelRead]
     patterns: list[PatternRead]
+    playlist_lanes: list[PlaylistLaneRead] = Field(default_factory=list)

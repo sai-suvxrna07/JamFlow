@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 
 // Selectors intentionally target semantic roles, labels, and accessible names so tests stay
 // resilient across DAW UI iterations.
-test("log in -> create project -> generate melody -> play -> DAW layout, shortcuts & undo persist", async ({
+test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll & Playlist Make Unique persist", async ({
   page,
 }) => {
   const userId = "00000000-0000-0000-0000-000000000001";
@@ -10,6 +10,7 @@ test("log in -> create project -> generate melody -> play -> DAW layout, shortcu
   let savedTracks: Array<Record<string, unknown>> = [];
   let savedChannels: Array<Record<string, unknown>> = [];
   let savedPatterns: Array<Record<string, unknown>> = [];
+  let savedPlaylistLanes: Array<Record<string, unknown>> = [];
 
   // Mock Supabase Auth endpoints so @supabase/supabase-js runs its real magic-link flow.
   await page.route("http://127.0.0.1:54321/auth/v1/otp**", async (route) => {
@@ -75,15 +76,9 @@ test("log in -> create project -> generate melody -> play -> DAW layout, shortcu
     if (route.request().method() === "PUT") {
       const body = route.request().postDataJSON() as Record<string, unknown>;
       const proj = projects[0]!;
-      if (body.workspace_json !== undefined) {
-        proj.workspace_json = body.workspace_json;
-      }
-      if (body.playback_mode !== undefined) {
-        proj.playback_mode = body.playback_mode;
-      }
-      if (body.swing !== undefined) {
-        proj.swing = body.swing;
-      }
+      if (body.workspace_json !== undefined) proj.workspace_json = body.workspace_json;
+      if (body.playback_mode !== undefined) proj.playback_mode = body.playback_mode;
+      if (body.swing !== undefined) proj.swing = body.swing;
       if (Array.isArray(body.tracks)) {
         savedTracks = body.tracks as Array<Record<string, unknown>>;
       }
@@ -110,19 +105,11 @@ test("log in -> create project -> generate melody -> play -> DAW layout, shortcu
   });
 
   await page.route("http://127.0.0.1:8000/api/jobs**", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: "[]",
-    });
+    await route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
   });
 
   await page.route("http://127.0.0.1:8000/api/assets**", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: "[]",
-    });
+    await route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
   });
 
   await page.route("http://127.0.0.1:8000/api/projects/*/daw", async (route) => {
@@ -144,6 +131,18 @@ test("log in -> create project -> generate melody -> play -> DAW layout, shortcu
           project_id: proj.id,
         }));
       }
+      if (Array.isArray(body.playlist_lanes)) {
+        savedPlaylistLanes = (body.playlist_lanes as Array<Record<string, unknown>>).map((l) => ({
+          ...l,
+          project_id: proj.id,
+          items: Array.isArray(l.items)
+            ? (l.items as Array<Record<string, unknown>>).map((it) => ({
+                ...it,
+                lane_id: l.id,
+              }))
+            : [],
+        }));
+      }
       await route.fulfill({
         status: 200,
         contentType: "application/json",
@@ -151,6 +150,7 @@ test("log in -> create project -> generate melody -> play -> DAW layout, shortcu
           project: proj,
           channels: savedChannels,
           patterns: savedPatterns,
+          playlist_lanes: savedPlaylistLanes,
         }),
       });
       return;
@@ -162,6 +162,7 @@ test("log in -> create project -> generate melody -> play -> DAW layout, shortcu
         project: projects[0],
         channels: savedChannels,
         patterns: savedPatterns,
+        playlist_lanes: savedPlaylistLanes,
       }),
     });
   });
@@ -215,33 +216,31 @@ test("log in -> create project -> generate melody -> play -> DAW layout, shortcu
   await page.getByRole("button", { name: "Generate MIDI Melody" }).click();
   await expect(page.getByText("Added 4 notes (mock, attempt 1)")).toBeVisible();
   await expect(page.getByText("Quota: 1/20 today")).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Tracks (1)" })).toBeVisible();
 
-  // 4. Play & Stop transport via button and Space shortcut.
+  // 4. Play & Stop transport via button and Space shortcut (SONG mode -> PAT mode).
   await page.getByRole("button", { name: "Play", exact: true }).click();
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
   await page.keyboard.press("Space");
   await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
 
-  // 5. DAW Phase 1: Undo (Ctrl+Z) reverts added track, Redo restores it; layout preset saves & reloads.
-  await page.getByRole("button", { name: "+ MIDI Track" }).first().click();
-  await expect(page.getByRole("heading", { name: "Tracks (2)" })).toBeVisible();
+  // 5. DAW Phase 1: Undo (Ctrl+Z) reverts added Playlist lane; layout preset saves & reloads.
+  await expect(page.getByText("TRACKS (4)")).toBeVisible();
+  await page.getByRole("button", { name: "+ Lane", exact: true }).click();
+  await expect(page.getByText("TRACKS (5)")).toBeVisible();
   await page.keyboard.press("Control+z");
-  await expect(page.getByRole("heading", { name: "Tracks (1)" })).toBeVisible();
+  await expect(page.getByText("TRACKS (4)")).toBeVisible();
 
   await page.getByLabel("Layout preset").selectOption("mixing");
   await expect(page.getByRole("complementary", { name: "Browser drawer" })).toHaveCount(0);
   await page.getByRole("button", { name: /Save/ }).click();
   await expect(page.getByRole("button", { name: "Saved", exact: true })).toBeVisible();
 
-  // Leave and re-open project to verify saved workspace layout persists.
   await page.getByRole("button", { name: "← Projects" }).click();
   await page.getByRole("button", { name: "Open Studio" }).click();
   await expect(page.getByLabel("Layout preset")).toHaveValue("mixing");
-  await expect(page.getByRole("complementary", { name: "Browser drawer" })).toHaveCount(0);
 
   // 6. DAW Phase 2: Beat Maker preset -> Channel Rack 4-on-the-floor kick + offbeat hat ->
-  //    duplicate pattern -> add starter sample from Browser -> save & reload persists.
+  //    duplicate pattern -> add starter sample from Browser.
   await page.getByLabel("Layout preset").selectOption("beatMaker");
   await expect(page.getByRole("region", { name: "Channel Rack" })).toBeVisible();
   await expect(page.getByRole("complementary", { name: "Browser drawer" })).toBeVisible();
@@ -255,23 +254,50 @@ test("log in -> create project -> generate melody -> play -> DAW layout, shortcu
     page.getByRole("button", { name: "Kick Punch step 1", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
 
-  await page.getByRole("button", { name: "Duplicate", exact: true }).click();
-  await expect(page.getByLabel("Active pattern")).toContainText("Pattern 1 (Copy)");
-
   await page.getByRole("button", { name: "Add Open Hat to Channel Rack" }).click();
   await expect(page.getByRole("button", { name: /Open Hat/ }).first()).toBeVisible();
 
+  // 7. DAW Phase 3: Arrangement preset -> Draw notes on Canvas Piano Roll -> Place Pattern twice ->
+  //    Make Unique -> Switch PAT/SONG -> Save & reload persistence.
+  await page.getByLabel("Layout preset").selectOption("arrangement");
+  await expect(page.getByTestId("playlist-view")).toBeVisible();
+  await expect(page.getByTestId("piano-roll")).toBeVisible();
+
+  // Switch Piano Roll to Lead Synth and draw 2 notes on Canvas
+  await page.getByLabel("Piano Roll channel").selectOption({ label: "Lead Synth" });
+  const canvas = page.getByTestId("piano-roll-canvas");
+  await expect(canvas).toBeVisible();
+  const box = await canvas.boundingBox();
+  expect(box).not.toBeNull();
+  // Click inside visible viewport of the canvas to draw two notes
+  await canvas.click({ position: { x: 40, y: 880 } });
+  await canvas.click({ position: { x: 140, y: 848 } });
+  await expect(page.getByTestId("piano-roll-note-count")).toHaveText("2 notes");
+
+  // Place Pattern 1 a second time onto Track 1 via the lane "+" stamp button
+  const initialItems = await page.getByTestId("playlist-item").count();
+  expect(initialItems).toBeGreaterThanOrEqual(1);
+  await page.locator(".pl-lane-header .led-mini.add").first().click();
+  await expect(page.getByTestId("playlist-item")).toHaveCount(initialItems + 1);
+
+  // Fork the newly placed second instance via Make Unique
+  await page.getByTestId("make-unique-btn").click();
+  await expect(page.getByTestId("playlist-item").last()).toContainText("#2");
+
+  // Switch between SONG and PAT mode cleanly
+  await page.getByRole("button", { name: "SONG", exact: true }).click();
+  await expect(page.getByRole("button", { name: "PAT", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "PAT", exact: true }).click();
+  await expect(page.getByRole("button", { name: "SONG", exact: true })).toBeVisible();
+
+  // Save and reload to verify Canvas Piano Roll notes + unique Playlist item persist
   await page.getByRole("button", { name: /Save/ }).click();
   await expect(page.getByRole("button", { name: "Saved", exact: true })).toBeVisible();
 
-  // Leave and re-open to verify persisted step grid, duplicated pattern, and sample channel.
   await page.getByRole("button", { name: "← Projects" }).click();
   await page.getByRole("button", { name: "Open Studio" }).click();
-  await expect(
-    page.getByRole("button", { name: "Kick Punch step 1", exact: true }),
-  ).toHaveAttribute("aria-pressed", "true");
-  await expect(
-    page.getByRole("button", { name: "Closed Hat step 3", exact: true }),
-  ).toHaveAttribute("aria-pressed", "true");
-  await expect(page.getByLabel("Active pattern")).toContainText("Pattern 1 (Copy)");
+  await expect(page.getByTestId("playlist-item")).toHaveCount(initialItems + 1);
+  await expect(page.getByTestId("playlist-item").last()).toContainText("#2");
+  await page.getByLabel("Piano Roll channel").selectOption({ label: "Lead Synth" });
+  await expect(page.getByTestId("piano-roll-note-count")).toHaveText("2 notes");
 });

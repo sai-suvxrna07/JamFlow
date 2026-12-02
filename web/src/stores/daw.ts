@@ -7,12 +7,16 @@ import {
   type ChannelKind,
   getDawProject,
   listAssets,
+  type MidiNote,
   type Pattern,
   type PatternChannelData,
   type PatternStep,
+  type PlaylistItem,
+  type PlaylistLane,
   saveDawProject,
 } from "../lib/api";
 import { dawAudioEngine } from "../lib/audio/dawEngine";
+import { duplicateNotes, quantizeNotes, transposeNotes } from "../lib/audio/pianoRollUtils";
 import {
   buildStepFill,
   createEmptySteps,
@@ -156,16 +160,21 @@ function deepClone<T>(value: T): T {
 export interface DawHistorySnapshot {
   channels: Channel[];
   patterns: Pattern[];
+  playlistLanes: PlaylistLane[];
   activePatternId: string | null;
   selectedChannelId: string | null;
 }
+
+const LANE_PALETTE = ["#2dd4bf", "#38bdf8", "#f59e0b", "#a78bfa", "#fb7185", "#84cc16"];
 
 export const useDawStore = defineStore("daw", () => {
   const projectId = ref<string | null>(null);
   const channels = ref<Channel[]>([]);
   const patterns = ref<Pattern[]>([]);
+  const playlistLanes = ref<PlaylistLane[]>([]);
   const activePatternId = ref<string | null>(null);
   const selectedChannelId = ref<string | null>(null);
+  const selectedPlaylistItemId = ref<string | null>(null);
   const starterSamples = ref<StarterSample[]>([...BUILTIN_STARTER_SAMPLES]);
   const assets = ref<AssetRecord[]>([]);
   const loading = ref(false);
@@ -174,10 +183,16 @@ export const useDawStore = defineStore("daw", () => {
   const error = ref<string | null>(null);
 
   const isPlayingPattern = ref(false);
+  const isPlayingSong = ref(false);
   const currentStep = ref<number | null>(null);
   const currentBeat = ref(0);
+  const loopEnabled = ref(false);
+  const loopStartBeat = ref(0);
+  const loopEndBeat = ref(16);
 
-  // Local undo/redo stack for Channel Rack mutations
+  const isPlayingDaw = computed(() => isPlayingPattern.value || isPlayingSong.value);
+
+  // Local undo/redo stack for DAW mutations
   const pastSnapshots = ref<DawHistorySnapshot[]>([]);
   const futureSnapshots = ref<DawHistorySnapshot[]>([]);
 
@@ -198,6 +213,7 @@ export const useDawStore = defineStore("daw", () => {
     return deepClone({
       channels: channels.value,
       patterns: patterns.value,
+      playlistLanes: playlistLanes.value,
       activePatternId: activePatternId.value,
       selectedChannelId: selectedChannelId.value,
     });
@@ -223,6 +239,19 @@ export const useDawStore = defineStore("daw", () => {
         timeline.project.bpm,
         timeline.project.swing ?? 0,
       );
+    } else if (isPlayingSong.value && timeline.project) {
+      dawAudioEngine.updateLiveSong(
+        playlistLanes.value,
+        patterns.value,
+        channels.value,
+        timeline.project.bpm,
+        timeline.project.swing ?? 0,
+        {
+          enabled: loopEnabled.value,
+          startBeat: loopStartBeat.value,
+          endBeat: loopEndBeat.value,
+        },
+      );
     }
   }
 
@@ -232,6 +261,7 @@ export const useDawStore = defineStore("daw", () => {
     futureSnapshots.value.push(captureSnapshot());
     channels.value = prev.channels;
     patterns.value = prev.patterns;
+    playlistLanes.value = prev.playlistLanes;
     activePatternId.value = prev.activePatternId;
     selectedChannelId.value = prev.selectedChannelId;
     markDirtyAndSync();
@@ -244,10 +274,51 @@ export const useDawStore = defineStore("daw", () => {
     pastSnapshots.value.push(captureSnapshot());
     channels.value = next.channels;
     patterns.value = next.patterns;
+    playlistLanes.value = next.playlistLanes;
     activePatternId.value = next.activePatternId;
     selectedChannelId.value = next.selectedChannelId;
     markDirtyAndSync();
     return true;
+  }
+
+  function createDefaultPlaylistLanes(pid: string, starterPattern?: Pattern): PlaylistLane[] {
+    const laneNames = [
+      "Track 1 · Drums",
+      "Track 2 · Bass",
+      "Track 3 · Chords",
+      "Track 4 · Lead / Audio",
+    ];
+    return laneNames.map((name, idx) => {
+      const laneId = createUuid();
+      const items: PlaylistItem[] = [];
+      if (idx === 0 && starterPattern) {
+        items.push({
+          id: createUuid(),
+          lane_id: laneId,
+          kind: "pattern",
+          name: starterPattern.name,
+          color: starterPattern.color,
+          start_beat: 0,
+          length_beats: starterPattern.length_beats || stepCountToBeats(starterPattern.step_count),
+          offset_beats: 0,
+          pattern_id: starterPattern.id,
+          asset_id: null,
+          automation_clip_id: null,
+          storage_path: null,
+        });
+      }
+      return {
+        id: laneId,
+        project_id: pid,
+        name,
+        color: LANE_PALETTE[idx % LANE_PALETTE.length],
+        muted: false,
+        solo: false,
+        height_px: 56,
+        order: idx,
+        items,
+      };
+    });
   }
 
   function seedDefaultRack(pid: string): void {
@@ -355,6 +426,7 @@ export const useDawStore = defineStore("daw", () => {
     ];
     activePatternId.value = patId;
     selectedChannelId.value = kickId;
+    playlistLanes.value = createDefaultPlaylistLanes(pid, patterns.value[0]);
   }
 
   function ensureChannelStepsInPattern(pattern: Pattern, channelId: string): PatternChannelData {
@@ -443,6 +515,10 @@ export const useDawStore = defineStore("daw", () => {
         }
         activePatternId.value = patterns.value[0]?.id ?? null;
         selectedChannelId.value = channels.value[0]?.id ?? null;
+        playlistLanes.value =
+          data.playlist_lanes && data.playlist_lanes.length > 0
+            ? data.playlist_lanes
+            : createDefaultPlaylistLanes(pid, patterns.value[0]);
         dirty.value = false;
       }
 
@@ -495,10 +571,33 @@ export const useDawStore = defineStore("daw", () => {
           channel_data: pat.channel_data,
           order: idx,
         })),
+        playlist_lanes: playlistLanes.value.map((lane, laneIdx) => ({
+          id: lane.id,
+          name: lane.name,
+          color: lane.color,
+          muted: lane.muted,
+          solo: lane.solo,
+          height_px: lane.height_px,
+          order: laneIdx,
+          items: lane.items.map((item) => ({
+            id: item.id,
+            kind: item.kind,
+            name: item.name,
+            color: item.color,
+            start_beat: item.start_beat,
+            length_beats: item.length_beats,
+            offset_beats: item.offset_beats,
+            pattern_id: item.pattern_id,
+            asset_id: item.asset_id,
+            automation_clip_id: item.automation_clip_id,
+            storage_path: item.storage_path,
+          })),
+        })),
       });
 
       channels.value = saved.channels;
       patterns.value = saved.patterns;
+      playlistLanes.value = saved.playlist_lanes;
       if (!patterns.value.some((p) => p.id === activePatternId.value)) {
         activePatternId.value = patterns.value[0]?.id ?? null;
       }
@@ -845,6 +944,317 @@ export const useDawStore = defineStore("daw", () => {
     markDirtyAndSync();
   }
 
+  // --- Piano Roll note editing on activePattern + selectedChannel ---
+
+  function getNotesForChannel(channelId: string, patternId?: string): MidiNote[] {
+    const pat = patternId
+      ? (patterns.value.find((p) => p.id === patternId) ?? null)
+      : activePattern.value;
+    if (!pat) return [];
+    const data = ensureChannelStepsInPattern(pat, channelId);
+    return data.notes ?? [];
+  }
+
+  function setChannelNotes(channelId: string, notes: MidiNote[], recordHistory = true): void {
+    const pat = activePattern.value;
+    if (!pat) return;
+    if (recordHistory) recordUndoCheckpoint();
+    const data = ensureChannelStepsInPattern(pat, channelId);
+    data.notes = notes.map((n) => ({
+      pitch: Math.max(0, Math.min(127, Math.round(n.pitch))),
+      start: Math.max(0, Number(n.start.toFixed(4))),
+      duration: Math.max(0.0625, Number(n.duration.toFixed(4))),
+      velocity: Math.max(0.05, Math.min(1, Number(n.velocity.toFixed(3)))),
+    }));
+    // Expand pattern length automatically if notes extend past current length_beats
+    const maxNoteEnd = data.notes.reduce((acc, n) => Math.max(acc, n.start + n.duration), 0);
+    if (maxNoteEnd > pat.length_beats) {
+      pat.length_beats = Math.ceil(maxNoteEnd / 4) * 4;
+    }
+    markDirtyAndSync();
+  }
+
+  function quantizeChannelNotes(
+    channelId: string,
+    gridBeats: number,
+    selectedIndices?: Set<number>,
+  ): void {
+    const pat = activePattern.value;
+    if (!pat) return;
+    const current = getNotesForChannel(channelId);
+    if (current.length === 0) return;
+    setChannelNotes(
+      channelId,
+      quantizeNotes(current, gridBeats, selectedIndices, Math.max(pat.length_beats, 4)),
+    );
+  }
+
+  function transposeChannelNotes(
+    channelId: string,
+    semitones: number,
+    selectedIndices?: Set<number>,
+  ): void {
+    const current = getNotesForChannel(channelId);
+    if (current.length === 0) return;
+    setChannelNotes(channelId, transposeNotes(current, semitones, selectedIndices));
+  }
+
+  function duplicateChannelNotes(channelId: string, selectedIndices?: Set<number>): number[] {
+    const current = getNotesForChannel(channelId);
+    if (current.length === 0) return [];
+    const result = duplicateNotes(current, selectedIndices);
+    setChannelNotes(channelId, result.notes);
+    return result.addedIndices;
+  }
+
+  // --- Playlist Lanes & Items ---
+
+  function addPlaylistLane(name?: string): PlaylistLane | null {
+    if (!projectId.value) return null;
+    recordUndoCheckpoint();
+    const order = playlistLanes.value.length;
+    const lane: PlaylistLane = {
+      id: createUuid(),
+      project_id: projectId.value,
+      name: name ?? `Track ${order + 1}`,
+      color: LANE_PALETTE[order % LANE_PALETTE.length],
+      muted: false,
+      solo: false,
+      height_px: 56,
+      order,
+      items: [],
+    };
+    playlistLanes.value.push(lane);
+    markDirtyAndSync();
+    return lane;
+  }
+
+  function deletePlaylistLane(laneId: string): void {
+    if (playlistLanes.value.length <= 1) return;
+    recordUndoCheckpoint();
+    playlistLanes.value = playlistLanes.value
+      .filter((l) => l.id !== laneId)
+      .map((l, idx) => ({ ...l, order: idx }));
+    markDirtyAndSync();
+  }
+
+  function updatePlaylistLane(
+    laneId: string,
+    patch: Partial<Pick<PlaylistLane, "name" | "color" | "muted" | "solo" | "height_px">>,
+  ): void {
+    const lane = playlistLanes.value.find((l) => l.id === laneId);
+    if (!lane) return;
+    recordUndoCheckpoint();
+    if (patch.name !== undefined) lane.name = patch.name;
+    if (patch.color !== undefined) lane.color = patch.color;
+    if (patch.muted !== undefined) lane.muted = patch.muted;
+    if (patch.solo !== undefined) lane.solo = patch.solo;
+    if (patch.height_px !== undefined)
+      lane.height_px = Math.max(36, Math.min(180, patch.height_px));
+    markDirtyAndSync();
+  }
+
+  function placePatternOnLane(
+    laneId: string,
+    patternId: string,
+    startBeat: number,
+  ): PlaylistItem | null {
+    const lane = playlistLanes.value.find((l) => l.id === laneId);
+    const pat = patterns.value.find((p) => p.id === patternId);
+    if (!lane || !pat) return null;
+    recordUndoCheckpoint();
+    const item: PlaylistItem = {
+      id: createUuid(),
+      lane_id: lane.id,
+      kind: "pattern",
+      name: pat.name,
+      color: pat.color,
+      start_beat: Math.max(0, Number(startBeat.toFixed(4))),
+      length_beats: Math.max(0.25, pat.length_beats || stepCountToBeats(pat.step_count)),
+      offset_beats: 0,
+      pattern_id: pat.id,
+      asset_id: null,
+      automation_clip_id: null,
+      storage_path: null,
+    };
+    lane.items.push(item);
+    selectedPlaylistItemId.value = item.id;
+    markDirtyAndSync();
+    return item;
+  }
+
+  function placeAudioOnLane(
+    laneId: string,
+    options: {
+      name: string;
+      storagePath: string;
+      assetId?: string | null;
+      startBeat: number;
+      lengthBeats?: number;
+      color?: string;
+    },
+  ): PlaylistItem | null {
+    const lane = playlistLanes.value.find((l) => l.id === laneId);
+    if (!lane) return null;
+    recordUndoCheckpoint();
+    const item: PlaylistItem = {
+      id: createUuid(),
+      lane_id: lane.id,
+      kind: "audio",
+      name: options.name.slice(0, 120),
+      color: options.color ?? "#38bdf8",
+      start_beat: Math.max(0, Number(options.startBeat.toFixed(4))),
+      length_beats: Math.max(0.5, Number((options.lengthBeats ?? 4).toFixed(4))),
+      offset_beats: 0,
+      pattern_id: null,
+      asset_id: options.assetId ?? null,
+      automation_clip_id: null,
+      storage_path: options.storagePath,
+    };
+    lane.items.push(item);
+    selectedPlaylistItemId.value = item.id;
+    markDirtyAndSync();
+    return item;
+  }
+
+  function findPlaylistItem(itemId: string): { lane: PlaylistLane; item: PlaylistItem } | null {
+    for (const lane of playlistLanes.value) {
+      const item = lane.items.find((it) => it.id === itemId);
+      if (item) return { lane, item };
+    }
+    return null;
+  }
+
+  function movePlaylistItem(itemId: string, targetLaneId: string, newStartBeat: number): void {
+    const found = findPlaylistItem(itemId);
+    const targetLane = playlistLanes.value.find((l) => l.id === targetLaneId);
+    if (!found || !targetLane) return;
+    recordUndoCheckpoint();
+    const snappedStart = Math.max(0, Number(newStartBeat.toFixed(4)));
+    if (found.lane.id !== targetLane.id) {
+      found.lane.items = found.lane.items.filter((it) => it.id !== itemId);
+      found.item.lane_id = targetLane.id;
+      targetLane.items.push(found.item);
+    }
+    found.item.start_beat = snappedStart;
+    markDirtyAndSync();
+  }
+
+  function resizePlaylistItem(itemId: string, newLengthBeats: number): void {
+    const found = findPlaylistItem(itemId);
+    if (!found) return;
+    recordUndoCheckpoint();
+    found.item.length_beats = Math.max(0.25, Number(newLengthBeats.toFixed(4)));
+    markDirtyAndSync();
+  }
+
+  function duplicatePlaylistItem(itemId: string): PlaylistItem | null {
+    const found = findPlaylistItem(itemId);
+    if (!found) return null;
+    recordUndoCheckpoint();
+    const copy: PlaylistItem = {
+      ...deepClone(found.item),
+      id: createUuid(),
+      start_beat: Number((found.item.start_beat + found.item.length_beats).toFixed(4)),
+    };
+    found.lane.items.push(copy);
+    selectedPlaylistItemId.value = copy.id;
+    markDirtyAndSync();
+    return copy;
+  }
+
+  function slicePlaylistItem(
+    itemId: string,
+    splitBeat: number,
+  ): [PlaylistItem, PlaylistItem] | null {
+    const found = findPlaylistItem(itemId);
+    if (!found) return null;
+    const { lane, item } = found;
+    const relSplit = splitBeat - item.start_beat;
+    if (relSplit <= 0.25 || relSplit >= item.length_beats - 0.25) {
+      return null;
+    }
+    recordUndoCheckpoint();
+    const rightLen = Number((item.length_beats - relSplit).toFixed(4));
+    const rightItem: PlaylistItem = {
+      ...deepClone(item),
+      id: createUuid(),
+      start_beat: Number(splitBeat.toFixed(4)),
+      length_beats: rightLen,
+      offset_beats: Number(((item.offset_beats || 0) + relSplit).toFixed(4)),
+    };
+    item.length_beats = Number(relSplit.toFixed(4));
+    lane.items.push(rightItem);
+    selectedPlaylistItemId.value = rightItem.id;
+    markDirtyAndSync();
+    return [item, rightItem];
+  }
+
+  function deletePlaylistItem(itemId: string): void {
+    const found = findPlaylistItem(itemId);
+    if (!found) return;
+    recordUndoCheckpoint();
+    found.lane.items = found.lane.items.filter((it) => it.id !== itemId);
+    if (selectedPlaylistItemId.value === itemId) {
+      selectedPlaylistItemId.value = null;
+    }
+    markDirtyAndSync();
+  }
+
+  /**
+   * FL-style "Make Unique": clones the item's source Pattern into a brand-new Pattern
+   * and re-links ONLY this Playlist item to the forked Pattern, leaving all sibling instances intact.
+   */
+  function makePlaylistItemUnique(itemId: string): Pattern | null {
+    const found = findPlaylistItem(itemId);
+    if (!found || found.item.kind !== "pattern" || !found.item.pattern_id) return null;
+    const sourcePattern = patterns.value.find((p) => p.id === found.item.pattern_id);
+    if (!sourcePattern) return null;
+
+    recordUndoCheckpoint();
+    const order = patterns.value.length;
+    const baseName = sourcePattern.name.replace(/\s+#\d+$/, "");
+    let suffix = 2;
+    while (patterns.value.some((p) => p.name === `${baseName} #${suffix}`)) {
+      suffix += 1;
+    }
+    const forked: Pattern = {
+      ...deepClone(sourcePattern),
+      id: createUuid(),
+      name: `${baseName} #${suffix}`.slice(0, 120),
+      color: PATTERN_PALETTE[order % PATTERN_PALETTE.length],
+      order,
+    };
+    patterns.value.push(forked);
+    found.item.pattern_id = forked.id;
+    found.item.name = forked.name;
+    found.item.color = forked.color;
+    activePatternId.value = forked.id;
+    markDirtyAndSync();
+    return forked;
+  }
+
+  function setLoopRange(enabled: boolean, startBeat?: number, endBeat?: number): void {
+    loopEnabled.value = enabled;
+    if (startBeat !== undefined) loopStartBeat.value = Math.max(0, startBeat);
+    if (endBeat !== undefined) loopEndBeat.value = Math.max(loopStartBeat.value + 1, endBeat);
+    const timeline = useTimelineStore();
+    if (isPlayingSong.value && timeline.project) {
+      dawAudioEngine.updateLiveSong(
+        playlistLanes.value,
+        patterns.value,
+        channels.value,
+        timeline.project.bpm,
+        timeline.project.swing ?? 0,
+        {
+          enabled: loopEnabled.value,
+          startBeat: loopStartBeat.value,
+          endBeat: loopEndBeat.value,
+        },
+      );
+    }
+  }
+
   async function playActivePattern(): Promise<void> {
     const pat = activePattern.value;
     const timeline = useTimelineStore();
@@ -853,6 +1263,7 @@ export const useDawStore = defineStore("daw", () => {
       timeline.stopPlayback();
     }
     dawAudioEngine.setMetronome(timeline.metronomeEnabled);
+    isPlayingSong.value = false;
     isPlayingPattern.value = true;
     await dawAudioEngine.playPattern(
       pat,
@@ -874,9 +1285,56 @@ export const useDawStore = defineStore("daw", () => {
     );
   }
 
-  function stopPatternPlayback(): void {
-    dawAudioEngine.stopPattern(false);
+  async function playSongArrangement(startBeat?: number): Promise<void> {
+    const timeline = useTimelineStore();
+    if (!timeline.project) return;
+    if (timeline.isPlaying) {
+      timeline.stopPlayback();
+    }
+    dawAudioEngine.setMetronome(timeline.metronomeEnabled);
     isPlayingPattern.value = false;
+    isPlayingSong.value = true;
+    const seek = startBeat ?? currentBeat.value;
+    await dawAudioEngine.playSong(
+      playlistLanes.value,
+      patterns.value,
+      channels.value,
+      timeline.project.bpm,
+      timeline.project.swing ?? 0,
+      seek,
+      {
+        enabled: loopEnabled.value,
+        startBeat: loopStartBeat.value,
+        endBeat: loopEndBeat.value,
+      },
+      {
+        onTick: (beat, stepIndex) => {
+          currentBeat.value = beat;
+          currentStep.value = stepIndex;
+          timeline.playheadBeat = beat;
+        },
+        onStop: () => {
+          isPlayingSong.value = false;
+          currentStep.value = null;
+        },
+      },
+    );
+  }
+
+  function seekDawBeat(beat: number): void {
+    const clamped = Math.max(0, beat);
+    currentBeat.value = clamped;
+    const timeline = useTimelineStore();
+    timeline.playheadBeat = clamped;
+    if (timeline.project) {
+      dawAudioEngine.seekBeat(clamped, timeline.project.bpm);
+    }
+  }
+
+  function stopPatternPlayback(): void {
+    dawAudioEngine.stopAll(false);
+    isPlayingPattern.value = false;
+    isPlayingSong.value = false;
     currentStep.value = null;
     currentBeat.value = 0;
   }
@@ -889,10 +1347,18 @@ export const useDawStore = defineStore("daw", () => {
     }
   }
 
-  function auditionChannel(channelId: string): void {
+  async function toggleSongPlayback(): Promise<void> {
+    if (isPlayingSong.value) {
+      stopPatternPlayback();
+    } else {
+      await playSongArrangement();
+    }
+  }
+
+  function auditionChannel(channelId: string, pitch?: number): void {
     const ch = channels.value.find((c) => c.id === channelId);
     if (!ch) return;
-    void dawAudioEngine.auditionChannel(ch);
+    void dawAudioEngine.auditionChannel(ch, pitch);
   }
 
   function auditionSample(url: string): void {
@@ -904,8 +1370,10 @@ export const useDawStore = defineStore("daw", () => {
     projectId.value = null;
     channels.value = [];
     patterns.value = [];
+    playlistLanes.value = [];
     activePatternId.value = null;
     selectedChannelId.value = null;
+    selectedPlaylistItemId.value = null;
     assets.value = [];
     pastSnapshots.value = [];
     futureSnapshots.value = [];
@@ -917,8 +1385,10 @@ export const useDawStore = defineStore("daw", () => {
     projectId,
     channels,
     patterns,
+    playlistLanes,
     activePatternId,
     selectedChannelId,
+    selectedPlaylistItemId,
     activePattern,
     selectedChannel,
     starterSamples,
@@ -928,8 +1398,13 @@ export const useDawStore = defineStore("daw", () => {
     dirty,
     error,
     isPlayingPattern,
+    isPlayingSong,
+    isPlayingDaw,
     currentStep,
     currentBeat,
+    loopEnabled,
+    loopStartBeat,
+    loopEndBeat,
     canUndoDaw,
     canRedoDaw,
     loadProjectDaw,
@@ -953,9 +1428,29 @@ export const useDawStore = defineStore("daw", () => {
     setStepPitchOffset,
     fillChannelSteps,
     clearChannelSteps,
+    getNotesForChannel,
+    setChannelNotes,
+    quantizeChannelNotes,
+    transposeChannelNotes,
+    duplicateChannelNotes,
+    addPlaylistLane,
+    deletePlaylistLane,
+    updatePlaylistLane,
+    placePatternOnLane,
+    placeAudioOnLane,
+    movePlaylistItem,
+    resizePlaylistItem,
+    duplicatePlaylistItem,
+    slicePlaylistItem,
+    deletePlaylistItem,
+    makePlaylistItemUnique,
+    setLoopRange,
     playActivePattern,
+    playSongArrangement,
+    seekDawBeat,
     stopPatternPlayback,
     togglePatternPlayback,
+    toggleSongPlayback,
     auditionChannel,
     auditionSample,
     undoDaw,

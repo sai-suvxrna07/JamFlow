@@ -80,8 +80,9 @@ def db_engine(test_database_url: str) -> Generator[Engine, None, None]:
     with engine.begin() as conn:
         conn.execute(
             text(
-                "DROP TABLE IF EXISTS patterns, channels, jobs, assets, usage_quota, "
-                "clips, tracks, projects, profiles, alembic_version CASCADE"
+                "DROP TABLE IF EXISTS playlist_items, playlist_lanes, patterns, channels, "
+                "jobs, assets, usage_quota, clips, tracks, projects, profiles, "
+                "alembic_version CASCADE"
             )
         )
     command.upgrade(build_alembic_config(test_database_url), "head")
@@ -95,16 +96,18 @@ def clean_db(db_engine: Engine) -> Generator[Engine, None, None]:
     with db_engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE patterns, channels, jobs, assets, usage_quota, clips, tracks, "
-                "projects, profiles RESTART IDENTITY CASCADE"
+                "TRUNCATE TABLE playlist_items, playlist_lanes, patterns, channels, "
+                "jobs, assets, usage_quota, clips, tracks, projects, profiles "
+                "RESTART IDENTITY CASCADE"
             )
         )
     yield db_engine
     with db_engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE patterns, channels, jobs, assets, usage_quota, clips, tracks, "
-                "projects, profiles RESTART IDENTITY CASCADE"
+                "TRUNCATE TABLE playlist_items, playlist_lanes, patterns, channels, "
+                "jobs, assets, usage_quota, clips, tracks, projects, profiles "
+                "RESTART IDENTITY CASCADE"
             )
         )
 

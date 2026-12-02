@@ -106,6 +106,11 @@ class Project(Base):
         cascade="all, delete-orphan",
         order_by="Pattern.order",
     )
+    playlist_lanes: Mapped[list["PlaylistLane"]] = relationship(
+        back_populates="project",
+        cascade="all, delete-orphan",
+        order_by="PlaylistLane.order",
+    )
 
 
 class Track(Base):
@@ -510,3 +515,161 @@ class Pattern(Base):
     )
 
     project: Mapped[Project] = relationship(back_populates="patterns")
+
+
+class PlaylistLane(Base):
+    __tablename__ = "playlist_lanes"
+    __table_args__ = (
+        CheckConstraint(
+            "height_px >= 32 AND height_px <= 240",
+            name="ck_playlist_lanes_height_range",
+        ),
+        Index("ix_playlist_lanes_project_order", "project_id", "order"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    color: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="#2dd4bf",
+        server_default=text("'#2dd4bf'"),
+    )
+    muted: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    solo: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    height_px: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=64,
+        server_default=text("64"),
+    )
+    order: Mapped[int] = mapped_column(
+        "order",
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    project: Mapped[Project] = relationship(back_populates="playlist_lanes")
+    items: Mapped[list["PlaylistItem"]] = relationship(
+        back_populates="lane",
+        cascade="all, delete-orphan",
+        order_by="PlaylistItem.start_beat",
+    )
+
+
+class PlaylistItem(Base):
+    __tablename__ = "playlist_items"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('pattern', 'audio', 'automation')",
+            name="ck_playlist_items_kind",
+        ),
+        CheckConstraint("start_beat >= 0.0", name="ck_playlist_items_start_non_negative"),
+        CheckConstraint("length_beats > 0.0", name="ck_playlist_items_length_positive"),
+        CheckConstraint("offset_beats >= 0.0", name="ck_playlist_items_offset_non_negative"),
+        CheckConstraint(
+            "(kind = 'pattern' AND pattern_id IS NOT NULL) "
+            "OR kind = 'audio' OR kind = 'automation'",
+            name="ck_playlist_items_kind_ref",
+        ),
+        Index("ix_playlist_items_lane_start", "lane_id", "start_beat"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    lane_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("playlist_lanes.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    color: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="#2dd4bf",
+        server_default=text("'#2dd4bf'"),
+    )
+    start_beat: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=0.0,
+        server_default=text("0.0"),
+    )
+    length_beats: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=4.0,
+        server_default=text("4.0"),
+    )
+    offset_beats: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=0.0,
+        server_default=text("0.0"),
+    )
+    pattern_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("patterns.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    asset_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("assets.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    automation_clip_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+    )
+    storage_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    lane: Mapped[PlaylistLane] = relationship(back_populates="items")

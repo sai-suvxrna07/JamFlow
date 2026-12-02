@@ -7,16 +7,21 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from musico_api.auth import AuthenticatedUser, get_authed_db, get_current_user
-from musico_api.models import Asset, Channel, Pattern, Project
+from musico_api.models import Asset, Channel, Pattern, PlaylistItem, PlaylistLane, Project, Track
 from musico_api.schemas import (
     ChannelRead,
     DawProjectRead,
     DawSaveRequest,
+    PatternChannelData,
     PatternRead,
+    PlaylistItemRead,
+    PlaylistLaneRead,
     ProjectRead,
 )
 
 router = APIRouter(prefix="/projects", tags=["daw"])
+
+LEGACY_COLORS = ("#38bdf8", "#2dd4bf", "#f59e0b", "#a78bfa", "#fb7185", "#84cc16")
 
 
 def _load_owned_daw_project(
@@ -29,6 +34,8 @@ def _load_owned_daw_project(
         .options(
             selectinload(Project.channels),
             selectinload(Project.patterns),
+            selectinload(Project.playlist_lanes).selectinload(PlaylistLane.items),
+            selectinload(Project.tracks).selectinload(Track.clips),
         )
         .where(Project.id == project_id, Project.owner_id == owner_id)
     )
@@ -38,13 +45,151 @@ def _load_owned_daw_project(
     return project
 
 
+def _build_legacy_daw_projection(project: Project) -> DawProjectRead:
+    """Deterministically upgrade a Phase 2-4 tracks/clips project into DAW channels, patterns,
+    and playlist lanes on read without mutating or losing legacy tracks/clips."""
+    now = project.updated_at
+    sorted_tracks = sorted(project.tracks, key=lambda t: (t.order, t.created_at))
+
+    channels: list[ChannelRead] = []
+    patterns: list[PatternRead] = []
+    lanes: list[PlaylistLaneRead] = []
+
+    for idx, track in enumerate(sorted_tracks):
+        color = LEGACY_COLORS[idx % len(LEGACY_COLORS)]
+        lane_id = uuid.uuid5(project.id, f"legacy-lane-{track.id}")
+        lane_items: list[PlaylistItemRead] = []
+
+        if track.kind == "midi":
+            channel_id = uuid.uuid5(project.id, f"legacy-channel-{track.id}")
+            channels.append(
+                ChannelRead(
+                    id=channel_id,
+                    project_id=project.id,
+                    name=track.name,
+                    kind="synth",
+                    color=color,
+                    instrument_json={"waveform": "triangle", "rootNote": 60},
+                    asset_id=None,
+                    volume=min(2.0, max(0.0, track.gain)),
+                    pan=0.0,
+                    muted=track.muted,
+                    solo=track.solo,
+                    mixer_insert_index=min(16, idx + 1),
+                    order=len(channels),
+                    created_at=track.created_at,
+                    updated_at=now,
+                )
+            )
+            for clip in sorted(track.clips, key=lambda c: (c.start_beat, c.created_at)):
+                pat_id = uuid.uuid5(project.id, f"legacy-pattern-{clip.id}")
+                length_beats = max(1.0, float(clip.length_beats))
+                step_count: int = 16 if length_beats <= 4.0 else (32 if length_beats <= 8.0 else 64)
+                notes = clip.midi_json or []
+                patterns.append(
+                    PatternRead(
+                        id=pat_id,
+                        project_id=project.id,
+                        name=clip.name,
+                        color=color,
+                        length_beats=min(64.0, length_beats),
+                        step_count=step_count,  # type: ignore[arg-type]
+                        swing=0.0,
+                        channel_data={
+                            str(channel_id): PatternChannelData.model_validate(
+                                {"steps": [], "notes": notes}
+                            )
+                        },
+                        order=len(patterns),
+                        created_at=clip.created_at,
+                        updated_at=clip.updated_at,
+                    )
+                )
+                lane_items.append(
+                    PlaylistItemRead(
+                        id=uuid.uuid5(project.id, f"legacy-item-{clip.id}"),
+                        lane_id=lane_id,
+                        kind="pattern",
+                        name=clip.name,
+                        color=color,
+                        start_beat=clip.start_beat,
+                        length_beats=clip.length_beats,
+                        offset_beats=0.0,
+                        pattern_id=pat_id,
+                        asset_id=None,
+                        automation_clip_id=None,
+                        storage_path=None,
+                        created_at=clip.created_at,
+                        updated_at=clip.updated_at,
+                    )
+                )
+        else:
+            for clip in sorted(track.clips, key=lambda c: (c.start_beat, c.created_at)):
+                lane_items.append(
+                    PlaylistItemRead(
+                        id=uuid.uuid5(project.id, f"legacy-item-{clip.id}"),
+                        lane_id=lane_id,
+                        kind="audio",
+                        name=clip.name,
+                        color=color,
+                        start_beat=clip.start_beat,
+                        length_beats=clip.length_beats,
+                        offset_beats=0.0,
+                        pattern_id=None,
+                        asset_id=None,
+                        automation_clip_id=None,
+                        storage_path=clip.storage_path,
+                        created_at=clip.created_at,
+                        updated_at=clip.updated_at,
+                    )
+                )
+
+        lanes.append(
+            PlaylistLaneRead(
+                id=lane_id,
+                project_id=project.id,
+                name=track.name,
+                color=color,
+                muted=track.muted,
+                solo=track.solo,
+                height_px=64,
+                order=idx,
+                items=lane_items,
+                created_at=track.created_at,
+                updated_at=now,
+            )
+        )
+
+    return DawProjectRead(
+        project=ProjectRead.model_validate(project),
+        channels=channels,
+        patterns=patterns,
+        playlist_lanes=lanes,
+    )
+
+
 def _serialize_daw(project: Project) -> DawProjectRead:
+    if (
+        not project.channels
+        and not project.patterns
+        and not project.playlist_lanes
+        and project.tracks
+    ):
+        return _build_legacy_daw_projection(project)
+
     sorted_channels = sorted(project.channels, key=lambda c: (c.order, c.created_at))
     sorted_patterns = sorted(project.patterns, key=lambda p: (p.order, p.created_at))
+    sorted_lanes = sorted(project.playlist_lanes, key=lambda lane: (lane.order, lane.created_at))
+    lane_reads: list[PlaylistLaneRead] = []
+    for lane in sorted_lanes:
+        lane.items.sort(key=lambda item: (item.start_beat, item.created_at))
+        lane_reads.append(PlaylistLaneRead.model_validate(lane))
+
     return DawProjectRead(
         project=ProjectRead.model_validate(project),
         channels=[ChannelRead.model_validate(ch) for ch in sorted_channels],
         patterns=[PatternRead.model_validate(pat) for pat in sorted_patterns],
+        playlist_lanes=lane_reads,
     )
 
 
@@ -86,6 +231,11 @@ def save_daw_project(
     now = datetime.now(UTC)
 
     referenced_asset_ids = {ch.asset_id for ch in payload.channels if ch.asset_id is not None}
+    if payload.playlist_lanes is not None:
+        for lane_in in payload.playlist_lanes:
+            for item_in in lane_in.items:
+                if item_in.asset_id is not None:
+                    referenced_asset_ids.add(item_in.asset_id)
     _verify_owned_assets(db, owner_id=current_user.id, asset_ids=referenced_asset_ids)
 
     if payload.title is not None:
@@ -178,6 +328,90 @@ def save_daw_project(
     for pattern in list(project.patterns):
         if pattern.id not in kept_pattern_ids:
             project.patterns.remove(pattern)
+
+    # Flush patterns first so playlist_items FK references are valid
+    db.flush()
+
+    if payload.playlist_lanes is not None:
+        for lane_in in payload.playlist_lanes:
+            for item_in in lane_in.items:
+                if item_in.kind == "pattern" and item_in.pattern_id not in kept_pattern_ids:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            "Playlist pattern item references a pattern that does not exist "
+                            "in this project."
+                        ),
+                    )
+
+        existing_lanes = {lane.id: lane for lane in project.playlist_lanes}
+        kept_lane_ids: set[uuid.UUID] = set()
+        for idx, lane_in in enumerate(payload.playlist_lanes):
+            lane = existing_lanes.get(lane_in.id) if lane_in.id else None
+            if lane is None:
+                lane = PlaylistLane(
+                    id=lane_in.id or uuid.uuid4(),
+                    project_id=project.id,
+                    name=lane_in.name,
+                    color=lane_in.color,
+                    muted=lane_in.muted,
+                    solo=lane_in.solo,
+                    height_px=lane_in.height_px,
+                    order=lane_in.order if lane_in.order is not None else idx,
+                )
+                project.playlist_lanes.append(lane)
+                existing_items: dict[uuid.UUID, PlaylistItem] = {}
+            else:
+                lane.name = lane_in.name
+                lane.color = lane_in.color
+                lane.muted = lane_in.muted
+                lane.solo = lane_in.solo
+                lane.height_px = lane_in.height_px
+                lane.order = lane_in.order if lane_in.order is not None else idx
+                lane.updated_at = now
+                existing_items = {item.id: item for item in lane.items}
+            kept_lane_ids.add(lane.id)
+
+            kept_item_ids: set[uuid.UUID] = set()
+            for item_in in lane_in.items:
+                item = existing_items.get(item_in.id) if item_in.id else None
+                if item is None:
+                    item = PlaylistItem(
+                        id=item_in.id or uuid.uuid4(),
+                        lane_id=lane.id,
+                        kind=item_in.kind,
+                        name=item_in.name,
+                        color=item_in.color,
+                        start_beat=item_in.start_beat,
+                        length_beats=item_in.length_beats,
+                        offset_beats=item_in.offset_beats,
+                        pattern_id=item_in.pattern_id,
+                        asset_id=item_in.asset_id,
+                        automation_clip_id=item_in.automation_clip_id,
+                        storage_path=item_in.storage_path,
+                    )
+                    lane.items.append(item)
+                else:
+                    item.kind = item_in.kind
+                    item.name = item_in.name
+                    item.color = item_in.color
+                    item.start_beat = item_in.start_beat
+                    item.length_beats = item_in.length_beats
+                    item.offset_beats = item_in.offset_beats
+                    item.pattern_id = item_in.pattern_id
+                    item.asset_id = item_in.asset_id
+                    item.automation_clip_id = item_in.automation_clip_id
+                    item.storage_path = item_in.storage_path
+                    item.updated_at = now
+                kept_item_ids.add(item.id)
+
+            for item in list(lane.items):
+                if item.id not in kept_item_ids:
+                    lane.items.remove(item)
+
+        for lane in list(project.playlist_lanes):
+            if lane.id not in kept_lane_ids:
+                project.playlist_lanes.remove(lane)
 
     db.flush()
     db.expire(project)
