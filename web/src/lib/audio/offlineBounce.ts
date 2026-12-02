@@ -1,0 +1,312 @@
+import * as Tone from "tone";
+
+import type { Channel, MixerInsert, Pattern, PlaylistLane } from "../api";
+import {
+  compilePatternSchedule,
+  compileSongSchedule,
+  type ScheduledNoteEvent,
+  stepCountToBeats,
+} from "./scheduler";
+
+/**
+ * Encodes stereo Float32 PCM channels (-1..+1) into a standard 16-bit signed PCM RIFF/WAVE file.
+ */
+export function encodeWav16Bit(
+  left: Float32Array,
+  right: Float32Array,
+  sampleRate: number,
+): Uint8Array {
+  const numFrames = Math.min(left.length, right.length);
+  const numChannels = 2;
+  const bytesPerSample = 2;
+  const blockAlign = numChannels * bytesPerSample;
+  const byteRate = sampleRate * blockAlign;
+  const dataSize = numFrames * blockAlign;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  const writeAscii = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i++) {
+      view.setUint8(offset + i, text.charCodeAt(i));
+    }
+  };
+
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + dataSize, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM fmt chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, 16, true); // bits per sample
+  writeAscii(36, "data");
+  view.setUint32(40, dataSize, true);
+
+  let pos = 44;
+  for (let i = 0; i < numFrames; i++) {
+    const l = Math.max(-1, Math.min(1, left[i] ?? 0));
+    const r = Math.max(-1, Math.min(1, right[i] ?? 0));
+    view.setInt16(pos, l < 0 ? Math.round(l * 0x8000) : Math.round(l * 0x7fff), true);
+    pos += 2;
+    view.setInt16(pos, r < 0 ? Math.round(r * 0x8000) : Math.round(r * 0x7fff), true);
+    pos += 2;
+  }
+
+  return new Uint8Array(buffer);
+}
+
+export interface ParsedWavHeader {
+  riff: string;
+  wave: string;
+  channels: number;
+  sampleRate: number;
+  bitsPerSample: number;
+  dataBytes: number;
+  durationSec: number;
+  hasNonZeroAudio: boolean;
+}
+
+export function inspectWavBytes(bytes: Uint8Array): ParsedWavHeader {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const ascii = (o: number, n: number) => String.fromCharCode(...Array.from(bytes.slice(o, o + n)));
+  const channels = view.getUint16(22, true);
+  const sampleRate = view.getUint32(24, true);
+  const bitsPerSample = view.getUint16(34, true);
+  const dataBytes = view.getUint32(40, true);
+  const bytesPerFrame = channels * (bitsPerSample / 8);
+  const durationSec =
+    bytesPerFrame > 0 && sampleRate > 0 ? dataBytes / bytesPerFrame / sampleRate : 0;
+
+  let hasNonZeroAudio = false;
+  for (let i = 44; i + 1 < bytes.length; i += 2) {
+    if (view.getInt16(i, true) !== 0) {
+      hasNonZeroAudio = true;
+      break;
+    }
+  }
+  return {
+    riff: ascii(0, 4),
+    wave: ascii(8, 4),
+    channels,
+    sampleRate,
+    bitsPerSample,
+    dataBytes,
+    durationSec,
+    hasNonZeroAudio,
+  };
+}
+
+function midiToFreq(pitch: number): number {
+  return 440 * Math.pow(2, (pitch - 69) / 12);
+}
+
+/**
+ * Deterministic software stereo PCM synthesizer used as an instant fallback
+ * if WebAudio OfflineAudioContext is unavailable or yields silence in headless environments.
+ */
+export function synthesizeEventsToStereoPcm(
+  events: ScheduledNoteEvent[],
+  channels: Channel[],
+  mixerInserts: MixerInsert[],
+  bpm: number,
+  durationSec: number,
+  sampleRate = 44100,
+): { left: Float32Array; right: Float32Array } {
+  const totalFrames = Math.max(1, Math.round(durationSec * sampleRate));
+  const left = new Float32Array(totalFrames);
+  const right = new Float32Array(totalFrames);
+
+  const channelMap = new Map(channels.map((c) => [c.id, c]));
+  const insertMap = new Map(mixerInserts.map((ins) => [ins.insert_index, ins]));
+  const master = insertMap.get(0);
+  const masterGain = master && !master.muted ? master.volume : master ? 0 : 0.9;
+  const secPerBeat = 60 / Math.max(20, bpm);
+
+  for (const ev of events) {
+    const ch = channelMap.get(ev.channelId);
+    const ins = ch ? insertMap.get(ch.mixer_insert_index) : undefined;
+    if (ins?.muted) continue;
+
+    const gain = (ch?.volume ?? 0.8) * (ins?.volume ?? 0.85) * masterGain * ev.velocity * 0.25;
+    if (gain <= 0.0001) continue;
+
+    const pan = Math.max(-1, Math.min(1, (ch?.pan ?? 0) + (ins?.pan ?? 0)));
+    const gainL = gain * Math.cos(((pan + 1) * Math.PI) / 4);
+    const gainR = gain * Math.sin(((pan + 1) * Math.PI) / 4);
+
+    const startFrame = Math.max(0, Math.round(ev.beat * secPerBeat * sampleRate));
+    const durFrames = Math.max(64, Math.round(ev.durationBeats * secPerBeat * sampleRate));
+    const endFrame = Math.min(totalFrames, startFrame + durFrames);
+    const freq = midiToFreq(ev.pitch);
+    const isPerc = ch?.kind === "sampler" || ch?.kind === "drum_kit";
+
+    for (let f = startFrame; f < endFrame; f++) {
+      const t = (f - startFrame) / sampleRate;
+      const env = isPerc
+        ? Math.exp(-t * 14)
+        : Math.min(1, t / 0.01) * Math.min(1, (endFrame - f) / (sampleRate * 0.02 + 1));
+      const sample = isPerc
+        ? Math.sin(2 * Math.PI * (freq * 0.35 * Math.exp(-t * 10) + 45) * t) * env
+        : (Math.sin(2 * Math.PI * freq * t) * 0.7 + Math.sin(4 * Math.PI * freq * t) * 0.3) * env;
+      left[f] = (left[f] ?? 0) + sample * gainL;
+      right[f] = (right[f] ?? 0) + sample * gainR;
+    }
+  }
+
+  // Soft clip limiter to prevent harsh digital clipping
+  for (let i = 0; i < totalFrames; i++) {
+    left[i] = Math.tanh(left[i] ?? 0);
+    right[i] = Math.tanh(right[i] ?? 0);
+  }
+  return { left, right };
+}
+
+export interface BounceWavOptions {
+  mode: "pat" | "song";
+  bpm: number;
+  swing: number;
+  channels: Channel[];
+  patterns: Pattern[];
+  activePattern: Pattern | null;
+  playlistLanes: PlaylistLane[];
+  mixerInserts: MixerInsert[];
+  sampleRate?: number;
+}
+
+export async function renderDawToWavBytes(options: BounceWavOptions): Promise<Uint8Array> {
+  const sampleRate = options.sampleRate ?? 44100;
+  const secPerBeat = 60 / Math.max(20, options.bpm);
+
+  let events: ScheduledNoteEvent[] = [];
+  let totalBeats = 4;
+
+  if (options.mode === "pat" && options.activePattern) {
+    events = compilePatternSchedule(options.activePattern, options.channels, options.swing);
+    totalBeats = Math.max(
+      4,
+      options.activePattern.length_beats || stepCountToBeats(options.activePattern.step_count),
+    );
+  } else {
+    const song = compileSongSchedule(
+      options.playlistLanes,
+      options.patterns,
+      options.channels,
+      options.swing,
+    );
+    events = song.notes;
+    totalBeats = song.totalBeats;
+    if (events.length === 0 && options.activePattern) {
+      events = compilePatternSchedule(options.activePattern, options.channels, options.swing);
+      totalBeats = Math.max(
+        4,
+        options.activePattern.length_beats || stepCountToBeats(options.activePattern.step_count),
+      );
+    }
+  }
+
+  const durationSec = Math.min(180, Math.max(1, totalBeats * secPerBeat + 0.35));
+
+  // Attempt Tone.Offline rendering first in real browser environments
+  if (typeof window !== "undefined" && typeof OfflineAudioContext !== "undefined") {
+    try {
+      const channelMap = new Map(options.channels.map((c) => [c.id, c]));
+      const insertMap = new Map(options.mixerInserts.map((ins) => [ins.insert_index, ins]));
+      const master = insertMap.get(0);
+      const masterVol = master && !master.muted ? master.volume : master ? 0 : 0.9;
+
+      const audioBuffer = await Tone.Offline(
+        ({ transport }) => {
+          const limiter = new Tone.Limiter(-0.5).toDestination();
+          const masterGain = new Tone.Gain(masterVol).connect(limiter);
+          const synthByCh = new Map<string, Tone.PolySynth>();
+
+          for (const ch of options.channels) {
+            const ins = insertMap.get(ch.mixer_insert_index);
+            if (ins?.muted) continue;
+            const panner = new Tone.Panner(
+              Math.max(-1, Math.min(1, ch.pan + (ins?.pan ?? 0))),
+            ).connect(masterGain);
+            const gain = new Tone.Gain(ch.volume * (ins?.volume ?? 0.85)).connect(panner);
+            const synth = new Tone.PolySynth(Tone.Synth, {
+              oscillator: { type: ch.kind === "synth" ? "sawtooth" : "triangle" },
+              envelope: {
+                attack: ch.kind === "sampler" || ch.kind === "drum_kit" ? 0.003 : 0.015,
+                decay: ch.kind === "sampler" || ch.kind === "drum_kit" ? 0.14 : 0.2,
+                sustain: ch.kind === "sampler" || ch.kind === "drum_kit" ? 0.05 : 0.45,
+                release: 0.15,
+              },
+            }).connect(gain);
+            synthByCh.set(ch.id, synth);
+          }
+
+          transport.bpm.value = options.bpm;
+          for (const ev of events) {
+            const synth = synthByCh.get(ev.channelId);
+            if (!synth) continue;
+            const timeSec = ev.beat * secPerBeat;
+            const durSec = Math.max(0.04, ev.durationBeats * secPerBeat);
+            const freq = midiToFreq(ev.pitch);
+            transport.schedule((time) => {
+              synth.triggerAttackRelease(freq, durSec, time, ev.velocity);
+            }, timeSec);
+          }
+          transport.start(0);
+        },
+        durationSec,
+        2,
+        sampleRate,
+      );
+
+      const left = audioBuffer.getChannelData(0);
+      const right = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : left;
+      const wav = encodeWav16Bit(left, right, audioBuffer.sampleRate);
+      if (events.length === 0 || inspectWavBytes(wav).hasNonZeroAudio) {
+        return wav;
+      }
+      // If Tone.Offline produced silence despite active events (e.g., restricted headless context),
+      // fall through to deterministic PCM synthesis.
+      void channelMap;
+    } catch {
+      // Fall through to deterministic software PCM renderer
+    }
+  }
+
+  const { left, right } = synthesizeEventsToStereoPcm(
+    events,
+    options.channels,
+    options.mixerInserts,
+    options.bpm,
+    durationSec,
+    sampleRate,
+  );
+  return encodeWav16Bit(left, right, sampleRate);
+}
+
+export async function downloadDawWav(
+  projectTitle: string,
+  options: BounceWavOptions,
+): Promise<Uint8Array> {
+  const bytes = await renderDawToWavBytes(options);
+  const safeName =
+    projectTitle
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "") || "musico-mix";
+
+  const copy = new Uint8Array(bytes.length);
+  copy.set(bytes);
+  const blob = new Blob([copy.buffer], { type: "audio/wav" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = `${safeName}.wav`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(url);
+  return bytes;
+}

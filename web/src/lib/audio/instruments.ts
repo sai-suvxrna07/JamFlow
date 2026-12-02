@@ -8,6 +8,7 @@ interface VoiceRecord {
   kind: Channel["kind"];
   sampleUrl: string | null;
   waveform: string;
+  mixerInsertIndex: number;
   instrument: Tone.Sampler | Tone.PolySynth;
   fallbackSynth: Tone.Synth | null;
   panner: Tone.Panner;
@@ -33,27 +34,46 @@ function midiToNoteName(midi: number): string {
 export class ChannelVoicePool {
   private readonly voices = new Map<string, VoiceRecord>();
   private destination: Tone.ToneAudioNode | null = null;
+  private destinationResolver: ((insertIndex: number) => Tone.ToneAudioNode) | null = null;
   private previewPlayer: Tone.Player | null = null;
   private previewGain: Tone.Gain | null = null;
 
-  setDestination(dest: Tone.ToneAudioNode): void {
-    this.destination = dest;
+  setDestinationResolver(resolver: (insertIndex: number) => Tone.ToneAudioNode): void {
+    this.destinationResolver = resolver;
     for (const voice of this.voices.values()) {
       voice.gain.disconnect();
-      voice.gain.connect(dest);
+      voice.gain.connect(resolver(voice.mixerInsertIndex));
     }
     if (this.previewGain) {
       this.previewGain.disconnect();
-      this.previewGain.connect(dest);
+      this.previewGain.connect(resolver(0));
     }
   }
 
-  private getOutput(): Tone.ToneAudioNode {
+  setDestination(dest: Tone.ToneAudioNode): void {
+    this.destination = dest;
+    if (!this.destinationResolver) {
+      for (const voice of this.voices.values()) {
+        voice.gain.disconnect();
+        voice.gain.connect(dest);
+      }
+      if (this.previewGain) {
+        this.previewGain.disconnect();
+        this.previewGain.connect(dest);
+      }
+    }
+  }
+
+  private getOutput(insertIndex = 0): Tone.ToneAudioNode {
+    if (this.destinationResolver) {
+      return this.destinationResolver(insertIndex);
+    }
     return this.destination ?? Tone.getDestination();
   }
 
   private createVoice(channel: Channel): VoiceRecord {
-    const output = this.getOutput();
+    const insertIdx = Math.max(0, Math.min(16, Math.round(channel.mixer_insert_index ?? 0)));
+    const output = this.getOutput(insertIdx);
     const gain = new Tone.Gain(channel.muted ? 0 : channel.volume).connect(output);
     const panner = new Tone.Panner(channel.pan).connect(gain);
 
@@ -80,6 +100,7 @@ export class ChannelVoicePool {
         kind: channel.kind,
         sampleUrl,
         waveform,
+        mixerInsertIndex: insertIdx,
         instrument: null as unknown as Tone.Sampler,
         fallbackSynth,
         panner,
@@ -120,6 +141,7 @@ export class ChannelVoicePool {
         kind: channel.kind,
         sampleUrl: null,
         waveform,
+        mixerInsertIndex: insertIdx,
         instrument: fm,
         fallbackSynth: null,
         panner,
@@ -143,6 +165,7 @@ export class ChannelVoicePool {
       kind: channel.kind,
       sampleUrl: null,
       waveform: oscType,
+      mixerInsertIndex: insertIdx,
       instrument: synth,
       fallbackSynth: null,
       panner,
@@ -185,6 +208,16 @@ export class ChannelVoicePool {
         this.voices.set(channel.id, voice);
       } else {
         voice = existing;
+        const nextInsert = Math.max(0, Math.min(16, Math.round(channel.mixer_insert_index ?? 0)));
+        if (voice.mixerInsertIndex !== nextInsert) {
+          voice.mixerInsertIndex = nextInsert;
+          try {
+            voice.gain.disconnect();
+            voice.gain.connect(this.getOutput(nextInsert));
+          } catch {
+            // ignore disconnect errors in headless browsers
+          }
+        }
       }
 
       const effectiveGain = channel.muted || (anySolo && !channel.solo) ? 0 : channel.volume;
