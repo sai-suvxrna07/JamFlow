@@ -55,8 +55,8 @@ jobs:
       - name: Verify migrations apply from zero
         run: alembic -c api/alembic.ini upgrade head
 
-      - name: Test (pytest including DB RLS & API isolation)
-        run: pytest api/tests worker/tests -v
+      - name: Test & coverage gate (>= 80% on api core)
+        run: pytest --cov=musico_api --cov-report=term-missing --cov-fail-under=80 api/tests worker/tests -v
 
   web:
     name: Web (Vue 3 + Vite)
@@ -85,8 +85,14 @@ jobs:
       - name: Typecheck (vue-tsc)
         run: npm run typecheck
 
-      - name: Test (vitest)
+      - name: Unit tests (vitest)
         run: npm test
 
       - name: Build (vite)
         run: npm run build
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: E2E test (Playwright)
+        run: npm run test:e2e

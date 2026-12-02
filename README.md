@@ -1,97 +1,103 @@
 # Musico
 
-Musico is an AI-assisted music sketchpad built as a monorepo with a Vue 3 web client, a FastAPI backend, and a Postgres-polling background worker (`SELECT ... FOR UPDATE SKIP LOCKED`).
+An AI-assisted browser music studio for generating MIDI melodies, exploring `music21` chord progressions, separating stems via async background jobs, and arranging tracks with Tone.js playback and `.mid` export.
 
-> **Note on legacy directories:** `frontend/` and `backend/` are the legacy JamFlow prototype. They are intentionally kept in place for now because the live Vercel site still builds from `frontend/`, and will be removed once Musico reaches feature parity.
+## Architecture
 
-## Monorepo structure
+```
+                     +-------------------------------+
+                     |   Vercel (web/ Vue 3 + Vite)  |
+                     | Tone.js · @tonejs/midi · Pinia|
+                     +---------------+---------------+
+                                     | HTTPS (Supabase JWT)
+                                     v
++-----------------------+    +-------+-----------------------+
+|  Supabase Auth + RLS  |<-->|  Render Web Service (api/)    |
+|  Postgres 16 + Storage|    |  FastAPI · SQLAlchemy · mido  |
+|  (private buckets)    |    |  music21 · OpenAI / Gemini    |
++-----------+-----------+    +-------+-----------------------+
+            ^                        | INSERT INTO jobs (queued)
+            |                        v
+            |                +-------+-----------------------+
+            +--------------->| Render Worker (worker/)       |
+            SELECT ... FOR   | Postgres SKIP LOCKED loop     |
+            UPDATE SKIP      | Demucs (Replicate / mock)     |
+            LOCKED           +-------------------------------+
+```
 
-- `web/` — Vue 3 + Vite + TypeScript + Pinia frontend with Supabase Auth + Projects UI (Vercel)
-- `api/` — FastAPI + Pydantic v2 + SQLAlchemy 2.x + Alembic backend with Supabase JWT verification & RLS (Render)
-- `worker/` — Postgres-polling background job worker (Render)
-- `docker-compose.yml` — Optional local Postgres 16 container for development and tests
-- `Makefile` — Common install, dev, migrate, lint, format, test, and database commands
+## Monorepo Layout
 
-## Prerequisites
+- `web/` — Vue 3 + Vite + TypeScript + Pinia frontend (`Tone.js`, `@tonejs/midi`, `WaveSurfer.js`, Vitest, Playwright E2E)
+- `api/` — FastAPI + Pydantic v2 + SQLAlchemy 2.x + Alembic backend (`music21`, `mido`, swappable AI providers, RLS on every table)
+- `worker/` — Standalone Postgres-polling background worker (`SELECT ... FOR UPDATE SKIP LOCKED`, no Redis)
+- `docs/models.md` — Model & library licenses (including Meta MusicGen `CC-BY-NC 4.0` non-commercial notice) and GPU budget guardrails
+- `render.yaml` — Render Blueprint for `musico-api` + `musico-worker` (free tier)
+- `web/vercel.json` — Vercel SPA config for deploying `web/`
+- `frontend/` & `backend/` — Legacy JamFlow prototype (retained until Musico is live on Vercel + Render, then removed in a cleanup PR)
 
-- Python 3.11+
-- Node.js 22+ and npm
-- Docker (for `make db-up`) or a local Postgres 16 instance
+## Local Development
 
-## Quick start (local Postgres, no Supabase account required for backend tests)
+### Prerequisites
 
-1. Copy the example environment file:
+- Python 3.11+ (`python3.12` recommended)
+- Node.js 20+ (22 recommended)
+- PostgreSQL 16 (via `make db-up` with Docker Compose or a local Postgres instance)
 
-   ```bash
-   cp .env.example .env
-   ```
+### Setup & Run
 
-   `.env` is gitignored. Never expose `SUPABASE_SERVICE_ROLE_KEY` or `SUPABASE_JWT_SECRET` in `web/` or any `VITE_*` variable.
+```bash
+cp .env.example .env
+make install
+make db-up            # or point DATABASE_URL in .env to your local Postgres
+make migrate          # applies Alembic migrations 0001..0004 (tables + RLS)
+make dev              # starts FastAPI (:8000) and Vite (:5173)
+```
 
-2. Install dependencies:
+In a second terminal, start the background job worker:
 
-   ```bash
-   make install
-   ```
+```bash
+make dev-worker
+```
 
-3. Start local Postgres and apply Alembic migrations from zero:
+Verify health:
 
-   ```bash
-   make db-up
-   make migrate
-   ```
+```bash
+curl http://localhost:8000/healthz
+# {"status":"ok","service":"musico-api"}
+```
 
-4. Start the web app (`http://localhost:5173`) and API (`http://localhost:8000`) together:
+### Tests, Coverage & Linting
 
-   ```bash
-   make dev
-   ```
+```bash
+make lint             # Ruff check/format, ESLint, Prettier, vue-tsc
+make test             # Pytest (>= 80% coverage gate on api/) + Vitest
+make test-e2e         # Playwright Chromium E2E (login -> project -> melody -> play)
+```
 
-5. Run lint and tests (includes migration-from-zero, DB-level RLS, and API-level isolation tests):
+## Model Licenses & Safety Notices
 
-   ```bash
-   make lint
-   TEST_DATABASE_URL=postgresql://musico:musico@localhost:5432/musico make test
-   ```
+See [`docs/models.md`](docs/models.md) for the complete table. Key points:
 
-## Supabase setup (free tier)
+- **Audio/Theory libraries**: Tone.js (MIT), `@tonejs/midi` (MIT), WaveSurfer.js (BSD-3), `mido` (MIT), `music21` (BSD-3).
+- **Demucs (`htdemucs`)**: MIT license. Users are reminded in the UI to upload only audio they have rights to process (max 20 MB / 5 min).
+- **Meta MusicGen (`facebook/musicgen-small`)**: Code is MIT, **weights are CC-BY-NC 4.0 (non-commercial only)**. Disabled by default (`ENABLE_MUSICGEN=false`).
+- **Paid GPU guardrail**: Paid GPU calls are disabled by default (`ENABLE_PAID_GPU=false`, `MONTHLY_GPU_BUDGET_USD=0.0`). Set `REPLICATE_API_TOKEN`, `ENABLE_PAID_GPU=true`, and an explicit `MONTHLY_GPU_BUDGET_USD` cap before enabling live GPU jobs.
 
-To enable live Magic Link + GitHub OAuth sign-in in the browser:
+## Deployment (Supabase + Render + Vercel)
 
-1. **Create a project**: Sign in to [supabase.com/dashboard](https://supabase.com/dashboard), click **New project**, pick a region close to you, and save the database password.
-2. **Configure Auth URLs**: In Supabase, go to **Authentication → URL Configuration**, set **Site URL** to `http://localhost:5173`, and add `http://localhost:5173` under **Redirect URLs**.
-3. **Enable Email Magic Link**: Under **Authentication → Providers → Email**, keep **Enable Email provider** turned on.
-4. **Enable GitHub OAuth**:
-   - In GitHub, open **Settings → Developer settings → OAuth Apps → New OAuth App**.
-   - Set **Homepage URL** to `http://localhost:5173` and **Authorization callback URL** to `https://<your-project-ref>.supabase.co/auth/v1/callback`.
-   - Copy the GitHub **Client ID** and **Client Secret** into Supabase under **Authentication → Providers → GitHub** and save.
-5. **Fill `.env`** (from Supabase **Project Settings → API** and **Project Settings → Database → Connect**):
-   - `VITE_SUPABASE_URL` and `SUPABASE_URL` → Project URL (`https://<ref>.supabase.co`)
-   - `VITE_SUPABASE_ANON_KEY` and `SUPABASE_ANON_KEY` → `anon` `public` key
-   - `SUPABASE_SERVICE_ROLE_KEY` → `service_role` key (backend/worker only — never `VITE_*`)
-   - `SUPABASE_JWT_SECRET` → Legacy JWT Secret (under **Project Settings → API → JWT Keys / JWT Secret**)
-   - `DATABASE_URL` → Postgres URI connection string (replace `[YOUR-PASSWORD]` with your DB password)
-6. **Apply migrations to Supabase** and launch locally:
-
-   ```bash
-   make migrate
-   make dev
-   ```
-
-## Common commands
-
-| Command | Description |
-| --- | --- |
-| `make install` | Create `.venv`, install `api/` + `worker/`, and install `web/` deps |
-| `make dev` | Run `web/` (Vite) and `api/` (FastAPI) concurrently |
-| `make dev-worker` | Run the `worker/` polling loop |
-| `make migrate` | Apply Alembic migrations to `head` |
-| `make migrate-down` | Roll back the latest Alembic migration |
-| `make lint` | Run `ruff check`, `ruff format --check`, `eslint`, `prettier --check`, and `vue-tsc` |
-| `make format` | Auto-format Python and frontend code |
-| `make test` | Run `pytest` (`api/` + `worker/`) and `vitest` (`web/`) |
-| `make db-up` / `make db-down` | Start / stop optional local Postgres 16 |
-
-## Model licensing note
-
-When optional text-to-audio generation (Meta MusicGen) is added in a later phase, note that MusicGen model weights are licensed under **CC-BY-NC 4.0** (non-commercial use only). Full model license and cost notes will live in `docs/models.md`.
+1. **Supabase**:
+   - Create a Supabase project, enable **Email Magic Link** and **GitHub OAuth** in Authentication -> Providers, and create a private storage bucket named `musico-audio`.
+   - Copy `Project URL`, `anon` key, `service_role` key (backend/worker ONLY — never expose to `web/`), `JWT Secret`, and the Postgres `DATABASE_URL` (Direct or Session pooler URI).
+2. **Render (`api/` + `worker/`)**:
+   - In Render Dashboard, choose **New -> Blueprint** and connect `sai-suvxrna07/JamFlow`. Render reads `render.yaml` and creates `musico-api` (web service, `/healthz`) and `musico-worker` (background worker) on the free tier.
+   - Fill in the `sync: false` secrets on both services (`DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`, `CORS_ORIGINS=https://<your-vercel-url>`, and optional `OPENAI_API_KEY` or `GEMINI_API_KEY`).
+   - Migrations (`alembic upgrade head`) run automatically on `musico-api` boot.
+3. **Vercel (`web/`)**:
+   - Create a **new Vercel project** (e.g. `musico-web`) linked to `sai-suvxrna07/JamFlow` with **Root Directory = `web`** (this keeps the legacy `jam-flow` Vercel deployment intact during cutover).
+   - Set Environment Variables in Vercel:
+     - `VITE_API_URL=https://<your-musico-api>.onrender.com`
+     - `VITE_SUPABASE_URL=https://<your-project>.supabase.co`
+     - `VITE_SUPABASE_ANON_KEY=<your-supabase-anon-key>`
+   - Add your live Vercel URL to Supabase Authentication -> URL Configuration (Site URL + Redirect URLs) and to Render's `CORS_ORIGINS`.
+4. **Legacy Cleanup**:
+   - Once Musico is verified live end-to-end on Vercel + Render, retire the old `jam-flow` Vercel project (or point its domain to `musico-web`) and open a cleanup PR deleting legacy `frontend/` and `backend/`.

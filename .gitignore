@@ -6,6 +6,8 @@ node_modules/
 out/
 dist/
 .vercel/
+playwright-report/
+test-results/
 
 # Python
 .venv/

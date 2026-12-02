@@ -6,7 +6,7 @@ VENV ?= .venv
 API_PORT ?= 8000
 WEB_PORT ?= 5173
 
-.PHONY: help install install-py install-web dev dev-api dev-web dev-worker migrate migrate-down lint format test db-up db-down
+.PHONY: help install install-py install-web dev dev-api dev-web dev-worker migrate migrate-down lint format test test-e2e db-up db-down
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -75,9 +75,12 @@ format: ## Auto-format Python (ruff) and web (prettier) code
 	"$(VENV)/bin/ruff" format api worker
 	npm --prefix web run format
 
-test: ## Run Python (pytest) and web (vitest) test suites
-	"$(VENV)/bin/pytest" api/tests worker/tests -v
+test: ## Run Python (pytest + >=80% coverage gate) and web (vitest) test suites
+	"$(VENV)/bin/pytest" --cov=musico_api --cov-report=term-missing --cov-fail-under=80 api/tests worker/tests -v
 	npm --prefix web test
+
+test-e2e: ## Run Playwright headless browser E2E test
+	npm --prefix web run test:e2e
 
 db-up: ## Start optional local Postgres via docker compose
 	docker compose up -d postgres
