@@ -1,6 +1,6 @@
 import uuid
 from datetime import date, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -394,6 +394,15 @@ class DawSaveRequest(BaseModel):
     channels: list[ChannelWrite] = Field(default_factory=list)
     patterns: list[PatternWrite] = Field(default_factory=list)
     playlist_lanes: list["PlaylistLaneWrite"] | None = None
+    mixer_inserts: list["MixerInsertWrite"] | None = Field(default=None, max_length=17)
+
+    @model_validator(mode="after")
+    def validate_mixer_dag(self) -> "DawSaveRequest":
+        if self.mixer_inserts:
+            err = detect_mixer_send_cycle(self.mixer_inserts)
+            if err:
+                raise ValueError(err)
+        return self
 
 
 PlaylistItemKind = Literal["pattern", "audio", "automation"]
@@ -485,8 +494,125 @@ class PlaylistLaneRead(BaseModel):
     updated_at: datetime
 
 
+MixerEffectType = Literal[
+    "eq3",
+    "filter",
+    "compressor",
+    "limiter",
+    "reverb",
+    "delay",
+    "chorus",
+    "distortion",
+]
+
+
+class MixerEffectSlot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=64)
+    type: MixerEffectType
+    enabled: bool = True
+    wet: float = Field(default=1.0, ge=0.0, le=1.0)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class MixerSendRoute(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_insert_index: int = Field(ge=0, le=16)
+    amount: float = Field(default=0.35, ge=0.0, le=1.0)
+    pre_fader: bool = False
+
+
+class MixerInsertWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID | None = None
+    insert_index: int = Field(ge=0, le=16)
+    name: str = Field(min_length=1, max_length=80)
+    color: str = Field(default="#2dd4bf", min_length=4, max_length=24)
+    volume: float = Field(default=0.85, ge=0.0, le=2.0)
+    pan: float = Field(default=0.0, ge=-1.0, le=1.0)
+    stereo_width: float = Field(default=1.0, ge=0.0, le=2.0)
+    muted: bool = False
+    solo: bool = False
+    effects_json: list[MixerEffectSlot] = Field(default_factory=list, max_length=6)
+    sends_json: list[MixerSendRoute] = Field(default_factory=list, max_length=16)
+
+    @field_validator("name")
+    @classmethod
+    def strip_insert_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Mixer insert name must not be blank.")
+        return cleaned
+
+
+class MixerInsertRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    project_id: uuid.UUID
+    insert_index: int
+    name: str
+    color: str
+    volume: float
+    pan: float
+    stereo_width: float
+    muted: bool
+    solo: bool
+    effects_json: list[dict[str, Any]]
+    sends_json: list[dict[str, Any]]
+    created_at: datetime
+    updated_at: datetime
+
+
+def detect_mixer_send_cycle(inserts: list[MixerInsertWrite]) -> str | None:
+    """Ensure mixer sends form an acyclic DAG with no self-sends or Master outgoing sends."""
+    seen_indices: set[int] = set()
+    adjacency: dict[int, list[int]] = {}
+    for ins in inserts:
+        if ins.insert_index in seen_indices:
+            return f"Duplicate mixer insert_index {ins.insert_index}."
+        seen_indices.add(ins.insert_index)
+        targets: list[int] = []
+        seen_targets: set[int] = set()
+        for send in ins.sends_json:
+            if ins.insert_index == 0:
+                return "Master insert (0) cannot have outgoing sends."
+            if send.target_insert_index == ins.insert_index:
+                return f"Mixer insert {ins.insert_index} cannot send to itself."
+            if send.target_insert_index in seen_targets:
+                continue
+            seen_targets.add(send.target_insert_index)
+            targets.append(send.target_insert_index)
+        adjacency[ins.insert_index] = targets
+
+    color: dict[int, int] = {}
+
+    def has_cycle(node: int) -> bool:
+        color[node] = 1
+        for nxt in adjacency.get(node, []):
+            state = color.get(nxt, 0)
+            if state == 1:
+                return True
+            if state == 0 and has_cycle(nxt):
+                return True
+        color[node] = 2
+        return False
+
+    for node in adjacency:
+        if color.get(node, 0) == 0 and has_cycle(node):
+            return "Mixer send routing contains a feedback cycle."
+    return None
+
+
 class DawProjectRead(BaseModel):
     project: ProjectRead
     channels: list[ChannelRead]
     patterns: list[PatternRead]
     playlist_lanes: list[PlaylistLaneRead] = Field(default_factory=list)
+    mixer_inserts: list[MixerInsertRead] = Field(default_factory=list)
+
+
+DawSaveRequest.model_rebuild()

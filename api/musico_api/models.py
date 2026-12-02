@@ -111,6 +111,11 @@ class Project(Base):
         cascade="all, delete-orphan",
         order_by="PlaylistLane.order",
     )
+    mixer_inserts: Mapped[list["MixerInsert"]] = relationship(
+        back_populates="project",
+        cascade="all, delete-orphan",
+        order_by="MixerInsert.insert_index",
+    )
 
 
 class Track(Base):
@@ -673,3 +678,36 @@ class PlaylistItem(Base):
     )
 
     lane: Mapped[PlaylistLane] = relationship(back_populates="items")
+
+
+class MixerInsert(Base):
+    __tablename__ = "mixer_inserts"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    insert_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    color: Mapped[str] = mapped_column(String(24), nullable=False, default="#2dd4bf")
+    volume: Mapped[float] = mapped_column(Float, nullable=False, default=0.85)
+    pan: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    stereo_width: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    muted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    solo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    effects_json: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    sends_json: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    project: Mapped[Project] = relationship(back_populates="mixer_inserts")

@@ -8,6 +8,7 @@ EXPECTED_TABLES = (
     "channels",
     "clips",
     "jobs",
+    "mixer_inserts",
     "patterns",
     "playlist_items",
     "playlist_lanes",
@@ -25,8 +26,8 @@ def test_migrations_apply_cleanly_from_zero_and_roundtrip(
     with db_engine.begin() as conn:
         conn.execute(
             text(
-                "DROP TABLE IF EXISTS playlist_items, playlist_lanes, patterns, channels, "
-                "jobs, assets, usage_quota, clips, tracks, projects, profiles, "
+                "DROP TABLE IF EXISTS mixer_inserts, playlist_items, playlist_lanes, patterns, "
+                "channels, jobs, assets, usage_quota, clips, tracks, projects, profiles, "
                 "alembic_version CASCADE"
             )
         )
