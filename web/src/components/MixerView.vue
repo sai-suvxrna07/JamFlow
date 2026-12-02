@@ -46,7 +46,19 @@
                 step="0.01"
                 :value="masterInsert.volume"
                 aria-label="Master Volume"
+                title="Drag to adjust · Right-click to create automation clip"
                 @click.stop
+                @contextmenu.prevent.stop="
+                  openAutoMenu($event, {
+                    name: 'Master Volume',
+                    targetType: 'master',
+                    targetId: '0',
+                    paramPath: 'volume',
+                    minVal: 0,
+                    maxVal: 1.5,
+                    initialValue: masterInsert.volume,
+                  })
+                "
                 @input="
                   daw.updateMixerInsert(0, {
                     volume: Number(($event.target as HTMLInputElement).value),
@@ -67,6 +79,18 @@
               step="0.02"
               :value="masterInsert.pan"
               aria-label="Master Pan"
+              title="Drag to pan · Right-click to create automation clip"
+              @contextmenu.prevent.stop="
+                openAutoMenu($event, {
+                  name: 'Master Pan',
+                  targetType: 'master',
+                  targetId: '0',
+                  paramPath: 'pan',
+                  minVal: -1,
+                  maxVal: 1,
+                  initialValue: masterInsert.pan,
+                })
+              "
               @input="
                 daw.updateMixerInsert(0, {
                   pan: Number(($event.target as HTMLInputElement).value),
@@ -131,8 +155,21 @@
                   max="1.5"
                   step="0.01"
                   :value="ins.volume"
+                  :data-testid="`mixer-fader-${ins.insert_index}`"
                   :aria-label="`Insert ${ins.insert_index} Volume`"
+                  title="Drag to adjust · Right-click to create automation clip"
                   @click.stop
+                  @contextmenu.prevent.stop="
+                    openAutoMenu($event, {
+                      name: `${ins.name} Volume`,
+                      targetType: 'mixer_insert',
+                      targetId: String(ins.insert_index),
+                      paramPath: 'volume',
+                      minVal: 0,
+                      maxVal: 1.5,
+                      initialValue: ins.volume,
+                    })
+                  "
                   @input="
                     daw.updateMixerInsert(ins.insert_index, {
                       volume: Number(($event.target as HTMLInputElement).value),
@@ -153,6 +190,18 @@
                 step="0.02"
                 :value="ins.pan"
                 :aria-label="`Insert ${ins.insert_index} Pan`"
+                title="Drag to pan · Right-click to create automation clip"
+                @contextmenu.prevent.stop="
+                  openAutoMenu($event, {
+                    name: `${ins.name} Pan`,
+                    targetType: 'mixer_insert',
+                    targetId: String(ins.insert_index),
+                    paramPath: 'pan',
+                    minVal: -1,
+                    maxVal: 1,
+                    initialValue: ins.pan,
+                  })
+                "
                 @input="
                   daw.updateMixerInsert(ins.insert_index, {
                     pan: Number(($event.target as HTMLInputElement).value),
@@ -341,6 +390,18 @@
                   step="0.02"
                   :value="slot.wet"
                   class="fx-param-slider"
+                  title="Right-click to create automation clip"
+                  @contextmenu.prevent.stop="
+                    openAutoMenu($event, {
+                      name: `${selectedInsert.name} ${getFxMeta(slot.type).label} Mix`,
+                      targetType: 'fx_slot',
+                      targetId: `${selectedInsert.insert_index}:${slot.id}`,
+                      paramPath: 'wet',
+                      minVal: 0,
+                      maxVal: 1,
+                      initialValue: slot.wet,
+                    })
+                  "
                   @input="
                     daw.updateInsertEffect(selectedInsert.insert_index, slot.id, {
                       wet: Number(($event.target as HTMLInputElement).value),
@@ -363,6 +424,18 @@
                   :step="param.step"
                   :value="Number(slot.params[param.key] ?? param.defaultValue)"
                   class="fx-param-slider"
+                  title="Right-click to create automation clip"
+                  @contextmenu.prevent.stop="
+                    openAutoMenu($event, {
+                      name: `${selectedInsert.name} ${getFxMeta(slot.type).label} ${param.label}`,
+                      targetType: 'fx_slot',
+                      targetId: `${selectedInsert.insert_index}:${slot.id}`,
+                      paramPath: param.key,
+                      minVal: param.min,
+                      maxVal: param.max,
+                      initialValue: Number(slot.params[param.key] ?? param.defaultValue),
+                    })
+                  "
                   @input="
                     daw.updateInsertEffect(selectedInsert.insert_index, slot.id, {
                       params: {
@@ -496,19 +569,74 @@
         </template>
       </section>
     </aside>
+
+    <!-- Floating Create Automation Clip Context Menu -->
+    <div
+      v-if="autoMenu"
+      class="auto-context-menu"
+      data-testid="mixer-auto-context-menu"
+      :style="{ left: `${autoMenu.x}px`, top: `${autoMenu.y}px` }"
+      @click.stop
+    >
+      <button
+        type="button"
+        class="auto-context-btn"
+        data-testid="create-automation-clip-btn"
+        @click="confirmCreateAutomationClip"
+      >
+        Create automation clip ({{ autoMenu.target.name }})
+      </button>
+    </div>
+
+    <div v-if="autoNotice" class="mixer-auto-toast" data-testid="mixer-auto-notice">
+      {{ autoNotice }}
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 
-import type { Channel, MixerEffectType, MixerInsert } from "../lib/api";
+import type { AutomationTargetType, Channel, MixerEffectType, MixerInsert } from "../lib/api";
 import { dawAudioEngine } from "../lib/audio/dawEngine";
 import { linearToMeterNorm } from "../lib/audio/meterWorklet";
 import { FX_CATALOG, type FxCatalogEntry } from "../lib/audio/mixerGraph";
 import { useDawStore } from "../stores/daw";
 
 const daw = useDawStore();
+
+interface AutoMenuTarget {
+  name: string;
+  targetType: AutomationTargetType;
+  targetId: string;
+  paramPath: string;
+  minVal: number;
+  maxVal: number;
+  initialValue: number;
+}
+
+const autoMenu = ref<{ x: number; y: number; target: AutoMenuTarget } | null>(null);
+const autoNotice = ref<string | null>(null);
+
+function openAutoMenu(event: MouseEvent, target: AutoMenuTarget): void {
+  autoMenu.value = { x: event.clientX, y: event.clientY, target };
+}
+
+function closeAutoMenu(): void {
+  autoMenu.value = null;
+}
+
+function confirmCreateAutomationClip(): void {
+  if (!autoMenu.value) return;
+  const clip = daw.createAutomationClipForTarget(autoMenu.value.target);
+  if (clip) {
+    autoNotice.value = `Created automation clip "${clip.name}" on Playlist.`;
+    window.setTimeout(() => {
+      autoNotice.value = null;
+    }, 3200);
+  }
+  autoMenu.value = null;
+}
 
 const newFxType = ref<MixerEffectType>("eq3");
 const newSendTarget = ref<number>(15);
@@ -687,6 +815,7 @@ function renderMetersFrame(): void {
 onMounted(() => {
   if (typeof window !== "undefined") {
     rafId = window.requestAnimationFrame(renderMetersFrame);
+    window.addEventListener("click", closeAutoMenu);
   }
 });
 
@@ -694,6 +823,9 @@ onBeforeUnmount(() => {
   if (rafId !== null && typeof window !== "undefined") {
     window.cancelAnimationFrame(rafId);
     rafId = null;
+  }
+  if (typeof window !== "undefined") {
+    window.removeEventListener("click", closeAutoMenu);
   }
 });
 </script>
@@ -1287,5 +1419,50 @@ onBeforeUnmount(() => {
   border-radius: 4px;
   padding: 5px 7px;
   font-size: 11px;
+}
+
+.auto-context-menu {
+  position: fixed;
+  z-index: 60;
+  background: #0f172a;
+  border: 1px solid #38bdf8;
+  border-radius: 6px;
+  padding: 4px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+}
+
+.auto-context-btn {
+  display: block;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 6px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.auto-context-btn:hover {
+  background: rgba(56, 189, 248, 0.18);
+  color: #f8fafc;
+}
+
+.mixer-auto-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 55;
+  background: rgba(15, 23, 42, 0.96);
+  border: 1px solid #a78bfa;
+  color: #e9d5ff;
+  border-radius: 6px;
+  padding: 7px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
 }
 </style>

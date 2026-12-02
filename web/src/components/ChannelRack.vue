@@ -1,12 +1,50 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 
-import type { AssetRecord, Channel, ChannelKind } from "../lib/api";
+import type { AssetRecord, AutomationTargetType, Channel, ChannelKind } from "../lib/api";
 import { type StarterSample, useDawStore } from "../stores/daw";
 import { useTimelineStore } from "../stores/timeline";
 
 const daw = useDawStore();
 const timeline = useTimelineStore();
+
+interface ChannelAutoMenuTarget {
+  name: string;
+  targetType: AutomationTargetType;
+  targetId: string;
+  paramPath: string;
+  minVal: number;
+  maxVal: number;
+  initialValue: number;
+}
+
+const autoMenu = ref<{ x: number; y: number; target: ChannelAutoMenuTarget } | null>(null);
+
+function openAutoMenu(event: MouseEvent, target: ChannelAutoMenuTarget): void {
+  autoMenu.value = { x: event.clientX, y: event.clientY, target };
+}
+
+function closeAutoMenu(): void {
+  autoMenu.value = null;
+}
+
+function confirmCreateAutomationClip(): void {
+  if (!autoMenu.value) return;
+  daw.createAutomationClipForTarget(autoMenu.value.target);
+  autoMenu.value = null;
+}
+
+onMounted(() => {
+  if (typeof window !== "undefined") {
+    window.addEventListener("click", closeAutoMenu);
+  }
+});
+
+onBeforeUnmount(() => {
+  if (typeof window !== "undefined") {
+    window.removeEventListener("click", closeAutoMenu);
+  }
+});
 
 const graphEditorOpen = ref(false);
 const graphMetric = ref<"velocity" | "pitch">("velocity");
@@ -323,8 +361,19 @@ function handleTogglePatPlay(): void {
             max="1.5"
             step="0.05"
             :value="channel.volume"
-            :title="`Volume: ${Math.round(channel.volume * 100)}%`"
+            :title="`Volume: ${Math.round(channel.volume * 100)}% (right-click to automate)`"
             :aria-label="`${channel.name} volume`"
+            @contextmenu.prevent.stop="
+              openAutoMenu($event, {
+                name: `${channel.name} Volume`,
+                targetType: 'channel',
+                targetId: channel.id,
+                paramPath: 'volume',
+                minVal: 0,
+                maxVal: 1.5,
+                initialValue: channel.volume,
+              })
+            "
             @input="
               daw.updateChannel(channel.id, {
                 volume: Number(($event.target as HTMLInputElement).value),
@@ -339,8 +388,19 @@ function handleTogglePatPlay(): void {
             max="1"
             step="0.05"
             :value="channel.pan"
-            :title="`Pan: ${channel.pan === 0 ? 'C' : channel.pan < 0 ? `L${Math.round(-channel.pan * 100)}` : `R${Math.round(channel.pan * 100)}`}`"
+            :title="`Pan: ${channel.pan === 0 ? 'C' : channel.pan < 0 ? `L${Math.round(-channel.pan * 100)}` : `R${Math.round(channel.pan * 100)}`} (right-click to automate)`"
             :aria-label="`${channel.name} pan`"
+            @contextmenu.prevent.stop="
+              openAutoMenu($event, {
+                name: `${channel.name} Pan`,
+                targetType: 'channel',
+                targetId: channel.id,
+                paramPath: 'pan',
+                minVal: -1,
+                maxVal: 1,
+                initialValue: channel.pan,
+              })
+            "
             @input="
               daw.updateChannel(channel.id, {
                 pan: Number(($event.target as HTMLInputElement).value),
@@ -521,8 +581,25 @@ function handleTogglePatPlay(): void {
 
     <footer class="rack-drop-hint">
       Tip: Drag any sample from the left <strong>Browser</strong> onto a channel to swap its sound,
-      or drop anywhere on the rack to add a new sampler channel.
+      or drop anywhere on the rack to add a new sampler channel. Right-click Volume/Pan to automate.
     </footer>
+
+    <div
+      v-if="autoMenu"
+      class="rack-auto-menu"
+      data-testid="rack-auto-context-menu"
+      :style="{ left: `${autoMenu.x}px`, top: `${autoMenu.y}px` }"
+      @click.stop
+    >
+      <button
+        type="button"
+        class="rack-auto-btn"
+        data-testid="rack-create-automation-clip-btn"
+        @click="confirmCreateAutomationClip"
+      >
+        Create automation clip ({{ autoMenu.target.name }})
+      </button>
+    </div>
   </section>
 </template>
 
@@ -910,5 +987,35 @@ function handleTogglePatPlay(): void {
 .rack-error {
   margin: 0;
   font-size: 0.78rem;
+}
+
+.rack-auto-menu {
+  position: fixed;
+  z-index: 60;
+  background: #0f172a;
+  border: 1px solid #38bdf8;
+  border-radius: 6px;
+  padding: 4px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+}
+
+.rack-auto-btn {
+  display: block;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 5px 9px;
+  border-radius: 4px;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.rack-auto-btn:hover {
+  background: rgba(56, 189, 248, 0.18);
+  color: #f8fafc;
 }
 </style>

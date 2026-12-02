@@ -4,6 +4,9 @@ import { computed, ref } from "vue";
 import {
   type AiGeneratedPart,
   type AssetRecord,
+  type AutomationClip,
+  type AutomationPoint,
+  type AutomationTargetType,
   type Channel,
   type ChannelKind,
   getDawProject,
@@ -19,6 +22,7 @@ import {
   type PlaylistLane,
   saveDawProject,
 } from "../lib/api";
+import { sortAndClampPoints } from "../lib/audio/automationScheduler";
 import { dawAudioEngine } from "../lib/audio/dawEngine";
 import {
   createDefaultEffectSlot,
@@ -172,6 +176,7 @@ export interface DawHistorySnapshot {
   patterns: Pattern[];
   playlistLanes: PlaylistLane[];
   mixerInserts: MixerInsert[];
+  automationClips: AutomationClip[];
   activePatternId: string | null;
   selectedChannelId: string | null;
 }
@@ -249,6 +254,7 @@ export const useDawStore = defineStore("daw", () => {
   const patterns = ref<Pattern[]>([]);
   const playlistLanes = ref<PlaylistLane[]>([]);
   const mixerInserts = ref<MixerInsert[]>([]);
+  const automationClips = ref<AutomationClip[]>([]);
   const activePatternId = ref<string | null>(null);
   const selectedChannelId = ref<string | null>(null);
   const selectedPlaylistItemId = ref<string | null>(null);
@@ -302,6 +308,7 @@ export const useDawStore = defineStore("daw", () => {
       patterns: patterns.value,
       playlistLanes: playlistLanes.value,
       mixerInserts: mixerInserts.value,
+      automationClips: automationClips.value,
       activePatternId: activePatternId.value,
       selectedChannelId: selectedChannelId.value,
     });
@@ -340,6 +347,7 @@ export const useDawStore = defineStore("daw", () => {
           startBeat: loopStartBeat.value,
           endBeat: loopEndBeat.value,
         },
+        automationClips.value,
       );
     }
   }
@@ -352,6 +360,7 @@ export const useDawStore = defineStore("daw", () => {
     patterns.value = prev.patterns;
     playlistLanes.value = prev.playlistLanes;
     mixerInserts.value = prev.mixerInserts;
+    automationClips.value = prev.automationClips;
     activePatternId.value = prev.activePatternId;
     selectedChannelId.value = prev.selectedChannelId;
     markDirtyAndSync();
@@ -366,6 +375,7 @@ export const useDawStore = defineStore("daw", () => {
     patterns.value = next.patterns;
     playlistLanes.value = next.playlistLanes;
     mixerInserts.value = next.mixerInserts;
+    automationClips.value = next.automationClips;
     activePatternId.value = next.activePatternId;
     selectedChannelId.value = next.selectedChannelId;
     markDirtyAndSync();
@@ -613,6 +623,7 @@ export const useDawStore = defineStore("daw", () => {
             ? data.playlist_lanes
             : createDefaultPlaylistLanes(pid, patterns.value[0]);
         mixerInserts.value = mergeMixerInserts(pid, data.mixer_inserts);
+        automationClips.value = Array.isArray(data.automation_clips) ? data.automation_clips : [];
         dirty.value = false;
       }
 
@@ -701,6 +712,17 @@ export const useDawStore = defineStore("daw", () => {
           effects_json: ins.effects_json,
           sends_json: ins.sends_json,
         })),
+        automation_clips: automationClips.value.map((clip) => ({
+          id: clip.id,
+          name: clip.name,
+          target_type: clip.target_type,
+          target_id: clip.target_id,
+          param_path: clip.param_path,
+          min_val: clip.min_val,
+          max_val: clip.max_val,
+          color: clip.color,
+          points_json: clip.points_json,
+        })),
       });
 
       channels.value = saved.channels;
@@ -708,6 +730,9 @@ export const useDawStore = defineStore("daw", () => {
       playlistLanes.value = saved.playlist_lanes;
       if (saved.mixer_inserts && saved.mixer_inserts.length > 0) {
         mixerInserts.value = mergeMixerInserts(projectId.value, saved.mixer_inserts);
+      }
+      if (Array.isArray(saved.automation_clips)) {
+        automationClips.value = saved.automation_clips;
       }
       if (!patterns.value.some((p) => p.id === activePatternId.value)) {
         activePatternId.value = patterns.value[0]?.id ?? null;
@@ -1429,6 +1454,7 @@ export const useDawStore = defineStore("daw", () => {
           currentStep.value = null;
         },
       },
+      automationClips.value,
     );
   }
 
@@ -1937,6 +1963,145 @@ export const useDawStore = defineStore("daw", () => {
     return { patternId: targetPattern.id, channelIds: touchedChannelIds };
   }
 
+  function createAutomationClipForTarget(options: {
+    name: string;
+    targetType: AutomationTargetType;
+    targetId: string;
+    paramPath: string;
+    minVal: number;
+    maxVal: number;
+    initialValue: number;
+    lengthBeats?: number;
+    color?: string;
+  }): AutomationClip | null {
+    if (!projectId.value) return null;
+    recordUndoCheckpoint();
+
+    const lengthBeats = Math.max(4, options.lengthBeats ?? 8);
+    const clampedInit = Math.max(options.minVal, Math.min(options.maxVal, options.initialValue));
+    const color = options.color ?? "#fb7185";
+    const clip: AutomationClip = {
+      id: createUuid(),
+      project_id: projectId.value,
+      name: options.name,
+      target_type: options.targetType,
+      target_id: options.targetId,
+      param_path: options.paramPath,
+      min_val: options.minVal,
+      max_val: options.maxVal,
+      color,
+      points_json: [
+        { beat: 0, value: clampedInit, curve: "linear", tension: 0 },
+        { beat: lengthBeats, value: clampedInit, curve: "linear", tension: 0 },
+      ],
+    };
+    automationClips.value.push(clip);
+
+    // Find an existing dedicated Automation lane with free space at beat 0, or create one
+    let lane = playlistLanes.value.find(
+      (l) =>
+        l.name.toLowerCase().includes("automation") &&
+        l.items.every((it) => it.start_beat >= lengthBeats || it.start_beat + it.length_beats <= 0),
+    );
+    if (!lane) {
+      const order = playlistLanes.value.length;
+      lane = {
+        id: createUuid(),
+        project_id: projectId.value,
+        name: `Automation · ${options.name}`.slice(0, 60),
+        color,
+        muted: false,
+        solo: false,
+        height_px: 76,
+        order,
+        items: [],
+      };
+      playlistLanes.value.push(lane);
+    }
+
+    const item: PlaylistItem = {
+      id: createUuid(),
+      lane_id: lane.id,
+      kind: "automation",
+      name: options.name,
+      color,
+      start_beat: 0,
+      length_beats: lengthBeats,
+      offset_beats: 0,
+      pattern_id: null,
+      asset_id: null,
+      automation_clip_id: clip.id,
+      storage_path: null,
+    };
+    lane.items.push(item);
+    selectedPlaylistItemId.value = item.id;
+    markDirtyAndSync();
+    return clip;
+  }
+
+  function getAutomationClip(clipId: string | null | undefined): AutomationClip | null {
+    if (!clipId) return null;
+    return automationClips.value.find((c) => c.id === clipId) ?? null;
+  }
+
+  function setAutomationClipPoints(
+    clipId: string,
+    points: AutomationPoint[],
+    recordUndo = true,
+  ): void {
+    const clip = automationClips.value.find((c) => c.id === clipId);
+    if (!clip) return;
+    if (recordUndo) {
+      recordUndoCheckpoint();
+    }
+    clip.points_json = sortAndClampPoints(points, clip.min_val, clip.max_val);
+    markDirtyAndSync();
+  }
+
+  function deleteAutomationClip(clipId: string): void {
+    recordUndoCheckpoint();
+    automationClips.value = automationClips.value.filter((c) => c.id !== clipId);
+    for (const lane of playlistLanes.value) {
+      lane.items = lane.items.filter((item) => item.automation_clip_id !== clipId);
+    }
+    markDirtyAndSync();
+  }
+
+  function recordMidiNoteOverdub(
+    pitch: number,
+    velocity = 0.85,
+    durationBeats = 0.5,
+    quantizeStepBeats = 0.25,
+  ): void {
+    const pat = activePattern.value;
+    const chId = selectedChannelId.value ?? channels.value[0]?.id ?? null;
+    if (!pat || !chId) return;
+
+    const patternLen = Math.max(1, pat.length_beats || stepCountToBeats(pat.step_count));
+    const rawBeat = isPlayingDaw.value ? currentBeat.value % patternLen : 0;
+    const snappedBeat =
+      quantizeStepBeats > 0 ? Math.round(rawBeat / quantizeStepBeats) * quantizeStepBeats : rawBeat;
+    const start = Math.max(0, Math.min(patternLen - 0.125, snappedBeat));
+    const clampedPitch = Math.max(24, Math.min(108, Math.round(pitch)));
+    const clampedVel = Math.max(0.05, Math.min(1, velocity));
+
+    recordUndoCheckpoint();
+    const data = ensureChannelStepsInPattern(pat, chId);
+    const nextNotes: MidiNote[] = [
+      ...data.notes.filter(
+        (n) => !(n.pitch === clampedPitch && Math.abs(n.start - start) < 0.0625),
+      ),
+      {
+        pitch: clampedPitch,
+        start,
+        duration: Math.max(0.125, Math.min(patternLen - start, durationBeats)),
+        velocity: clampedVel,
+      },
+    ].sort((a, b) => a.start - b.start || a.pitch - b.pitch);
+    data.notes = nextNotes;
+    markDirtyAndSync();
+  }
+
   function reset(): void {
     isPreviewingAi.value = false;
     stopPatternPlayback();
@@ -1945,6 +2110,7 @@ export const useDawStore = defineStore("daw", () => {
     patterns.value = [];
     playlistLanes.value = [];
     mixerInserts.value = [];
+    automationClips.value = [];
     activePatternId.value = null;
     selectedChannelId.value = null;
     selectedPlaylistItemId.value = null;
@@ -1963,6 +2129,7 @@ export const useDawStore = defineStore("daw", () => {
     patterns,
     playlistLanes,
     mixerInserts,
+    automationClips,
     activePatternId,
     selectedChannelId,
     selectedPlaylistItemId,
@@ -2034,6 +2201,11 @@ export const useDawStore = defineStore("daw", () => {
     moveInsertEffect,
     setInsertSend,
     removeInsertSend,
+    createAutomationClipForTarget,
+    getAutomationClip,
+    setAutomationClipPoints,
+    deleteAutomationClip,
+    recordMidiNoteOverdub,
     isPreviewingAi,
     serializeContextSnapshot,
     previewAiParts,

@@ -7,6 +7,7 @@ import { stepCountToBeats } from "../lib/audio/scheduler";
 import { type StarterSample, useDawStore } from "../stores/daw";
 import { useTimelineStore } from "../stores/timeline";
 import { useWorkspaceStore } from "../stores/workspace";
+import AutomationClipOverlay from "./AutomationClipOverlay.vue";
 import StudioTimeline from "./StudioTimeline.vue";
 
 const daw = useDawStore();
@@ -604,7 +605,11 @@ function handleLaneDrop(lane: PlaylistLane, event: DragEvent): void {
               @contextmenu="handleItemContextMenu(item, $event)"
             >
               <div class="item-head">
-                <span class="item-kind-tag">{{ item.kind === "pattern" ? "PAT" : "AUD" }}</span>
+                <span class="item-kind-tag">
+                  {{
+                    item.kind === "pattern" ? "PAT" : item.kind === "automation" ? "AUTO" : "AUD"
+                  }}
+                </span>
                 <span class="item-title">{{ item.name }}</span>
               </div>
 
@@ -621,6 +626,17 @@ function handleLaneDrop(lane: PlaylistLane, event: DragEvent): void {
                   }"
                 />
               </div>
+
+              <!-- Automation Breakpoint Curve Editor -->
+              <AutomationClipOverlay
+                v-else-if="
+                  item.kind === 'automation' && daw.getAutomationClip(item.automation_clip_id)
+                "
+                :clip="daw.getAutomationClip(item.automation_clip_id)!"
+                :length-beats="item.length_beats"
+                :width-px="Math.max(24, item.length_beats * pxPerBeat)"
+                :height-px="lane.height_px"
+              />
 
               <!-- Audio Waveform Preview -->
               <div v-else-if="item.kind === 'audio'" class="item-waveform">

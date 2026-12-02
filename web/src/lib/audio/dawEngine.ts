@@ -1,6 +1,7 @@
 import * as Tone from "tone";
 
-import type { Channel, MixerInsert, Pattern, PlaylistLane } from "../api";
+import type { AutomationClip, Channel, MixerInsert, Pattern, PlaylistLane } from "../api";
+import { compileSongAutomationEvents } from "./automationScheduler";
 import { ChannelVoicePool } from "./instruments";
 import type { StereoMeterReading } from "./meterWorklet";
 import { mixerGraph } from "./mixerGraph";
@@ -210,6 +211,7 @@ class DawAudioEngine {
     startBeat = 0,
     loopRange?: SongLoopRange,
     callbacks: DawPlayheadCallbacks = {},
+    automationClips: AutomationClip[] = [],
   ): Promise<void> {
     if (typeof window === "undefined") return;
     await Tone.start();
@@ -238,6 +240,13 @@ class DawAudioEngine {
     transport.seconds = clampedStart * secPerBeat;
 
     this.scheduleSongEvents(schedule, secPerBeat);
+    this.scheduleAutomationEvents(
+      lanes,
+      automationClips,
+      effectiveLoopStart,
+      this.loopBeats,
+      secPerBeat,
+    );
 
     this.mode = "song";
     this.scheduleMetronome();
@@ -252,6 +261,7 @@ class DawAudioEngine {
     bpm: number,
     projectSwing: number,
     loopRange?: SongLoopRange,
+    automationClips: AutomationClip[] = [],
   ): void {
     if (this.mode !== "song" || typeof window === "undefined") return;
     this.voicePool.syncChannels(channels);
@@ -271,7 +281,44 @@ class DawAudioEngine {
     transport.loopEnd = this.loopBeats * secPerBeat;
 
     this.clearScheduledEvents();
+    mixerGraph.cancelAutomationSchedules();
     this.scheduleSongEvents(schedule, secPerBeat);
+    this.scheduleAutomationEvents(
+      lanes,
+      automationClips,
+      effectiveLoopStart,
+      this.loopBeats,
+      secPerBeat,
+    );
+  }
+
+  private scheduleAutomationEvents(
+    lanes: PlaylistLane[],
+    automationClips: AutomationClip[],
+    loopStartBeat: number,
+    loopEndBeat: number,
+    secPerBeat: number,
+  ): void {
+    if (!automationClips.length) return;
+    const transport = Tone.getTransport();
+    const events = compileSongAutomationEvents(lanes, automationClips, loopStartBeat, loopEndBeat);
+    for (const ev of events) {
+      const eventSec = ev.beat * secPerBeat;
+      const rampDur =
+        ev.rampToBeat !== undefined ? Math.max(0, (ev.rampToBeat - ev.beat) * secPerBeat) : 0;
+      const id = transport.schedule((time) => {
+        mixerGraph.applyAutomatedParameter(
+          ev.targetType,
+          ev.targetId,
+          ev.paramPath,
+          ev.value,
+          time,
+          rampDur,
+          ev.rampToValue,
+        );
+      }, eventSec);
+      this.scheduledEventIds.push(id);
+    }
   }
 
   private scheduleSongEvents(
@@ -317,6 +364,7 @@ class DawAudioEngine {
 
   seekBeat(beat: number, bpm: number): void {
     if (typeof window === "undefined") return;
+    mixerGraph.cancelAutomationSchedules();
     const secPerBeat = 60 / Math.max(20, bpm);
     Tone.getTransport().seconds = Math.max(0, beat) * secPerBeat;
   }
@@ -334,6 +382,7 @@ class DawAudioEngine {
     if (typeof window !== "undefined") {
       this.clearScheduledEvents();
       this.clearMetronome();
+      mixerGraph.cancelAutomationSchedules();
       const transport = Tone.getTransport();
       transport.stop();
       transport.seconds = 0;

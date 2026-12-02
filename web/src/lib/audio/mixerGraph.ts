@@ -281,6 +281,7 @@ export function wouldCreateSendCycle(
 interface InsertBusNodes {
   input: Tone.Gain;
   fxChain: Tone.ToneAudioNode[];
+  fxSlotIds: string[];
   fxSignature: string;
   widener: Tone.StereoWidener;
   panner: Tone.Panner;
@@ -429,6 +430,7 @@ export class MixerGraph {
     const bus: InsertBusNodes = {
       input,
       fxChain: [],
+      fxSlotIds: [],
       fxSignature: "",
       widener,
       panner,
@@ -504,6 +506,7 @@ export class MixerGraph {
       }
     }
     bus.fxChain = [];
+    bus.fxSlotIds = [];
     bus.fxSignature = signature;
 
     let cursor: Tone.ToneAudioNode = bus.input;
@@ -513,6 +516,7 @@ export class MixerGraph {
         cursor.connect(fxNode);
         cursor = fxNode;
         bus.fxChain.push(fxNode);
+        bus.fxSlotIds.push(slot.id);
       } catch {
         // Skip effect if WebAudio node fails in headless environment
       }
@@ -564,6 +568,113 @@ export class MixerGraph {
   resetMetersToSilence(): void {
     for (const bus of this.buses.values()) {
       bus.meterTap.resetToSilence();
+    }
+  }
+
+  /**
+   * Schedule or apply an automated parameter value onto a Mixer Insert, Master, or FX Slot AudioParam.
+   */
+  applyAutomatedParameter(
+    targetType: "mixer_insert" | "fx_slot" | "channel" | "master",
+    targetId: string,
+    paramPath: string,
+    value: number,
+    time?: number,
+    rampDurationSec?: number,
+    rampToValue?: number,
+  ): void {
+    if (typeof window === "undefined") return;
+    this.ensureInitialized();
+
+    const applyParam = (
+      param: {
+        value: number;
+        setValueAtTime?: (v: number, t: number) => unknown;
+        linearRampToValueAtTime?: (v: number, t: number) => unknown;
+      } | null,
+      v0: number,
+      v1?: number,
+    ) => {
+      if (!param) return;
+      try {
+        if (time !== undefined && typeof param.setValueAtTime === "function") {
+          param.setValueAtTime(v0, time);
+          if (
+            rampDurationSec &&
+            rampDurationSec > 0.002 &&
+            v1 !== undefined &&
+            typeof param.linearRampToValueAtTime === "function"
+          ) {
+            param.linearRampToValueAtTime(v1, time + rampDurationSec);
+          }
+        } else {
+          param.value = v0;
+        }
+      } catch {
+        // Ignore AudioParam bounds or context timing edge cases
+      }
+    };
+
+    if (targetType === "master" || targetType === "mixer_insert") {
+      const idx = targetType === "master" ? 0 : Number.parseInt(targetId, 10);
+      const bus = this.buses.get(Number.isFinite(idx) ? idx : 0);
+      if (!bus) return;
+      if (paramPath === "volume") {
+        applyParam(
+          bus.fader.gain,
+          Math.max(0, Math.min(2, value)),
+          rampToValue !== undefined ? Math.max(0, Math.min(2, rampToValue)) : undefined,
+        );
+      } else if (paramPath === "pan") {
+        applyParam(
+          bus.panner.pan,
+          Math.max(-1, Math.min(1, value)),
+          rampToValue !== undefined ? Math.max(-1, Math.min(1, rampToValue)) : undefined,
+        );
+      } else if (paramPath === "stereo_width") {
+        applyParam(
+          bus.widener.width,
+          Math.max(0, Math.min(1, value * 0.5)),
+          rampToValue !== undefined ? Math.max(0, Math.min(1, rampToValue * 0.5)) : undefined,
+        );
+      }
+      return;
+    }
+
+    if (targetType === "fx_slot") {
+      const [idxStr, slotId] = targetId.split(":");
+      const idx = Number.parseInt(idxStr ?? "0", 10);
+      const bus = this.buses.get(Number.isFinite(idx) ? idx : 0);
+      if (!bus || !slotId) return;
+      const slotPos = bus.fxSlotIds.indexOf(slotId);
+      if (slotPos < 0) return;
+      const node = bus.fxChain[slotPos];
+      if (!node) return;
+      const paramObj = (node as unknown as Record<string, unknown>)[paramPath];
+      if (paramObj && typeof paramObj === "object" && "value" in paramObj) {
+        applyParam(
+          paramObj as {
+            value: number;
+            setValueAtTime?: (v: number, t: number) => unknown;
+            linearRampToValueAtTime?: (v: number, t: number) => unknown;
+          },
+          value,
+          rampToValue,
+        );
+      }
+    }
+  }
+
+  cancelAutomationSchedules(): void {
+    if (typeof window === "undefined") return;
+    for (const bus of this.buses.values()) {
+      try {
+        bus.fader.gain.cancelScheduledValues(0);
+        bus.panner.pan.cancelScheduledValues(0);
+        bus.widener.width.cancelScheduledValues(0);
+      } catch {
+        // Ignore in mocked/headless contexts
+      }
     }
   }
 }

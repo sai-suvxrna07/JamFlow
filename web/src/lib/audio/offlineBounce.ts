@@ -1,6 +1,7 @@
 import * as Tone from "tone";
 
-import type { Channel, MixerInsert, Pattern, PlaylistLane } from "../api";
+import type { AutomationClip, Channel, MixerInsert, Pattern, PlaylistLane } from "../api";
+import { compileSongAutomationEvents, resolveAutomatedParamAtBeat } from "./automationScheduler";
 import {
   compilePatternSchedule,
   compileSongSchedule,
@@ -114,6 +115,8 @@ export function synthesizeEventsToStereoPcm(
   bpm: number,
   durationSec: number,
   sampleRate = 44100,
+  playlistLanes: PlaylistLane[] = [],
+  automationClips: AutomationClip[] = [],
 ): { left: Float32Array; right: Float32Array } {
   const totalFrames = Math.max(1, Math.round(durationSec * sampleRate));
   const left = new Float32Array(totalFrames);
@@ -122,7 +125,7 @@ export function synthesizeEventsToStereoPcm(
   const channelMap = new Map(channels.map((c) => [c.id, c]));
   const insertMap = new Map(mixerInserts.map((ins) => [ins.insert_index, ins]));
   const master = insertMap.get(0);
-  const masterGain = master && !master.muted ? master.volume : master ? 0 : 0.9;
+  const baseMasterGain = master && !master.muted ? master.volume : master ? 0 : 0.9;
   const secPerBeat = 60 / Math.max(20, bpm);
 
   for (const ev of events) {
@@ -130,10 +133,65 @@ export function synthesizeEventsToStereoPcm(
     const ins = ch ? insertMap.get(ch.mixer_insert_index) : undefined;
     if (ins?.muted) continue;
 
-    const gain = (ch?.volume ?? 0.8) * (ins?.volume ?? 0.85) * masterGain * ev.velocity * 0.25;
+    const autoMasterVol = resolveAutomatedParamAtBeat(
+      playlistLanes,
+      automationClips,
+      "master",
+      "0",
+      "volume",
+      ev.beat,
+    );
+    const autoInsVol = ch
+      ? resolveAutomatedParamAtBeat(
+          playlistLanes,
+          automationClips,
+          "mixer_insert",
+          String(ch.mixer_insert_index),
+          "volume",
+          ev.beat,
+        )
+      : null;
+    const autoChVol = ch
+      ? resolveAutomatedParamAtBeat(
+          playlistLanes,
+          automationClips,
+          "channel",
+          ch.id,
+          "volume",
+          ev.beat,
+        )
+      : null;
+    const autoInsPan = ch
+      ? resolveAutomatedParamAtBeat(
+          playlistLanes,
+          automationClips,
+          "mixer_insert",
+          String(ch.mixer_insert_index),
+          "pan",
+          ev.beat,
+        )
+      : null;
+    const autoChPan = ch
+      ? resolveAutomatedParamAtBeat(
+          playlistLanes,
+          automationClips,
+          "channel",
+          ch.id,
+          "pan",
+          ev.beat,
+        )
+      : null;
+
+    const masterGain = autoMasterVol !== null ? autoMasterVol : baseMasterGain;
+    const chVol = autoChVol !== null ? autoChVol : (ch?.volume ?? 0.8);
+    const insVol = autoInsVol !== null ? autoInsVol : (ins?.volume ?? 0.85);
+    const gain = chVol * insVol * masterGain * ev.velocity * 0.25;
     if (gain <= 0.0001) continue;
 
-    const pan = Math.max(-1, Math.min(1, (ch?.pan ?? 0) + (ins?.pan ?? 0)));
+    const pan = Math.max(
+      -1,
+      Math.min(1, (autoChPan ?? ch?.pan ?? 0) + (autoInsPan ?? ins?.pan ?? 0)),
+    );
     const gainL = gain * Math.cos(((pan + 1) * Math.PI) / 4);
     const gainR = gain * Math.sin(((pan + 1) * Math.PI) / 4);
 
@@ -173,6 +231,7 @@ export interface BounceWavOptions {
   activePattern: Pattern | null;
   playlistLanes: PlaylistLane[];
   mixerInserts: MixerInsert[];
+  automationClips?: AutomationClip[];
   sampleRate?: number;
 }
 
@@ -221,15 +280,29 @@ export async function renderDawToWavBytes(options: BounceWavOptions): Promise<Ui
         ({ transport }) => {
           const limiter = new Tone.Limiter(-0.5).toDestination();
           const masterGain = new Tone.Gain(masterVol).connect(limiter);
+          const insertGainByIdx = new Map<number, Tone.Gain>();
+          const insertPanByIdx = new Map<number, Tone.Panner>();
+          const channelGainById = new Map<string, Tone.Gain>();
+          const channelPanById = new Map<string, Tone.Panner>();
           const synthByCh = new Map<string, Tone.PolySynth>();
 
           for (const ch of options.channels) {
             const ins = insertMap.get(ch.mixer_insert_index);
             if (ins?.muted) continue;
-            const panner = new Tone.Panner(
-              Math.max(-1, Math.min(1, ch.pan + (ins?.pan ?? 0))),
-            ).connect(masterGain);
-            const gain = new Tone.Gain(ch.volume * (ins?.volume ?? 0.85)).connect(panner);
+            let insGain = insertGainByIdx.get(ch.mixer_insert_index);
+            let insPan = insertPanByIdx.get(ch.mixer_insert_index);
+            if (!insGain || !insPan) {
+              insPan = new Tone.Panner(Math.max(-1, Math.min(1, ins?.pan ?? 0))).connect(
+                masterGain,
+              );
+              insGain = new Tone.Gain(ins?.volume ?? 0.85).connect(insPan);
+              insertGainByIdx.set(ch.mixer_insert_index, insGain);
+              insertPanByIdx.set(ch.mixer_insert_index, insPan);
+            }
+            const chPan = new Tone.Panner(Math.max(-1, Math.min(1, ch.pan))).connect(insGain);
+            const chGain = new Tone.Gain(ch.volume).connect(chPan);
+            channelPanById.set(ch.id, chPan);
+            channelGainById.set(ch.id, chGain);
             const synth = new Tone.PolySynth(Tone.Synth, {
               oscillator: { type: ch.kind === "synth" ? "sawtooth" : "triangle" },
               envelope: {
@@ -238,11 +311,60 @@ export async function renderDawToWavBytes(options: BounceWavOptions): Promise<Ui
                 sustain: ch.kind === "sampler" || ch.kind === "drum_kit" ? 0.05 : 0.45,
                 release: 0.15,
               },
-            }).connect(gain);
+            }).connect(chGain);
             synthByCh.set(ch.id, synth);
           }
 
           transport.bpm.value = options.bpm;
+
+          // Schedule automation ramps inside Tone.Offline for accurate WAV bounce
+          const autoClips = options.automationClips ?? [];
+          if (autoClips.length > 0 && options.mode === "song") {
+            const autoEvents = compileSongAutomationEvents(
+              options.playlistLanes,
+              autoClips,
+              0,
+              totalBeats,
+            );
+            for (const aev of autoEvents) {
+              const tSec = aev.beat * secPerBeat;
+              const rampSec =
+                aev.rampToBeat !== undefined
+                  ? Math.max(0, (aev.rampToBeat - aev.beat) * secPerBeat)
+                  : 0;
+              transport.schedule((time) => {
+                let param: {
+                  setValueAtTime: (v: number, t: number) => unknown;
+                  linearRampToValueAtTime: (v: number, t: number) => unknown;
+                } | null = null;
+                if (aev.targetType === "master" && aev.paramPath === "volume") {
+                  param = masterGain.gain;
+                } else if (aev.targetType === "mixer_insert") {
+                  const idx = Number.parseInt(aev.targetId, 10);
+                  if (aev.paramPath === "volume") param = insertGainByIdx.get(idx)?.gain ?? null;
+                  if (aev.paramPath === "pan") param = insertPanByIdx.get(idx)?.pan ?? null;
+                } else if (aev.targetType === "channel") {
+                  if (aev.paramPath === "volume") {
+                    param = channelGainById.get(aev.targetId)?.gain ?? null;
+                  }
+                  if (aev.paramPath === "pan") {
+                    param = channelPanById.get(aev.targetId)?.pan ?? null;
+                  }
+                }
+                if (param) {
+                  try {
+                    param.setValueAtTime(aev.value, time);
+                    if (rampSec > 0.002 && aev.rampToValue !== undefined) {
+                      param.linearRampToValueAtTime(aev.rampToValue, time + rampSec);
+                    }
+                  } catch {
+                    // ignore out-of-range automation ramp in offline context
+                  }
+                }
+              }, tSec);
+            }
+          }
+
           for (const ev of events) {
             const synth = synthByCh.get(ev.channelId);
             if (!synth) continue;
@@ -281,6 +403,8 @@ export async function renderDawToWavBytes(options: BounceWavOptions): Promise<Ui
     options.bpm,
     durationSec,
     sampleRate,
+    options.playlistLanes,
+    options.automationClips ?? [],
   );
   return encodeWav16Bit(left, right, sampleRate);
 }

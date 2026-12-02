@@ -6,6 +6,7 @@ from sqlalchemy.engine import Engine
 EXPECTED_TABLES = (
     "ai_generations",
     "assets",
+    "automation_clips",
     "channels",
     "clips",
     "jobs",
@@ -27,9 +28,9 @@ def test_migrations_apply_cleanly_from_zero_and_roundtrip(
     with db_engine.begin() as conn:
         conn.execute(
             text(
-                "DROP TABLE IF EXISTS ai_generations, mixer_inserts, playlist_items, "
-                "playlist_lanes, patterns, channels, jobs, assets, usage_quota, clips, "
-                "tracks, projects, profiles, alembic_version CASCADE"
+                "DROP TABLE IF EXISTS automation_clips, ai_generations, mixer_inserts, "
+                "playlist_items, playlist_lanes, patterns, channels, jobs, assets, "
+                "usage_quota, clips, tracks, projects, profiles, alembic_version CASCADE"
             )
         )
         conn.execute(text("DROP SCHEMA IF EXISTS auth CASCADE"))
