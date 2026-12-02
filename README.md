@@ -1,53 +1,63 @@
-# JamFlow
-We’re building an interactive music production website that lets musicians improvise with an AI bandmate in real time.
+# Musico
 
-A musician can simply pick up their guitar and start playing—whether they are practicing a scale, playing a riff, or improvising. Instead of requiring them to manually program drums, bass, chords, and other instruments, the system listens to their performance and uses Gemini to interpret the musical context, including the player's rhythm, tempo, energy, and direction. It then adapts the accompanying instruments to match their flow.
+Musico is an AI-assisted music sketchpad built as a monorepo with a Vue 3 web client, a FastAPI backend, and a Postgres-polling background worker (`SELECT ... FOR UPDATE SKIP LOCKED`).
 
-The musician can also use natural voice commands while playing, such as “add bass,” “make the drums more energetic,” “drop the drums,” or “add strings.” Gemini interprets these commands in the context of the current performance and translates them into changes to the arrangement.
+> **Note on legacy directories:** `frontend/` and `backend/` are the legacy JamFlow prototype. They are intentionally kept in place for now because the live Vercel site still builds from `frontend/`, and will be removed once Musico reaches feature parity.
 
-The goal is to make music creation feel less like operating a DAW and more like playing with a real band. Instead of stopping to program every part, musicians can focus on playing and let the AI respond to them.
+## Monorepo structure
 
-Gemini is central to the interaction loop: it interprets both the musician’s audio and natural-language instructions, determines how the virtual ensemble should respond, and drives changes in the musical arrangement.
+- `web/` — Vue 3 + Vite + TypeScript + Pinia frontend (Vercel)
+- `api/` — FastAPI + Pydantic v2 backend (Render)
+- `worker/` — Postgres-polling background job worker (Render)
+- `docker-compose.yml` — Optional local Postgres 16 container for development
+- `Makefile` — Common dev, lint, format, test, and database commands
 
-## Project structure
+## Prerequisites
 
-- `frontend/` — Next.js + Tailwind app. SoundCloud-style recording UI, Tone.js-based playback engine.
-- `backend/` — FastAPI service. Wraps the Gemini API for audio analysis (`/api/analyze`) and natural-language arrangement edits (`/api/command`).
+- Python 3.11+
+- Node.js 22+ and npm
+- Docker (optional, for local Postgres via `docker compose`)
 
-## Running locally
+## Quick start
 
-**Backend**
+1. Copy the example environment file and fill in values as needed:
 
-```bash
-cd backend
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env   # then add your GEMINI_API_KEY
-uvicorn main:app --reload
-```
+   ```bash
+   cp .env.example .env
+   ```
 
-**Frontend**
+   `.env` is gitignored. Never expose `SUPABASE_SERVICE_ROLE_KEY` in `web/` or any `VITE_*` variable.
 
-```bash
-cd frontend
-cp .env.local.example .env.local
-npm install
-npm run dev
-```
+2. Install dependencies:
 
-Open http://localhost:3000, click Start Recording, play something, then use natural-language commands to build out the arrangement.
+   ```bash
+   make install
+   ```
 
-## Deployment
+3. Start the web app (`http://localhost:5173`) and API (`http://localhost:8000`) together:
 
-- Frontend deploys to Vercel (root directory `frontend/`).
-- Backend deploys to Render using `backend/render.yaml` (see steps below). Point the frontend's `NEXT_PUBLIC_API_URL` at the deployed backend URL.
+   ```bash
+   make dev
+   ```
 
-### Deploying the backend to Render
+4. Verify the API health check:
 
-1. Push this repo to GitHub (if not already).
-2. In the [Render dashboard](https://dashboard.render.com), click **New > Blueprint**, connect the repo, and Render will pick up `backend/render.yaml` automatically.
-3. When prompted, set the `GEMINI_API_KEY` env var to your real key (it's marked `sync: false` so Render asks for it instead of storing it in the repo).
-4. Deploy. Render gives you a URL like `https://jamflow-backend.onrender.com`.
-5. In your Vercel project settings, set `NEXT_PUBLIC_API_URL` to that Render URL, then redeploy the frontend.
-6. `CORS_ORIGINS` in `render.yaml` is already set to the Vercel domain — update it if your Vercel URL changes, and redeploy the backend.
+   ```bash
+   curl -i http://localhost:8000/healthz
+   ```
 
+## Common commands
+
+| Command | Description |
+| --- | --- |
+| `make install` | Create `.venv`, install `api/` + `worker/`, and install `web/` deps |
+| `make dev` | Run `web/` (Vite) and `api/` (FastAPI) concurrently |
+| `make dev-worker` | Run the `worker/` polling loop |
+| `make lint` | Run `ruff check`, `ruff format --check`, `eslint`, `prettier --check`, and `vue-tsc` |
+| `make format` | Auto-format Python and frontend code |
+| `make test` | Run `pytest` (`api/` + `worker/`) and `vitest` (`web/`) |
+| `make db-up` / `make db-down` | Start / stop optional local Postgres 16 |
+
+## Model licensing note
+
+When optional text-to-audio generation (Meta MusicGen) is added in a later phase, note that MusicGen model weights are licensed under **CC-BY-NC 4.0** (non-commercial use only). Full model license and cost notes will live in `docs/models.md`.
