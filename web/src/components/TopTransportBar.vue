@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 
+import { downloadDawWav } from "../lib/audio/offlineBounce";
 import { downloadSongMidi } from "../lib/midiExport";
 import { useDawStore } from "../stores/daw";
 import { useTimelineStore } from "../stores/timeline";
@@ -51,6 +52,7 @@ const lcdPosition = computed(() => {
 const isAnyPlaying = computed(() => store.isPlaying || daw.isPlayingDaw);
 const isSaving = computed(() => store.saving || daw.saving);
 const isDirty = computed(() => store.dirty || daw.dirty);
+const exportingWav = ref(false);
 
 function handleBack(): void {
   daw.reset();
@@ -86,6 +88,27 @@ function handleExportMidi(): void {
     return;
   }
   store.exportMidi();
+}
+
+async function handleExportWav(): Promise<void> {
+  if (!store.project || exportingWav.value) return;
+  exportingWav.value = true;
+  try {
+    await downloadDawWav(store.project.title, {
+      mode: store.playbackMode,
+      bpm: store.project.bpm,
+      swing: store.project.swing ?? 0,
+      channels: daw.channels,
+      patterns: daw.patterns,
+      activePattern: daw.activePattern,
+      playlistLanes: daw.playlistLanes,
+      mixerInserts: daw.mixerInserts,
+    });
+  } catch (err) {
+    store.error = err instanceof Error ? err.message : "Failed to export WAV.";
+  } finally {
+    exportingWav.value = false;
+  }
 }
 
 async function handleSaveAll(): Promise<void> {
@@ -282,6 +305,16 @@ function handleSnapChange(event: Event): void {
     <div class="bar-section actions-section">
       <button type="button" class="btn secondary compact" @click="handleExportMidi">
         Export .mid
+      </button>
+      <button
+        type="button"
+        class="btn secondary compact"
+        data-testid="export-wav-btn"
+        :disabled="exportingWav"
+        title="Bounce current arrangement or pattern to 16-bit stereo WAV"
+        @click="handleExportWav"
+      >
+        {{ exportingWav ? "Bouncing…" : "Export WAV" }}
       </button>
       <button
         type="button"
