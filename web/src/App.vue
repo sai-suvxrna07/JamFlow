@@ -5,6 +5,7 @@ import AuthPanel from "./components/AuthPanel.vue";
 import ProjectsPanel from "./components/ProjectsPanel.vue";
 import WorkspaceShell from "./components/WorkspaceShell.vue";
 import { useAuthStore } from "./stores/auth";
+import { useDawStore } from "./stores/daw";
 import { useHealthStore } from "./stores/health";
 import { useProjectsStore } from "./stores/projects";
 import { useTimelineStore } from "./stores/timeline";
@@ -13,6 +14,7 @@ const health = useHealthStore();
 const auth = useAuthStore();
 const projects = useProjectsStore();
 const timeline = useTimelineStore();
+const daw = useDawStore();
 
 const inStudio = computed(() => auth.isAuthenticated && Boolean(timeline.project));
 
@@ -22,6 +24,7 @@ watch(
     if (signedIn) {
       void projects.fetchProjects();
     } else {
+      daw.reset();
       timeline.closeStudio();
       projects.reset();
     }
@@ -29,10 +32,11 @@ watch(
 );
 
 async function handleOpenProject(projectId: string): Promise<void> {
-  await timeline.loadTimeline(projectId);
+  await Promise.all([timeline.loadTimeline(projectId), daw.loadProjectDaw(projectId)]);
 }
 
 async function handleBackToProjects(): Promise<void> {
+  daw.reset();
   await projects.fetchProjects();
 }
 
@@ -42,6 +46,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  daw.reset();
   timeline.closeStudio();
   auth.dispose();
 });

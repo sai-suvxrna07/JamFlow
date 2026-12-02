@@ -10,14 +10,19 @@
 
   /* Original Musico Dark DAW Design Tokens */
   --daw-bg: #0d1016;
+  --daw-bg-deep: #0b0e14;
   --daw-surface: #11141b;
+  --daw-bg-surface: #141821;
   --daw-panel: #171b24;
+  --daw-bg-elevated: #1c222e;
   --daw-panel-alt: #1f2532;
+  --daw-bg-hover: #242b3b;
   --daw-input: #0e1118;
   --daw-border: #252c3b;
   --daw-border-strong: #353f54;
   --daw-text: #f2f4f8;
   --daw-text-dim: #b4bdce;
+  --daw-text-muted: #9aa5ba;
   --daw-muted: #8b96ab;
 
   /* Semantic Palette Tokens (Tracks, Patterns, LEDs) */

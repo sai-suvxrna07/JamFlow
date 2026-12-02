@@ -221,7 +221,9 @@ def test_daw_validation_constraints_and_asset_ownership(
         conn.execute(
             text(
                 """
-                INSERT INTO assets (id, owner_id, storage_path, type, size_bytes, duration_s, source)
+                INSERT INTO assets (
+                    id, owner_id, storage_path, type, size_bytes, duration_s, source
+                )
                 VALUES (:id, :owner_id, :path, 'audio/wav', 1024, 1.0, 'upload')
                 """
             ),
@@ -309,9 +311,7 @@ def test_daw_channels_and_patterns_rls_isolation_api_and_db(
             text("UPDATE channels SET name = 'Pwned' WHERE id = :cid"), {"cid": channel_id}
         )
         assert upd.rowcount == 0
-        del_pat = conn.execute(
-            text("DELETE FROM patterns WHERE id = :pid"), {"pid": pattern_id}
-        )
+        del_pat = conn.execute(text("DELETE FROM patterns WHERE id = :pid"), {"pid": pattern_id})
         assert del_pat.rowcount == 0
 
     # Confirm User A still sees intact rows under role `authenticated`
@@ -329,3 +329,40 @@ def test_daw_channels_and_patterns_rls_isolation_api_and_db(
         ).scalar_one()
         assert owner_ch == "Secret Kick"
         assert owner_pat == "Secret Pattern"
+
+
+def test_list_assets_scoped_to_owner(
+    api_client: TestClient,
+    jwt_factory,
+    db_engine: Engine,
+) -> None:
+    user_a = uuid.uuid4()
+    user_b = uuid.uuid4()
+    headers_a = {"Authorization": f"Bearer {jwt_factory(user_a, email='la@example.com')}"}
+    headers_b = {"Authorization": f"Bearer {jwt_factory(user_b, email='lb@example.com')}"}
+
+    asset_a = uuid.uuid4()
+    asset_b = uuid.uuid4()
+    with db_engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO assets (
+                    id, owner_id, storage_path, type, size_bytes, duration_s, source
+                )
+                VALUES
+                  (:id_a, :ua, 'a/kick.wav', 'audio/wav', 2048, 0.5, 'upload'),
+                  (:id_b, :ub, 'b/snare.wav', 'audio/wav', 2048, 0.5, 'stem')
+                """
+            ),
+            {"id_a": str(asset_a), "ua": str(user_a), "id_b": str(asset_b), "ub": str(user_b)},
+        )
+
+    resp_a = api_client.get("/api/assets", headers=headers_a)
+    assert resp_a.status_code == 200
+    assert [row["id"] for row in resp_a.json()] == [str(asset_a)]
+    assert resp_a.json()[0]["download_url"]
+
+    resp_b = api_client.get("/api/assets", headers=headers_b)
+    assert resp_b.status_code == 200
+    assert [row["id"] for row in resp_b.json()] == [str(asset_b)]

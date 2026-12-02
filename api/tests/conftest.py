@@ -80,8 +80,8 @@ def db_engine(test_database_url: str) -> Generator[Engine, None, None]:
     with engine.begin() as conn:
         conn.execute(
             text(
-                "DROP TABLE IF EXISTS patterns, channels, jobs, assets, usage_quota, clips, tracks, "
-                "projects, profiles, alembic_version CASCADE"
+                "DROP TABLE IF EXISTS patterns, channels, jobs, assets, usage_quota, "
+                "clips, tracks, projects, profiles, alembic_version CASCADE"
             )
         )
     command.upgrade(build_alembic_config(test_database_url), "head")

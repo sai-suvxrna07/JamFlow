@@ -23,8 +23,8 @@ def test_migrations_apply_cleanly_from_zero_and_roundtrip(
     with db_engine.begin() as conn:
         conn.execute(
             text(
-                "DROP TABLE IF EXISTS patterns, channels, jobs, assets, usage_quota, clips, tracks, "
-                "projects, profiles, alembic_version CASCADE"
+                "DROP TABLE IF EXISTS patterns, channels, jobs, assets, usage_quota, "
+                "clips, tracks, projects, profiles, alembic_version CASCADE"
             )
         )
         conn.execute(text("DROP SCHEMA IF EXISTS auth CASCADE"))
