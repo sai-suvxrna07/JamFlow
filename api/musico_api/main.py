@@ -2,6 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from musico_api.config import Settings, get_settings
+from musico_api.routers import me, projects
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -11,6 +12,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         title="Musico API",
         version="0.1.0",
     )
+    application.state.settings = cfg
 
     application.add_middleware(
         CORSMiddleware,
@@ -23,6 +25,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.get("/healthz", tags=["health"])
     async def healthz() -> dict[str, str]:
         return {"status": "ok", "service": "musico-api"}
+
+    application.include_router(me.router, prefix="/api")
+    application.include_router(projects.router, prefix="/api")
 
     return application
 

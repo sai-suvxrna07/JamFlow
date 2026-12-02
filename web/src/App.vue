@@ -1,130 +1,118 @@
 <script setup lang="ts">
-import { onMounted } from "vue";
+import { onMounted, onUnmounted, watch } from "vue";
 
+import AuthPanel from "./components/AuthPanel.vue";
+import ProjectsPanel from "./components/ProjectsPanel.vue";
+import { useAuthStore } from "./stores/auth";
 import { useHealthStore } from "./stores/health";
+import { useProjectsStore } from "./stores/projects";
 
 const health = useHealthStore();
+const auth = useAuthStore();
+const projects = useProjectsStore();
+
+watch(
+  () => auth.isAuthenticated,
+  (signedIn) => {
+    if (signedIn) {
+      void projects.fetchProjects();
+    } else {
+      projects.reset();
+    }
+  },
+);
 
 onMounted(() => {
   void health.checkHealth();
+  void auth.init();
+});
+
+onUnmounted(() => {
+  auth.dispose();
 });
 </script>
 
 <template>
-  <main class="shell">
-    <header class="header">
-      <p class="eyebrow">Phase 0 Skeleton</p>
-      <h1>Musico</h1>
-      <p class="subtitle">AI-assisted music sketchpad (Vue 3 + FastAPI + Postgres worker).</p>
-    </header>
-
-    <section class="status-card" aria-live="polite">
-      <div class="status-row">
-        <span class="label">API endpoint</span>
-        <code>{{ health.apiBaseUrl }}/healthz</code>
-      </div>
-      <div class="status-row">
-        <span class="label">Status</span>
-        <span class="badge" :data-state="health.status">
-          <template v-if="health.status === 'ok'">ok ({{ health.service }})</template>
-          <template v-else-if="health.status === 'loading'">checking…</template>
-          <template v-else-if="health.status === 'error'">
-            error ({{ health.errorMessage }})
-          </template>
-          <template v-else>idle</template>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <h1>Musico</h1>
+        <span class="pill" :data-state="health.status">
+          API: {{ health.status === "ok" ? "online" : health.status }}
         </span>
       </div>
-      <button type="button" class="refresh" @click="health.checkHealth()">Recheck /healthz</button>
-    </section>
-  </main>
+
+      <div v-if="auth.isAuthenticated" class="account">
+        <span class="user-email">{{ auth.user?.email ?? "Signed in" }}</span>
+        <button type="button" class="btn ghost" @click="auth.signOut()">Sign out</button>
+      </div>
+    </header>
+
+    <main>
+      <p v-if="!auth.initialized" class="muted">Checking session…</p>
+      <ProjectsPanel v-else-if="auth.isAuthenticated" />
+      <AuthPanel v-else />
+    </main>
+  </div>
 </template>
 
 <style scoped>
 .shell {
-  max-width: 640px;
+  max-width: 900px;
   margin: 0 auto;
-  padding: 4rem 1.5rem;
+  padding: 2rem 1.5rem 4rem;
 }
 
-.eyebrow {
-  margin: 0 0 0.5rem;
-  font-size: 0.75rem;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: #8b95a7;
-}
-
-h1 {
-  margin: 0;
-  font-size: 2.25rem;
-  letter-spacing: -0.02em;
-}
-
-.subtitle {
-  margin: 0.75rem 0 2rem;
-  color: #b4bdce;
-}
-
-.status-card {
-  display: grid;
-  gap: 0.875rem;
-  padding: 1.25rem;
-  border: 1px solid #242936;
-  border-radius: 10px;
-  background: #151923;
-}
-
-.status-row {
+.topbar {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 1rem;
   flex-wrap: wrap;
+  padding-bottom: 1.25rem;
+  margin-bottom: 1.75rem;
+  border-bottom: 1px solid #202532;
 }
 
-.label {
-  font-size: 0.875rem;
-  color: #8b95a7;
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
 }
 
-code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.85rem;
-  color: #d6deed;
+.brand h1 {
+  margin: 0;
+  font-size: 1.6rem;
+  letter-spacing: -0.02em;
 }
 
-.badge {
-  font-size: 0.85rem;
-  font-weight: 600;
-}
-
-.badge[data-state="ok"] {
-  color: #5eead4;
-}
-
-.badge[data-state="error"] {
-  color: #fca5a5;
-}
-
-.badge[data-state="loading"],
-.badge[data-state="idle"] {
+.pill {
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid #2a3142;
+  background: #151923;
+  font-size: 0.75rem;
   color: #cbd5e1;
 }
 
-.refresh {
-  justify-self: start;
-  margin-top: 0.25rem;
-  padding: 0.5rem 0.9rem;
-  border: 1px solid #303749;
-  border-radius: 6px;
-  background: #1d2332;
-  color: #f2f4f8;
-  font-size: 0.875rem;
-  cursor: pointer;
+.pill[data-state="ok"] {
+  border-color: #1f4d47;
+  color: #5eead4;
 }
 
-.refresh:hover {
-  background: #252d40;
+.pill[data-state="error"] {
+  border-color: #5b2626;
+  color: #fca5a5;
+}
+
+.account {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.user-email {
+  font-size: 0.875rem;
+  color: #b4bdce;
 }
 </style>

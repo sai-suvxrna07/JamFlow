@@ -13,6 +13,23 @@ jobs:
   python:
     name: Python (api & worker)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: musico
+          POSTGRES_PASSWORD: musico
+          POSTGRES_DB: musico_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U musico -d musico_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=5
+    env:
+      DATABASE_URL: postgresql://musico:musico@localhost:5432/musico_test
+      TEST_DATABASE_URL: postgresql://musico:musico@localhost:5432/musico_test
     steps:
       - uses: actions/checkout@v4
 
@@ -35,7 +52,10 @@ jobs:
       - name: Format check (ruff)
         run: ruff format --check api worker
 
-      - name: Test (pytest)
+      - name: Verify migrations apply from zero
+        run: alembic -c api/alembic.ini upgrade head
+
+      - name: Test (pytest including DB RLS & API isolation)
         run: pytest api/tests worker/tests -v
 
   web:

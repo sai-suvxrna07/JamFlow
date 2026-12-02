@@ -6,7 +6,7 @@ VENV ?= .venv
 API_PORT ?= 8000
 WEB_PORT ?= 5173
 
-.PHONY: help install install-py install-web dev dev-api dev-web dev-worker lint format test db-up db-down
+.PHONY: help install install-py install-web dev dev-api dev-web dev-worker migrate migrate-down lint format test db-up db-down
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -57,6 +57,12 @@ dev-web: ## Run only the Vite dev server
 
 dev-worker: ## Run the Postgres-polling worker loop
 	"$(VENV)/bin/python" -m musico_worker
+
+migrate: ## Apply Alembic migrations to head (uses DATABASE_URL from env or .env)
+	"$(VENV)/bin/alembic" -c api/alembic.ini upgrade head
+
+migrate-down: ## Roll back the latest Alembic migration
+	"$(VENV)/bin/alembic" -c api/alembic.ini downgrade -1
 
 lint: ## Run ruff, eslint, prettier check, and vue-tsc
 	"$(VENV)/bin/ruff" check api worker
