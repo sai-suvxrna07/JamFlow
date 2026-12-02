@@ -261,3 +261,79 @@ export function suggestChords(
     body: JSON.stringify(payload),
   });
 }
+
+export interface AssetRecord {
+  id: string;
+  owner_id: string;
+  project_id: string | null;
+  storage_path: string;
+  type: string;
+  size_bytes: number;
+  duration_s: number;
+  source: "upload" | "generated" | "stem";
+  created_at: string;
+  download_url: string | null;
+}
+
+export interface StemOutputItem {
+  name: string;
+  asset_id: string;
+  storage_path: string;
+  duration_s: number;
+  download_url: string;
+}
+
+export interface JobRecord {
+  id: string;
+  owner_id: string;
+  project_id: string | null;
+  type: "stem_separation" | "text_to_audio";
+  status: "queued" | "running" | "succeeded" | "failed";
+  input: Record<string, unknown>;
+  output: { stems?: StemOutputItem[]; [key: string]: unknown } | null;
+  error: string | null;
+  provider: string | null;
+  cost_estimate: number | null;
+  latency_ms: number | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export function uploadAudioAsset(
+  accessToken: string,
+  file: File,
+  projectId?: string,
+): Promise<AssetRecord> {
+  const form = new FormData();
+  form.append("file", file);
+  if (projectId) {
+    form.append("project_id", projectId);
+  }
+  return apiRequest<AssetRecord>("/api/assets/upload", accessToken, {
+    method: "POST",
+    body: form,
+  });
+}
+
+export function createStemJob(
+  accessToken: string,
+  assetId: string,
+  projectId?: string,
+): Promise<JobRecord> {
+  return apiRequest<JobRecord>("/api/jobs/stems", accessToken, {
+    method: "POST",
+    body: JSON.stringify({ asset_id: assetId, project_id: projectId ?? null }),
+  });
+}
+
+export function listJobs(accessToken: string, projectId?: string): Promise<JobRecord[]> {
+  const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+  return apiRequest<JobRecord[]>(`/api/jobs${qs}`, accessToken);
+}
+
+export function retryJob(accessToken: string, jobId: string): Promise<JobRecord> {
+  return apiRequest<JobRecord>(`/api/jobs/${encodeURIComponent(jobId)}/retry`, accessToken, {
+    method: "POST",
+  });
+}

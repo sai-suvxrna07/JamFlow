@@ -220,3 +220,53 @@ class ChordSuggestResponse(BaseModel):
     provider: str
     llm_used: bool
     quota: QuotaRead | None = None
+
+
+class AssetRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    owner_id: uuid.UUID
+    project_id: uuid.UUID | None
+    storage_path: str
+    type: str
+    size_bytes: int
+    duration_s: float
+    source: Literal["upload", "generated", "stem"]
+    created_at: datetime
+    download_url: str | None = None
+
+
+class StemJobCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    asset_id: uuid.UUID
+    project_id: uuid.UUID | None = None
+    model: str = Field(default="htdemucs", min_length=1, max_length=64)
+
+
+class TextToAudioJobCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str = Field(min_length=2, max_length=300)
+    project_id: uuid.UUID | None = None
+    duration_s: int = Field(default=10, ge=2, le=30)
+
+
+class JobRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    owner_id: uuid.UUID
+    project_id: uuid.UUID | None
+    type: Literal["stem_separation", "text_to_audio"]
+    status: Literal["queued", "running", "succeeded", "failed"]
+    input: dict[str, object]
+    output: dict[str, object] | None
+    error: str | None
+    provider: str | None
+    cost_estimate: float | None
+    latency_ms: int | None
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None

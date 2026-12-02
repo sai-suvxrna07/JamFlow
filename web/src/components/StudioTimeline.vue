@@ -5,6 +5,7 @@ import { useTimelineStore } from "../stores/timeline";
 import AiAssistantPanel from "./AiAssistantPanel.vue";
 import AudioWaveform from "./AudioWaveform.vue";
 import PianoRoll from "./PianoRoll.vue";
+import StemsPanel from "./StemsPanel.vue";
 
 const emit = defineEmits<{
   (e: "back"): void;
@@ -114,6 +115,8 @@ function handleBack(): void {
     <p v-if="store.error" class="feedback error" role="alert">{{ store.error }}</p>
 
     <AiAssistantPanel />
+
+    <StemsPanel />
 
     <div class="card tracks-card">
       <div class="tracks-toolbar">

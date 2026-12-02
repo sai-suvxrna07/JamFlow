@@ -16,9 +16,13 @@ class Settings(BaseSettings):
     db_rls_role: str | None = "authenticated"
 
     supabase_url: str | None = None
+    supabase_service_role_key: str | None = None
     supabase_jwt_secret: str | None = None
     supabase_jwt_audience: str = "authenticated"
     supabase_jwks_url: str | None = None
+    supabase_storage_bucket: str = "musico-audio"
+    signed_url_expiry_seconds: int = 300
+    local_storage_dir: str = "/tmp/musico-storage"
 
     # AI providers & rate limits
     daily_generation_limit: int = 20
@@ -28,6 +32,11 @@ class Settings(BaseSettings):
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-2.0-flash"
     external_request_timeout_s: float = 20.0
+
+    # GPU job guardrails — disabled until owner provides key & explicit budget cap
+    enable_paid_gpu: bool = False
+    enable_musicgen: bool = False
+    monthly_gpu_budget_usd: float = 0.0
 
     @property
     def cors_origin_list(self) -> list[str]:

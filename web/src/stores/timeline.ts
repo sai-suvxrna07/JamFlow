@@ -7,6 +7,7 @@ import {
   type Clip,
   type MidiNote,
   type Project,
+  type StemOutputItem,
   type Track,
 } from "../lib/api";
 import { TimelineAudioEngine } from "../lib/audioEngine";
@@ -361,6 +362,45 @@ export const useTimelineStore = defineStore("timeline", () => {
     return track;
   }
 
+  function addStemTracksToTimeline(stems: StemOutputItem[]): Track[] {
+    const bpm = project.value?.bpm ?? 120;
+    const created: Track[] = [];
+    for (const stem of stems) {
+      const trackId = createLocalId();
+      const clipId = createLocalId();
+      const lengthBeats = Math.max(4, Math.round((stem.duration_s * bpm) / 60));
+      const label = stem.name.charAt(0).toUpperCase() + stem.name.slice(1);
+      const track: Track = {
+        id: trackId,
+        project_id: project.value?.id ?? "",
+        kind: "audio",
+        name: `Stem: ${label}`,
+        gain: 0.9,
+        muted: false,
+        solo: false,
+        order: tracks.value.length,
+        clips: [
+          {
+            id: clipId,
+            track_id: trackId,
+            name: `${label} (${stem.duration_s.toFixed(1)}s)`,
+            start_beat: 0,
+            length_beats: lengthBeats,
+            midi_json: null,
+            storage_path: stem.download_url || stem.storage_path,
+          },
+        ],
+      };
+      tracks.value.push(track);
+      created.push(track);
+      selectedClipId.value = clipId;
+    }
+    if (created.length > 0) {
+      dirty.value = true;
+    }
+    return created;
+  }
+
   function exportMidi(): Uint8Array | null {
     if (!project.value) return null;
     return downloadProjectMidi(
@@ -412,6 +452,7 @@ export const useTimelineStore = defineStore("timeline", () => {
     togglePlayback,
     stopPlayback,
     addGeneratedMidiTrack,
+    addStemTracksToTimeline,
     exportMidi,
     closeStudio,
   };
