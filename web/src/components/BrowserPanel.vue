@@ -65,6 +65,20 @@ function onAssetDragStart(asset: AssetRecord, event: DragEvent): void {
   }
 }
 
+function onPatternDragStart(patternId: string, event: DragEvent): void {
+  event.dataTransfer?.setData("application/x-musico-pattern", JSON.stringify({ id: patternId }));
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = "copy";
+  }
+}
+
+function placePatternInFirstLane(patternId: string): void {
+  const lane = daw.playlistLanes[0];
+  if (!lane) return;
+  const endBeat = lane.items.reduce((acc, it) => Math.max(acc, it.start_beat + it.length_beats), 0);
+  daw.placePatternOnLane(lane.id, patternId, endBeat);
+}
+
 function auditionSample(sample: StarterSample): void {
   daw.auditionSample(sample.url);
 }
@@ -199,11 +213,26 @@ function auditionAsset(asset: AssetRecord): void {
               :key="pat.id"
               class="tree-item"
               :class="{ current: daw.activePattern?.id === pat.id }"
+              draggable="true"
+              @dragstart="onPatternDragStart(pat.id, $event)"
             >
-              <button type="button" class="item-audition" @click="daw.selectPattern(pat.id)">
+              <button
+                type="button"
+                class="item-audition"
+                :title="`Select ${pat.name} · Drag onto Playlist`"
+                @click="daw.selectPattern(pat.id)"
+              >
                 <span class="pat-dot" :style="{ background: pat.color }" />
                 <span class="item-name">{{ pat.name }}</span>
                 <span class="step-meta">{{ pat.step_count }}st</span>
+              </button>
+              <button
+                type="button"
+                class="item-add"
+                :title="`Place ${pat.name} onto Playlist`"
+                @click="placePatternInFirstLane(pat.id)"
+              >
+                +
               </button>
             </li>
           </ul>

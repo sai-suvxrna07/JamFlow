@@ -1,12 +1,23 @@
 import * as Tone from "tone";
 
-import type { Channel, Pattern } from "../api";
+import type { Channel, Pattern, PlaylistLane } from "../api";
 import { ChannelVoicePool } from "./instruments";
-import { compilePatternSchedule, STEPS_PER_BEAT, stepCountToBeats } from "./scheduler";
+import {
+  compilePatternSchedule,
+  compileSongSchedule,
+  STEPS_PER_BEAT,
+  stepCountToBeats,
+} from "./scheduler";
 
 export interface DawPlayheadCallbacks {
   onTick?: (beat: number, stepIndex: number) => void;
   onStop?: () => void;
+}
+
+export interface SongLoopRange {
+  enabled: boolean;
+  startBeat: number;
+  endBeat: number;
 }
 
 class DawAudioEngine {
@@ -16,11 +27,13 @@ class DawAudioEngine {
   private metronomeSynth: Tone.MembraneSynth | null = null;
   private metronomeEventId: number | null = null;
   private scheduledEventIds: number[] = [];
+  private audioPlayers: Tone.Player[] = [];
   private rafId: number | null = null;
   private metronomeEnabled = false;
   private loopBeats = 4;
+  private loopStartBeat = 0;
   private activeStepCount = 16;
-  private isPlayingPat = false;
+  private mode: "idle" | "pat" | "song" = "idle";
 
   private ensureMasterBus(): void {
     if (typeof window === "undefined") return;
@@ -51,7 +64,7 @@ class DawAudioEngine {
 
   setMetronome(enabled: boolean): void {
     this.metronomeEnabled = enabled;
-    if (this.isPlayingPat) {
+    if (this.mode !== "idle") {
       this.scheduleMetronome();
     }
   }
@@ -94,6 +107,16 @@ class DawAudioEngine {
       transport.clear(id);
     }
     this.scheduledEventIds = [];
+    for (const player of this.audioPlayers) {
+      try {
+        player.unsync();
+        player.stop();
+        player.dispose();
+      } catch {
+        // Ignore already-disposed Tone.Player instances.
+      }
+    }
+    this.audioPlayers = [];
   }
 
   async playPattern(
@@ -106,7 +129,7 @@ class DawAudioEngine {
     if (typeof window === "undefined") return;
     await Tone.start();
     this.ensureMasterBus();
-    this.stopPattern(false);
+    this.stopAll(false);
 
     this.voicePool.syncChannels(channels);
     const transport = Tone.getTransport();
@@ -114,6 +137,7 @@ class DawAudioEngine {
     const secPerBeat = 60 / transport.bpm.value;
 
     this.activeStepCount = pattern.step_count;
+    this.loopStartBeat = 0;
     this.loopBeats = Math.max(1, pattern.length_beats || stepCountToBeats(pattern.step_count));
     transport.loop = true;
     transport.loopStart = 0;
@@ -130,7 +154,7 @@ class DawAudioEngine {
       this.scheduledEventIds.push(id);
     }
 
-    this.isPlayingPat = true;
+    this.mode = "pat";
     this.scheduleMetronome();
     transport.start("+0.03");
     this.startPlayheadLoop(callbacks);
@@ -142,13 +166,14 @@ class DawAudioEngine {
     bpm: number,
     projectSwing: number,
   ): void {
-    if (!this.isPlayingPat || typeof window === "undefined") return;
+    if (this.mode !== "pat" || typeof window === "undefined") return;
     this.voicePool.syncChannels(channels);
     const transport = Tone.getTransport();
     transport.bpm.value = Math.max(20, Math.min(300, bpm));
     const secPerBeat = 60 / transport.bpm.value;
 
     this.activeStepCount = pattern.step_count;
+    this.loopStartBeat = 0;
     this.loopBeats = Math.max(1, pattern.length_beats || stepCountToBeats(pattern.step_count));
     transport.loopEnd = this.loopBeats * secPerBeat;
 
@@ -164,12 +189,136 @@ class DawAudioEngine {
     }
   }
 
+  async playSong(
+    lanes: PlaylistLane[],
+    patterns: Pattern[],
+    channels: Channel[],
+    bpm: number,
+    projectSwing: number,
+    startBeat = 0,
+    loopRange?: SongLoopRange,
+    callbacks: DawPlayheadCallbacks = {},
+  ): Promise<void> {
+    if (typeof window === "undefined") return;
+    await Tone.start();
+    this.ensureMasterBus();
+    this.stopAll(false);
+
+    this.voicePool.syncChannels(channels);
+    const transport = Tone.getTransport();
+    transport.bpm.value = Math.max(20, Math.min(300, bpm));
+    const secPerBeat = 60 / transport.bpm.value;
+
+    const schedule = compileSongSchedule(lanes, patterns, channels, projectSwing);
+    this.activeStepCount = 16;
+    const effectiveLoopStart = loopRange?.enabled ? Math.max(0, loopRange.startBeat) : 0;
+    const effectiveLoopEnd =
+      loopRange?.enabled && loopRange.endBeat > effectiveLoopStart + 0.5
+        ? loopRange.endBeat
+        : schedule.totalBeats;
+    this.loopStartBeat = effectiveLoopStart;
+    this.loopBeats = Math.max(4, effectiveLoopEnd);
+
+    transport.loop = true;
+    transport.loopStart = effectiveLoopStart * secPerBeat;
+    transport.loopEnd = this.loopBeats * secPerBeat;
+    const clampedStart = Math.max(0, Math.min(startBeat, this.loopBeats - 0.1));
+    transport.seconds = clampedStart * secPerBeat;
+
+    this.scheduleSongEvents(schedule, secPerBeat);
+
+    this.mode = "song";
+    this.scheduleMetronome();
+    transport.start("+0.03");
+    this.startPlayheadLoop(callbacks);
+  }
+
+  updateLiveSong(
+    lanes: PlaylistLane[],
+    patterns: Pattern[],
+    channels: Channel[],
+    bpm: number,
+    projectSwing: number,
+    loopRange?: SongLoopRange,
+  ): void {
+    if (this.mode !== "song" || typeof window === "undefined") return;
+    this.voicePool.syncChannels(channels);
+    const transport = Tone.getTransport();
+    transport.bpm.value = Math.max(20, Math.min(300, bpm));
+    const secPerBeat = 60 / transport.bpm.value;
+
+    const schedule = compileSongSchedule(lanes, patterns, channels, projectSwing);
+    const effectiveLoopStart = loopRange?.enabled ? Math.max(0, loopRange.startBeat) : 0;
+    const effectiveLoopEnd =
+      loopRange?.enabled && loopRange.endBeat > effectiveLoopStart + 0.5
+        ? loopRange.endBeat
+        : schedule.totalBeats;
+    this.loopStartBeat = effectiveLoopStart;
+    this.loopBeats = Math.max(4, effectiveLoopEnd);
+    transport.loopStart = effectiveLoopStart * secPerBeat;
+    transport.loopEnd = this.loopBeats * secPerBeat;
+
+    this.clearScheduledEvents();
+    this.scheduleSongEvents(schedule, secPerBeat);
+  }
+
+  private scheduleSongEvents(
+    schedule: ReturnType<typeof compileSongSchedule>,
+    secPerBeat: number,
+  ): void {
+    const transport = Tone.getTransport();
+    for (const ev of schedule.notes) {
+      const eventSec = ev.beat * secPerBeat;
+      const durationSec = Math.max(0.04, ev.durationBeats * secPerBeat);
+      const id = transport.schedule((time) => {
+        this.voicePool.triggerNote(ev.channelId, ev.pitch, durationSec, time, ev.velocity);
+      }, eventSec);
+      this.scheduledEventIds.push(id);
+    }
+
+    for (const clip of schedule.audioClips) {
+      try {
+        const player = new Tone.Player({
+          url: clip.url,
+          autostart: false,
+          onload: () => {
+            if (this.mode !== "song") return;
+            const startSec = clip.startBeat * secPerBeat;
+            const offsetSec = clip.offsetBeats * secPerBeat;
+            const durSec = clip.lengthBeats * secPerBeat;
+            try {
+              player.sync().start(startSec, offsetSec, durSec);
+            } catch {
+              // Ignore invalid player sync bounds.
+            }
+          },
+          onerror: () => {
+            // Silently skip unloadable sample paths in headless test runs.
+          },
+        }).connect(this.masterCompressor ?? Tone.getDestination());
+        this.audioPlayers.push(player);
+      } catch {
+        // Ignore Tone.Player constructor issues in constrained contexts.
+      }
+    }
+  }
+
+  seekBeat(beat: number, bpm: number): void {
+    if (typeof window === "undefined") return;
+    const secPerBeat = 60 / Math.max(20, bpm);
+    Tone.getTransport().seconds = Math.max(0, beat) * secPerBeat;
+  }
+
   stopPattern(notify = true, callbacks?: DawPlayheadCallbacks): void {
+    this.stopAll(notify, callbacks);
+  }
+
+  stopAll(notify = true, callbacks?: DawPlayheadCallbacks): void {
     if (this.rafId !== null && typeof window !== "undefined") {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
-    this.isPlayingPat = false;
+    this.mode = "idle";
     if (typeof window !== "undefined") {
       this.clearScheduledEvents();
       this.clearMetronome();
@@ -185,11 +334,15 @@ class DawAudioEngine {
   private startPlayheadLoop(callbacks: DawPlayheadCallbacks): void {
     if (typeof window === "undefined") return;
     const tick = () => {
-      if (!this.isPlayingPat) return;
+      if (this.mode === "idle") return;
       const transport = Tone.getTransport();
       const secPerBeat = 60 / Math.max(20, transport.bpm.value);
       const rawBeat = transport.seconds / secPerBeat;
-      const wrappedBeat = ((rawBeat % this.loopBeats) + this.loopBeats) % this.loopBeats;
+      const span = Math.max(1, this.loopBeats - this.loopStartBeat);
+      const wrappedBeat =
+        this.mode === "pat"
+          ? ((rawBeat % this.loopBeats) + this.loopBeats) % this.loopBeats
+          : this.loopStartBeat + ((((rawBeat - this.loopStartBeat) % span) + span) % span);
       const stepIndex = Math.floor(wrappedBeat * STEPS_PER_BEAT) % this.activeStepCount;
       callbacks.onTick?.(wrappedBeat, stepIndex);
       this.rafId = window.requestAnimationFrame(tick);

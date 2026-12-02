@@ -11,12 +11,11 @@ import {
   useWorkspaceStore,
 } from "../stores/workspace";
 import AiAssistantPanel from "./AiAssistantPanel.vue";
-import AudioWaveform from "./AudioWaveform.vue";
 import BrowserPanel from "./BrowserPanel.vue";
 import ChannelRack from "./ChannelRack.vue";
 import PianoRoll from "./PianoRoll.vue";
+import PlaylistView from "./PlaylistView.vue";
 import StemsPanel from "./StemsPanel.vue";
-import StudioTimeline from "./StudioTimeline.vue";
 import TopTransportBar from "./TopTransportBar.vue";
 
 const emit = defineEmits<{
@@ -41,14 +40,6 @@ const activeBottom = computed(() => workspace.resolveActiveTab("bottom"));
 
 const hasTopRow = computed(() => mainTopTabs.value.length > 0 || rightTopTabs.value.length > 0);
 const hasBottomRow = computed(() => bottomTabs.value.length > 0);
-
-function handleAudioFileChange(clipId: string, event: Event): void {
-  const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
-  if (file) {
-    store.attachLocalAudioFile(clipId, file);
-  }
-}
 
 function startDrawerResize(startEvent: PointerEvent): void {
   const startX = startEvent.clientX;
@@ -137,8 +128,8 @@ onMounted(() => {
         if (store.isPlaying) store.stopPlayback();
         void daw.togglePatternPlayback();
       } else {
-        if (daw.isPlayingPattern) daw.stopPatternPlayback();
-        void store.togglePlayback();
+        if (store.isPlaying) store.stopPlayback();
+        void daw.toggleSongPlayback();
       }
     },
     onTogglePlaybackMode: () => {
@@ -243,121 +234,13 @@ onUnmounted(() => {
             </div>
           </div>
           <div class="dock-content">
-            <StudioTimeline v-if="workspace.maximizedPanel === 'playlist'" docked />
+            <PlaylistView v-if="workspace.maximizedPanel === 'playlist'" />
             <div v-else-if="workspace.maximizedPanel === 'aiStudio'" class="ai-stack">
               <AiAssistantPanel />
               <StemsPanel />
             </div>
             <div v-else-if="workspace.maximizedPanel === 'pianoRoll'" class="piano-dock">
-              <template v-if="store.selectedClipContext">
-                <div class="clip-inspector">
-                  <label class="inspector-field wide">
-                    <span>Clip name</span>
-                    <input
-                      :value="store.selectedClipContext.clip.name"
-                      type="text"
-                      maxlength="120"
-                      @input="
-                        store.updateClipMeta(store.selectedClipContext.clip.id, {
-                          name: ($event.target as HTMLInputElement).value,
-                        })
-                      "
-                    />
-                  </label>
-                  <label class="inspector-field">
-                    <span>Start beat</span>
-                    <input
-                      :value="store.selectedClipContext.clip.start_beat"
-                      type="number"
-                      min="0"
-                      step="1"
-                      @input="
-                        store.updateClipMeta(store.selectedClipContext.clip.id, {
-                          start_beat: Math.max(
-                            0,
-                            Number(($event.target as HTMLInputElement).value),
-                          ),
-                        })
-                      "
-                    />
-                  </label>
-                  <label class="inspector-field">
-                    <span>Length</span>
-                    <input
-                      :value="store.selectedClipContext.clip.length_beats"
-                      type="number"
-                      min="1"
-                      max="256"
-                      step="1"
-                      @input="
-                        store.updateClipMeta(store.selectedClipContext.clip.id, {
-                          length_beats: Math.max(
-                            1,
-                            Number(($event.target as HTMLInputElement).value),
-                          ),
-                        })
-                      "
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    class="btn danger small-btn"
-                    @click="
-                      store.deleteClip(
-                        store.selectedClipContext.track.id,
-                        store.selectedClipContext.clip.id,
-                      )
-                    "
-                  >
-                    Delete clip
-                  </button>
-                </div>
-                <PianoRoll
-                  v-if="store.selectedClipContext.track.kind === 'midi'"
-                  :clip="store.selectedClipContext.clip"
-                  @toggle-note="
-                    store.toggleMidiNote(
-                      store.selectedClipContext.clip.id,
-                      $event.pitch,
-                      $event.start,
-                      $event.duration,
-                      $event.velocity,
-                    )
-                  "
-                />
-                <div v-else class="audio-editor">
-                  <div class="audio-inputs">
-                    <label class="inspector-field wide">
-                      <span>Audio URL / storage path</span>
-                      <input
-                        :value="store.selectedClipContext.clip.storage_path ?? ''"
-                        type="text"
-                        placeholder="https://... or upload local file"
-                        @input="
-                          store.updateClipMeta(store.selectedClipContext.clip.id, {
-                            storage_path: ($event.target as HTMLInputElement).value || null,
-                          })
-                        "
-                      />
-                    </label>
-                    <label class="inspector-field">
-                      <span>Load local file</span>
-                      <input
-                        type="file"
-                        accept="audio/*"
-                        @change="handleAudioFileChange(store.selectedClipContext.clip.id, $event)"
-                      />
-                    </label>
-                  </div>
-                  <AudioWaveform
-                    :audio-url="
-                      store.localAudioUrls[store.selectedClipContext.clip.id] ??
-                      store.selectedClipContext.clip.storage_path
-                    "
-                  />
-                </div>
-              </template>
-              <p v-else class="muted">Select a clip in the Playlist to inspect or edit notes.</p>
+              <PianoRoll />
             </div>
             <ChannelRack v-else-if="workspace.maximizedPanel === 'channelRack'" />
             <div v-else-if="workspace.maximizedPanel === 'mixer'" class="placeholder-dock">
@@ -435,28 +318,13 @@ onUnmounted(() => {
                 </div>
               </div>
               <div class="dock-content">
-                <StudioTimeline v-if="activeMainTop === 'playlist'" docked />
+                <PlaylistView v-if="activeMainTop === 'playlist'" />
                 <div v-else-if="activeMainTop === 'aiStudio'" class="ai-stack">
                   <AiAssistantPanel />
                   <StemsPanel />
                 </div>
                 <div v-else-if="activeMainTop === 'pianoRoll'" class="piano-dock">
-                  <PianoRoll
-                    v-if="
-                      store.selectedClipContext && store.selectedClipContext.track.kind === 'midi'
-                    "
-                    :clip="store.selectedClipContext.clip"
-                    @toggle-note="
-                      store.toggleMidiNote(
-                        store.selectedClipContext.clip.id,
-                        $event.pitch,
-                        $event.start,
-                        $event.duration,
-                        $event.velocity,
-                      )
-                    "
-                  />
-                  <p v-else class="muted">Select a MIDI clip in the Playlist to edit notes.</p>
+                  <PianoRoll />
                 </div>
                 <ChannelRack v-else-if="activeMainTop === 'channelRack'" />
                 <div v-else-if="activeMainTop === 'mixer'" class="placeholder-dock">
@@ -537,29 +405,14 @@ onUnmounted(() => {
                   <AiAssistantPanel />
                   <StemsPanel />
                 </div>
-                <StudioTimeline v-else-if="activeRightTop === 'playlist'" docked />
+                <PlaylistView v-else-if="activeRightTop === 'playlist'" />
                 <ChannelRack v-else-if="activeRightTop === 'channelRack'" />
                 <div v-else-if="activeRightTop === 'mixer'" class="placeholder-dock">
                   <h3>Mixer Console</h3>
                   <p class="muted">Full 16-insert Mixer &amp; FX rack land in DAW Phase 4.</p>
                 </div>
                 <div v-else-if="activeRightTop === 'pianoRoll'" class="piano-dock">
-                  <PianoRoll
-                    v-if="
-                      store.selectedClipContext && store.selectedClipContext.track.kind === 'midi'
-                    "
-                    :clip="store.selectedClipContext.clip"
-                    @toggle-note="
-                      store.toggleMidiNote(
-                        store.selectedClipContext.clip.id,
-                        $event.pitch,
-                        $event.start,
-                        $event.duration,
-                        $event.velocity,
-                      )
-                    "
-                  />
-                  <p v-else class="muted">Select a MIDI clip in the Playlist to edit notes.</p>
+                  <PianoRoll />
                 </div>
               </div>
             </section>
@@ -630,116 +483,7 @@ onUnmounted(() => {
             </div>
             <div class="dock-content">
               <div v-if="activeBottom === 'pianoRoll'" class="piano-dock">
-                <template v-if="store.selectedClipContext">
-                  <div class="clip-inspector">
-                    <label class="inspector-field wide">
-                      <span>Clip name</span>
-                      <input
-                        :value="store.selectedClipContext.clip.name"
-                        type="text"
-                        maxlength="120"
-                        @input="
-                          store.updateClipMeta(store.selectedClipContext.clip.id, {
-                            name: ($event.target as HTMLInputElement).value,
-                          })
-                        "
-                      />
-                    </label>
-                    <label class="inspector-field">
-                      <span>Start beat</span>
-                      <input
-                        :value="store.selectedClipContext.clip.start_beat"
-                        type="number"
-                        min="0"
-                        step="1"
-                        @input="
-                          store.updateClipMeta(store.selectedClipContext.clip.id, {
-                            start_beat: Math.max(
-                              0,
-                              Number(($event.target as HTMLInputElement).value),
-                            ),
-                          })
-                        "
-                      />
-                    </label>
-                    <label class="inspector-field">
-                      <span>Length</span>
-                      <input
-                        :value="store.selectedClipContext.clip.length_beats"
-                        type="number"
-                        min="1"
-                        max="256"
-                        step="1"
-                        @input="
-                          store.updateClipMeta(store.selectedClipContext.clip.id, {
-                            length_beats: Math.max(
-                              1,
-                              Number(($event.target as HTMLInputElement).value),
-                            ),
-                          })
-                        "
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      class="btn danger small-btn"
-                      @click="
-                        store.deleteClip(
-                          store.selectedClipContext.track.id,
-                          store.selectedClipContext.clip.id,
-                        )
-                      "
-                    >
-                      Delete clip
-                    </button>
-                  </div>
-
-                  <PianoRoll
-                    v-if="store.selectedClipContext.track.kind === 'midi'"
-                    :clip="store.selectedClipContext.clip"
-                    @toggle-note="
-                      store.toggleMidiNote(
-                        store.selectedClipContext.clip.id,
-                        $event.pitch,
-                        $event.start,
-                        $event.duration,
-                        $event.velocity,
-                      )
-                    "
-                  />
-                  <div v-else class="audio-editor">
-                    <div class="audio-inputs">
-                      <label class="inspector-field wide">
-                        <span>Audio URL / storage path</span>
-                        <input
-                          :value="store.selectedClipContext.clip.storage_path ?? ''"
-                          type="text"
-                          placeholder="https://... or upload local file"
-                          @input="
-                            store.updateClipMeta(store.selectedClipContext.clip.id, {
-                              storage_path: ($event.target as HTMLInputElement).value || null,
-                            })
-                          "
-                        />
-                      </label>
-                      <label class="inspector-field">
-                        <span>Load local file</span>
-                        <input
-                          type="file"
-                          accept="audio/*"
-                          @change="handleAudioFileChange(store.selectedClipContext.clip.id, $event)"
-                        />
-                      </label>
-                    </div>
-                    <AudioWaveform
-                      :audio-url="
-                        store.localAudioUrls[store.selectedClipContext.clip.id] ??
-                        store.selectedClipContext.clip.storage_path
-                      "
-                    />
-                  </div>
-                </template>
-                <p v-else class="muted">Select a clip in the Playlist to edit notes or audio.</p>
+                <PianoRoll />
               </div>
               <div v-else-if="activeBottom === 'mixer'" class="placeholder-dock">
                 <h3>Mixer Console</h3>
@@ -749,7 +493,7 @@ onUnmounted(() => {
                 </p>
               </div>
               <ChannelRack v-else-if="activeBottom === 'channelRack'" />
-              <StudioTimeline v-else-if="activeBottom === 'playlist'" docked />
+              <PlaylistView v-else-if="activeBottom === 'playlist'" />
               <div v-else-if="activeBottom === 'aiStudio'" class="ai-stack">
                 <AiAssistantPanel />
                 <StemsPanel />

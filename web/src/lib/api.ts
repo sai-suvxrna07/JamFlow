@@ -399,10 +399,44 @@ export interface Pattern {
   updated_at?: string;
 }
 
+export type PlaylistItemKind = "pattern" | "audio" | "automation";
+
+export interface PlaylistItem {
+  id: string;
+  lane_id: string;
+  kind: PlaylistItemKind;
+  name: string;
+  color: string;
+  start_beat: number;
+  length_beats: number;
+  offset_beats: number;
+  pattern_id: string | null;
+  asset_id: string | null;
+  automation_clip_id: string | null;
+  storage_path: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface PlaylistLane {
+  id: string;
+  project_id: string;
+  name: string;
+  color: string;
+  muted: boolean;
+  solo: boolean;
+  height_px: number;
+  order: number;
+  items: PlaylistItem[];
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface DawProjectResponse {
   project: Project;
   channels: Channel[];
   patterns: Pattern[];
+  playlist_lanes: PlaylistLane[];
 }
 
 export interface DawSaveInput {
@@ -436,6 +470,28 @@ export interface DawSaveInput {
     swing: number;
     channel_data: Record<string, PatternChannelData>;
     order: number;
+  }>;
+  playlist_lanes?: Array<{
+    id?: string;
+    name: string;
+    color: string;
+    muted: boolean;
+    solo: boolean;
+    height_px: number;
+    order: number;
+    items: Array<{
+      id?: string;
+      kind: PlaylistItemKind;
+      name: string;
+      color: string;
+      start_beat: number;
+      length_beats: number;
+      offset_beats: number;
+      pattern_id: string | null;
+      asset_id: string | null;
+      automation_clip_id: string | null;
+      storage_path: string | null;
+    }>;
   }>;
 }
 

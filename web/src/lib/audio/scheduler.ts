@@ -1,4 +1,4 @@
-import type { Channel, Pattern, PatternStep } from "../api";
+import type { Channel, Pattern, PatternStep, PlaylistLane } from "../api";
 
 export interface ScheduledNoteEvent {
   channelId: string;
@@ -7,6 +7,21 @@ export interface ScheduledNoteEvent {
   pitch: number;
   velocity: number;
   stepIndex: number | null;
+}
+
+export interface ScheduledAudioClipEvent {
+  itemId: string;
+  laneId: string;
+  url: string;
+  startBeat: number;
+  lengthBeats: number;
+  offsetBeats: number;
+}
+
+export interface SongSchedule {
+  notes: ScheduledNoteEvent[];
+  audioClips: ScheduledAudioClipEvent[];
+  totalBeats: number;
 }
 
 export const STEPS_PER_BEAT = 4; // 16th-note resolution (16 steps = 4 beats = 1 bar in 4/4)
@@ -130,4 +145,101 @@ export function compilePatternSchedule(
     (a, b) => a.beat - b.beat || a.channelId.localeCompare(b.channelId) || a.pitch - b.pitch,
   );
   return events;
+}
+
+export function isLaneAudible(lane: PlaylistLane, anyLaneSolo: boolean): boolean {
+  if (lane.muted) return false;
+  if (anyLaneSolo && !lane.solo) return false;
+  return true;
+}
+
+/**
+ * Compiles all audible Playlist lanes and items into an absolute-beat SONG schedule.
+ * Pattern items longer than their source pattern tile cleanly; offset_beats slices into the pattern.
+ */
+export function compileSongSchedule(
+  lanes: PlaylistLane[],
+  patterns: Pattern[],
+  channels: Channel[],
+  projectSwing = 0,
+): SongSchedule {
+  const patternMap = new Map<string, Pattern>();
+  for (const p of patterns) {
+    patternMap.set(p.id, p);
+  }
+  const compiledCache = new Map<string, { events: ScheduledNoteEvent[]; lengthBeats: number }>();
+  const getCompiledPattern = (patternId: string) => {
+    const cached = compiledCache.get(patternId);
+    if (cached) return cached;
+    const pat = patternMap.get(patternId);
+    if (!pat) return null;
+    const lengthBeats = Math.max(0.25, pat.length_beats || stepCountToBeats(pat.step_count));
+    const built = {
+      events: compilePatternSchedule(pat, channels, projectSwing),
+      lengthBeats,
+    };
+    compiledCache.set(patternId, built);
+    return built;
+  };
+
+  const anyLaneSolo = lanes.some((lane) => lane.solo);
+  const notes: ScheduledNoteEvent[] = [];
+  const audioClips: ScheduledAudioClipEvent[] = [];
+  let maxEndBeat = 0;
+
+  for (const lane of lanes) {
+    if (!isLaneAudible(lane, anyLaneSolo)) continue;
+    for (const item of lane.items) {
+      const itemStart = Math.max(0, item.start_beat);
+      const itemLength = Math.max(0.25, item.length_beats);
+      const itemEnd = itemStart + itemLength;
+      if (itemEnd > maxEndBeat) maxEndBeat = itemEnd;
+
+      if (item.kind === "pattern" && item.pattern_id) {
+        const compiled = getCompiledPattern(item.pattern_id);
+        if (!compiled) continue;
+        const patLen = compiled.lengthBeats;
+        const offset = Math.max(0, item.offset_beats || 0);
+        // Tile pattern cycles from offset through offset + itemLength
+        const firstCycle = Math.floor(offset / patLen);
+        const lastCycle = Math.floor((offset + itemLength - 1e-6) / patLen);
+
+        for (let cycle = firstCycle; cycle <= lastCycle; cycle++) {
+          const cycleOrigin = cycle * patLen;
+          for (const ev of compiled.events) {
+            const localPos = cycleOrigin + ev.beat - offset;
+            if (localPos < -1e-6 || localPos >= itemLength - 1e-6) continue;
+            const remaining = itemLength - Math.max(0, localPos);
+            const clippedDur = Math.max(0.0625, Math.min(ev.durationBeats, remaining));
+            notes.push({
+              channelId: ev.channelId,
+              beat: Number((itemStart + Math.max(0, localPos)).toFixed(6)),
+              durationBeats: Number(clippedDur.toFixed(6)),
+              pitch: ev.pitch,
+              velocity: ev.velocity,
+              stepIndex: null,
+            });
+          }
+        }
+      } else if (item.kind === "audio" && item.storage_path) {
+        audioClips.push({
+          itemId: item.id,
+          laneId: lane.id,
+          url: item.storage_path,
+          startBeat: itemStart,
+          lengthBeats: itemLength,
+          offsetBeats: Math.max(0, item.offset_beats || 0),
+        });
+      }
+    }
+  }
+
+  notes.sort(
+    (a, b) => a.beat - b.beat || a.channelId.localeCompare(b.channelId) || a.pitch - b.pitch,
+  );
+  audioClips.sort((a, b) => a.startBeat - b.startBeat || a.itemId.localeCompare(b.itemId));
+
+  // Snap totalBeats up to at least 4 bars (16 beats) or the next whole bar (4 beats)
+  const totalBeats = maxEndBeat > 0 ? Math.max(4, Math.ceil(maxEndBeat / 4) * 4) : 16;
+  return { notes, audioClips, totalBeats };
 }

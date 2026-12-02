@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
+import { downloadSongMidi } from "../lib/midiExport";
 import { useDawStore } from "../stores/daw";
 import { useTimelineStore } from "../stores/timeline";
 import {
@@ -47,7 +48,7 @@ const lcdPosition = computed(() => {
   return `${String(bar).padStart(3, "0")}:${beatInBar}:${step}`;
 });
 
-const isAnyPlaying = computed(() => store.isPlaying || daw.isPlayingPattern);
+const isAnyPlaying = computed(() => store.isPlaying || daw.isPlayingDaw);
 const isSaving = computed(() => store.saving || daw.saving);
 const isDirty = computed(() => store.dirty || daw.dirty);
 
@@ -64,11 +65,27 @@ async function handleTogglePlay(): Promise<void> {
     }
     await daw.togglePatternPlayback();
   } else {
-    if (daw.isPlayingPattern) {
-      daw.stopPatternPlayback();
+    if (store.isPlaying) {
+      store.stopPlayback();
     }
-    await store.togglePlayback();
+    await daw.toggleSongPlayback();
   }
+}
+
+function handleExportMidi(): void {
+  if (store.project && daw.channels.length > 0 && daw.patterns.length > 0) {
+    downloadSongMidi(
+      store.project.title,
+      store.project.bpm,
+      store.project.time_signature,
+      daw.playlistLanes,
+      daw.patterns,
+      daw.channels,
+      store.project.swing ?? 0,
+    );
+    return;
+  }
+  store.exportMidi();
 }
 
 async function handleSaveAll(): Promise<void> {
@@ -263,7 +280,7 @@ function handleSnapChange(event: Event): void {
     </div>
 
     <div class="bar-section actions-section">
-      <button type="button" class="btn secondary compact" @click="store.exportMidi()">
+      <button type="button" class="btn secondary compact" @click="handleExportMidi">
         Export .mid
       </button>
       <button
