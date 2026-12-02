@@ -1,7 +1,13 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref } from "vue";
 
 import { downloadDawWav } from "../lib/audio/offlineBounce";
+import {
+  type MidiInputDeviceInfo,
+  type ParsedMidiEvent,
+  isWebMidiSupported,
+  webMidiController,
+} from "../lib/audio/webMidi";
 import { downloadSongMidi } from "../lib/midiExport";
 import { useDawStore } from "../stores/daw";
 import { useTimelineStore } from "../stores/timeline";
@@ -54,6 +60,52 @@ const isSaving = computed(() => store.saving || daw.saving);
 const isDirty = computed(() => store.dirty || daw.dirty);
 const exportingWav = ref(false);
 
+const midiSupported = isWebMidiSupported();
+const midiConnected = ref(false);
+const midiDevices = ref<MidiInputDeviceInfo[]>([]);
+const selectedMidiDeviceId = ref<string | null>(null);
+const midiOverdubArmed = ref(false);
+
+function handleMidiEvent(event: ParsedMidiEvent): void {
+  if (event.type === "noteon") {
+    const channelId = daw.selectedChannelId ?? daw.channels[0]?.id ?? null;
+    if (channelId) {
+      daw.auditionChannel(channelId, event.note);
+    }
+    if (midiOverdubArmed.value) {
+      daw.recordMidiNoteOverdub(event.note, event.velocity);
+    }
+  }
+}
+
+async function handleConnectMidi(): Promise<void> {
+  if (!midiSupported) return;
+  const result = await webMidiController.connect({
+    onEvent: handleMidiEvent,
+    onDevicesChange: (devices) => {
+      midiDevices.value = devices;
+      selectedMidiDeviceId.value = webMidiController.getSelectedInputId();
+    },
+  });
+  midiConnected.value = result.supported && !result.error;
+  if (midiConnected.value) {
+    midiDevices.value = result.devices;
+    selectedMidiDeviceId.value = webMidiController.getSelectedInputId();
+  }
+}
+
+function handleMidiDeviceChange(event: Event): void {
+  const value = (event.target as HTMLSelectElement).value || null;
+  selectedMidiDeviceId.value = value;
+  webMidiController.selectInput(value);
+}
+
+onBeforeUnmount(() => {
+  if (midiConnected.value) {
+    webMidiController.dispose();
+  }
+});
+
 function handleBack(): void {
   daw.reset();
   store.closeStudio();
@@ -103,6 +155,7 @@ async function handleExportWav(): Promise<void> {
       activePattern: daw.activePattern,
       playlistLanes: daw.playlistLanes,
       mixerInserts: daw.mixerInserts,
+      automationClips: daw.automationClips,
     });
   } catch (err) {
     store.error = err instanceof Error ? err.message : "Failed to export WAV.";
@@ -303,6 +356,42 @@ function handleSnapChange(event: Event): void {
     </div>
 
     <div class="bar-section actions-section">
+      <div v-if="midiSupported" class="midi-group" data-testid="web-midi-controls">
+        <button
+          v-if="!midiConnected"
+          type="button"
+          class="btn ghost compact"
+          data-testid="midi-connect-btn"
+          title="Connect a Web MIDI controller"
+          @click="handleConnectMidi"
+        >
+          MIDI
+        </button>
+        <template v-else>
+          <select
+            class="midi-select"
+            aria-label="MIDI input device"
+            :value="selectedMidiDeviceId ?? ''"
+            @change="handleMidiDeviceChange"
+          >
+            <option value="">All MIDI ({{ midiDevices.length }})</option>
+            <option v-for="dev in midiDevices" :key="dev.id" :value="dev.id">
+              {{ dev.name }}
+            </option>
+          </select>
+          <button
+            type="button"
+            class="btn ghost compact midi-rec-btn"
+            :class="{ armed: midiOverdubArmed }"
+            data-testid="midi-overdub-btn"
+            title="Toggle MIDI note overdub into active pattern"
+            @click="midiOverdubArmed = !midiOverdubArmed"
+          >
+            {{ midiOverdubArmed ? "● Rec" : "○ Rec" }}
+          </button>
+        </template>
+      </div>
+
       <button type="button" class="btn secondary compact" @click="handleExportMidi">
         Export .mid
       </button>
@@ -493,5 +582,28 @@ function handleSnapChange(event: Event): void {
   border-color: var(--pill-accent, var(--daw-teal));
   color: var(--daw-text);
   background: var(--daw-panel-alt);
+}
+
+.midi-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.midi-select {
+  height: 28px;
+  max-width: 130px;
+  padding: 0 0.35rem;
+  border-radius: 5px;
+  border: 1px solid var(--daw-border);
+  background: var(--daw-panel);
+  color: var(--daw-text);
+  font-size: 0.72rem;
+}
+
+.midi-rec-btn.armed {
+  border-color: #ef4444;
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.16);
 }
 </style>
