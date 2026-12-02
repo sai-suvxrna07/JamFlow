@@ -6,7 +6,7 @@ VENV ?= .venv
 API_PORT ?= 8000
 WEB_PORT ?= 5173
 
-.PHONY: help install install-py install-web dev dev-api dev-web dev-worker migrate migrate-down lint format test test-e2e db-up db-down
+.PHONY: help install install-py install-web dev dev-api dev-web dev-worker migrate migrate-down lint format test test-e2e metrics db-up db-down
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -65,14 +65,14 @@ migrate-down: ## Roll back the latest Alembic migration
 	"$(VENV)/bin/alembic" -c api/alembic.ini downgrade -1
 
 lint: ## Run ruff, eslint, prettier check, and vue-tsc
-	"$(VENV)/bin/ruff" check api worker
-	"$(VENV)/bin/ruff" format --check api worker
+	"$(VENV)/bin/ruff" check api worker scripts
+	"$(VENV)/bin/ruff" format --check api worker scripts
 	npm --prefix web run lint
 	npm --prefix web run format:check
 	npm --prefix web run typecheck
 
 format: ## Auto-format Python (ruff) and web (prettier) code
-	"$(VENV)/bin/ruff" format api worker
+	"$(VENV)/bin/ruff" format api worker scripts
 	npm --prefix web run format
 
 test: ## Run Python (pytest + >=80% coverage gate) and web (vitest) test suites
@@ -81,6 +81,9 @@ test: ## Run Python (pytest + >=80% coverage gate) and web (vitest) test suites
 
 test-e2e: ## Run Playwright headless browser E2E test
 	npm --prefix web run test:e2e
+
+metrics: ## Print real DB usage, job latency p50/p95, and AI cost metrics
+	"$(VENV)/bin/python" scripts/metrics.py
 
 db-up: ## Start optional local Postgres via docker compose
 	docker compose up -d postgres
