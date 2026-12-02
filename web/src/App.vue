@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, watch } from "vue";
+import { computed, onMounted, onUnmounted, watch } from "vue";
 
 import AuthPanel from "./components/AuthPanel.vue";
 import ProjectsPanel from "./components/ProjectsPanel.vue";
-import StudioTimeline from "./components/StudioTimeline.vue";
+import WorkspaceShell from "./components/WorkspaceShell.vue";
 import { useAuthStore } from "./stores/auth";
 import { useHealthStore } from "./stores/health";
 import { useProjectsStore } from "./stores/projects";
@@ -13,6 +13,8 @@ const health = useHealthStore();
 const auth = useAuthStore();
 const projects = useProjectsStore();
 const timeline = useTimelineStore();
+
+const inStudio = computed(() => auth.isAuthenticated && Boolean(timeline.project));
 
 watch(
   () => auth.isAuthenticated,
@@ -46,8 +48,8 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="shell">
-    <header class="topbar">
+  <div class="shell" :class="{ 'studio-mode': inStudio }">
+    <header class="topbar" :class="{ compact: inStudio }">
       <div class="brand">
         <h1>Musico</h1>
         <span class="pill" :data-state="health.status">
@@ -63,10 +65,7 @@ onUnmounted(() => {
 
     <main>
       <p v-if="!auth.initialized" class="muted">Checking session…</p>
-      <StudioTimeline
-        v-else-if="auth.isAuthenticated && timeline.project"
-        @back="handleBackToProjects"
-      />
+      <WorkspaceShell v-else-if="inStudio" @back="handleBackToProjects" />
       <ProjectsPanel v-else-if="auth.isAuthenticated" @open-project="handleOpenProject" />
       <AuthPanel v-else />
     </main>
@@ -80,6 +79,11 @@ onUnmounted(() => {
   padding: 2rem 1.5rem 4rem;
 }
 
+.shell.studio-mode {
+  max-width: none;
+  padding: 0;
+}
+
 .topbar {
   display: flex;
   justify-content: space-between;
@@ -88,7 +92,14 @@ onUnmounted(() => {
   flex-wrap: wrap;
   padding-bottom: 1.25rem;
   margin-bottom: 1.75rem;
-  border-bottom: 1px solid #202532;
+  border-bottom: 1px solid var(--daw-border);
+}
+
+.topbar.compact {
+  height: 52px;
+  padding: 0 0.9rem;
+  margin-bottom: 0;
+  background: var(--daw-bg);
 }
 
 .brand {
@@ -99,22 +110,22 @@ onUnmounted(() => {
 
 .brand h1 {
   margin: 0;
-  font-size: 1.6rem;
+  font-size: 1.35rem;
   letter-spacing: -0.02em;
 }
 
 .pill {
   padding: 0.2rem 0.6rem;
   border-radius: 999px;
-  border: 1px solid #2a3142;
-  background: #151923;
+  border: 1px solid var(--daw-border-strong);
+  background: var(--daw-panel);
   font-size: 0.75rem;
   color: #cbd5e1;
 }
 
 .pill[data-state="ok"] {
   border-color: #1f4d47;
-  color: #5eead4;
+  color: var(--daw-teal);
 }
 
 .pill[data-state="error"] {
@@ -129,7 +140,7 @@ onUnmounted(() => {
 }
 
 .user-email {
-  font-size: 0.875rem;
-  color: #b4bdce;
+  font-size: 0.85rem;
+  color: var(--daw-text-dim);
 }
 </style>
