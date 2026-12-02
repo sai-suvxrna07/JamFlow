@@ -13,8 +13,10 @@ from psycopg.rows import dict_row
 
 from musico_worker.config import WorkerSettings, get_worker_settings
 from musico_worker.providers import (
+    AudioToMidiProvider,
     StemSeparationProvider,
     WorkerStorage,
+    select_audio_to_midi_provider,
     select_stem_provider,
     synthesize_sine_wav,
 )
@@ -60,6 +62,7 @@ def _process_claimed_job(
     settings: WorkerSettings,
     *,
     stem_provider_override: StemSeparationProvider | None = None,
+    audio_to_midi_provider_override: AudioToMidiProvider | None = None,
 ) -> None:
     job_id = job["id"]
     owner_id = job["owner_id"]
@@ -156,6 +159,30 @@ def _process_claimed_job(
                 "download_url": f"/api/assets/{gen_asset_id}/download",
                 "license": "CC-BY-NC-4.0 (non-commercial only)",
             }
+        elif job_type == "audio_to_midi":
+            storage_path = str(job_input["storage_path"])
+            duration_s = float(job_input.get("duration_s") or 4.0)
+            bpm = int(job_input.get("bpm") or 120)
+
+            a2m_provider = audio_to_midi_provider_override or select_audio_to_midi_provider(
+                settings
+            )
+            provider_name = a2m_provider.name
+            source_bytes = storage.read_bytes(storage_path)
+            a2m_result = a2m_provider.transcribe(
+                source_audio=source_bytes,
+                duration_s=duration_s,
+                bpm=bpm,
+            )
+            provider_name = a2m_result.provider
+            cost_estimate = a2m_result.cost_estimate
+            output_payload = {
+                "notes": a2m_result.notes,
+                "estimated_key": a2m_result.estimated_key,
+                "bpm": a2m_result.bpm,
+                "note_count": len(a2m_result.notes),
+                "provider": a2m_result.provider,
+            }
         else:
             raise ValueError(f"Unsupported job type: {job_type}")
 
@@ -207,6 +234,7 @@ def poll_once(
     settings: WorkerSettings | None = None,
     *,
     stem_provider_override: StemSeparationProvider | None = None,
+    audio_to_midi_provider_override: AudioToMidiProvider | None = None,
 ) -> bool:
     """Claim and process a single queued job via SELECT ... FOR UPDATE SKIP LOCKED.
 
@@ -228,6 +256,7 @@ def poll_once(
             job,
             cfg,
             stem_provider_override=stem_provider_override,
+            audio_to_midi_provider_override=audio_to_midi_provider_override,
         )
         return True
 

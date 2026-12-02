@@ -2,6 +2,7 @@ import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 
 import {
+  type AiGeneratedPart,
   type AssetRecord,
   type Channel,
   type ChannelKind,
@@ -1626,7 +1627,318 @@ export const useDawStore = defineStore("daw", () => {
     markDirtyAndSync();
   }
 
+  const isPreviewingAi = ref(false);
+
+  function serializeContextSnapshot(): {
+    channels: Array<Record<string, unknown>>;
+    patterns: Array<Record<string, unknown>>;
+    playlist_lanes: Array<Record<string, unknown>>;
+  } {
+    return {
+      channels: channels.value.map((ch) => ({
+        id: ch.id,
+        name: ch.name,
+        kind: ch.kind,
+        color: ch.color,
+        instrument_json: ch.instrument_json,
+        mixer_insert_index: ch.mixer_insert_index,
+      })),
+      patterns: patterns.value.map((pat) => ({
+        id: pat.id,
+        name: pat.name,
+        length_beats: pat.length_beats,
+        step_count: pat.step_count,
+        swing: pat.swing,
+        channel_data: pat.channel_data,
+      })),
+      playlist_lanes: playlistLanes.value.map((lane) => ({
+        id: lane.id,
+        name: lane.name,
+        muted: lane.muted,
+        solo: lane.solo,
+        items: lane.items.map((item) => ({
+          id: item.id,
+          kind: item.kind,
+          name: item.name,
+          start_beat: item.start_beat,
+          length_beats: item.length_beats,
+          pattern_id: item.pattern_id,
+        })),
+      })),
+    };
+  }
+
+  async function previewAiParts(options: {
+    patternName: string;
+    stepCount: 16 | 32 | 64;
+    lengthBeats: number;
+    swing: number;
+    parts: AiGeneratedPart[];
+    withContext?: boolean;
+  }): Promise<void> {
+    if (!projectId.value || options.parts.length === 0) return;
+    stopPatternPlayback();
+
+    const previewChannels: Channel[] = options.withContext ? [...channels.value] : [];
+    const channelData: Record<string, PatternChannelData> = {};
+
+    if (options.withContext && activePattern.value) {
+      for (const ch of channels.value) {
+        const existing = activePattern.value.channel_data[ch.id];
+        channelData[ch.id] = {
+          steps: resizeSteps(existing?.steps ?? [], options.stepCount),
+          notes: existing?.notes ? existing.notes.map((n) => ({ ...n })) : [],
+        };
+      }
+    }
+
+    for (let i = 0; i < options.parts.length; i += 1) {
+      const part = options.parts[i];
+      const tempId = `ai-preview-${i}-${part.role}`;
+      previewChannels.push({
+        id: tempId,
+        project_id: projectId.value,
+        name: part.name,
+        kind: part.kind,
+        color: part.color,
+        instrument_json: { ...part.instrument_json },
+        asset_id: null,
+        volume: 0.85,
+        pan: 0,
+        muted: false,
+        solo: false,
+        mixer_insert_index: Math.max(1, Math.min(16, part.mixer_insert_index || i + 1)),
+        order: previewChannels.length,
+      });
+      channelData[tempId] = {
+        steps: resizeSteps(part.steps ?? [], options.stepCount),
+        notes: (part.notes ?? []).map((n) => ({ ...n })),
+      };
+    }
+
+    const previewPattern: Pattern = {
+      id: "ai-preview-pattern",
+      project_id: projectId.value,
+      name: options.patternName,
+      color: "#a78bfa",
+      length_beats: options.lengthBeats,
+      step_count: options.stepCount,
+      swing: options.swing,
+      channel_data: channelData,
+      order: patterns.value.length,
+    };
+
+    const timeline = useTimelineStore();
+    const bpm = timeline.project?.bpm ?? 120;
+    dawAudioEngine.syncMixerInserts(mixerInserts.value);
+    dawAudioEngine.syncChannels(previewChannels);
+    dawAudioEngine.setBpm(bpm);
+    dawAudioEngine.setMetronome(timeline.metronomeEnabled);
+    isPreviewingAi.value = true;
+    isPlayingPattern.value = true;
+    isPlayingSong.value = false;
+    await dawAudioEngine.playPattern(previewPattern, previewChannels, bpm, options.swing ?? 0, {
+      onTick: (beat, stepIndex) => {
+        currentBeat.value = beat;
+        currentStep.value = stepIndex;
+      },
+      onStop: () => {
+        isPreviewingAi.value = false;
+        isPlayingPattern.value = false;
+        currentStep.value = null;
+        currentBeat.value = 0;
+      },
+    });
+  }
+
+  function stopAiPreview(): void {
+    if (!isPreviewingAi.value) return;
+    isPreviewingAi.value = false;
+    dawAudioEngine.stopAll(false);
+    isPlayingPattern.value = false;
+    isPlayingSong.value = false;
+    currentStep.value = null;
+    // Restore real project channels into audio engine
+    dawAudioEngine.syncMixerInserts(mixerInserts.value);
+    dawAudioEngine.syncChannels(channels.value);
+  }
+
+  function applyGeneratedPartsToDaw(options: {
+    patternName: string;
+    stepCount: 16 | 32 | 64;
+    lengthBeats: number;
+    swing: number;
+    parts: AiGeneratedPart[];
+    targetMode?: "new_pattern" | "active_pattern";
+    placeOnPlaylist?: boolean;
+    barStart?: number;
+    reuseExistingChannels?: boolean;
+  }): { patternId: string; channelIds: string[] } | null {
+    if (!projectId.value || options.parts.length === 0) return null;
+    stopAiPreview();
+    recordUndoCheckpoint();
+    ensureMixerInserts();
+
+    const targetMode = options.targetMode ?? "new_pattern";
+    const stepCount: 16 | 32 | 64 =
+      options.stepCount === 64 ? 64 : options.stepCount === 32 ? 32 : 16;
+    const lengthBeats = Math.max(1, options.lengthBeats || stepCountToBeats(stepCount));
+    const swing = Math.max(0, Math.min(0.75, options.swing ?? 0));
+
+    let targetPattern: Pattern;
+    if (targetMode === "active_pattern" && activePattern.value) {
+      targetPattern = activePattern.value;
+      if (targetPattern.step_count < stepCount) {
+        targetPattern.step_count = stepCount;
+        targetPattern.length_beats = Math.max(targetPattern.length_beats, lengthBeats);
+        for (const ch of channels.value) {
+          const entry = ensureChannelStepsInPattern(targetPattern, ch.id);
+          entry.steps = resizeSteps(entry.steps, stepCount);
+        }
+      }
+    } else {
+      const nextOrder = patterns.value.length;
+      const baseChannelData: Record<string, PatternChannelData> = {};
+      for (const ch of channels.value) {
+        baseChannelData[ch.id] = {
+          steps: createEmptySteps(stepCount),
+          notes: [],
+        };
+      }
+      targetPattern = {
+        id: createUuid(),
+        project_id: projectId.value,
+        name: options.patternName || `AI Pattern ${nextOrder + 1}`,
+        color: PATTERN_PALETTE[nextOrder % PATTERN_PALETTE.length],
+        length_beats: lengthBeats,
+        step_count: stepCount,
+        swing,
+        channel_data: baseChannelData,
+        order: nextOrder,
+      };
+      patterns.value.push(targetPattern);
+    }
+
+    const touchedChannelIds: string[] = [];
+    let focusChannelId: string | null = null;
+
+    for (const part of options.parts) {
+      let channel: Channel | undefined;
+      if (options.reuseExistingChannels) {
+        channel = channels.value.find(
+          (c) =>
+            c.name.trim().toLowerCase() === part.name.trim().toLowerCase() && c.kind === part.kind,
+        );
+      }
+
+      if (!channel) {
+        const order = channels.value.length;
+        const insertIdx = Math.max(
+          1,
+          Math.min(16, part.mixer_insert_index || Math.min(16, order + 1)),
+        );
+        channel = {
+          id: createUuid(),
+          project_id: projectId.value,
+          name: part.name,
+          kind: part.kind,
+          color: part.color || CHANNEL_PALETTE[order % CHANNEL_PALETTE.length],
+          instrument_json: { ...part.instrument_json },
+          asset_id: null,
+          volume: 0.85,
+          pan: 0,
+          muted: false,
+          solo: false,
+          mixer_insert_index: insertIdx,
+          order,
+        };
+        channels.value.push(channel);
+
+        // Label the target mixer insert if it still has a generic default name
+        const ins = mixerInserts.value.find((m) => m.insert_index === insertIdx);
+        if (ins && /^Insert \d+$/.test(ins.name)) {
+          ins.name = part.name.slice(0, 24);
+          ins.color = channel.color;
+        }
+
+        // Ensure all other patterns have empty step grids for the new channel
+        for (const pat of patterns.value) {
+          ensureChannelStepsInPattern(pat, channel.id);
+        }
+      }
+
+      const data = ensureChannelStepsInPattern(targetPattern, channel.id);
+      data.steps = resizeSteps(part.steps ?? [], targetPattern.step_count);
+      data.notes = (part.notes ?? []).map((n) => ({
+        pitch: Math.max(24, Math.min(108, Math.round(n.pitch))),
+        start: Math.max(0, Number(n.start)),
+        duration: Math.max(0.0625, Number(n.duration)),
+        velocity: Math.max(0.05, Math.min(1, Number(n.velocity))),
+      }));
+
+      touchedChannelIds.push(channel.id);
+      if (!focusChannelId && data.notes.length > 0) {
+        focusChannelId = channel.id;
+      }
+    }
+
+    activePatternId.value = targetPattern.id;
+    selectedChannelId.value = focusChannelId ?? touchedChannelIds[0] ?? selectedChannelId.value;
+
+    if (options.placeOnPlaylist !== false) {
+      const timeline = useTimelineStore();
+      const tsParts = (timeline.project?.time_signature ?? "4/4").split("/");
+      const beatsPerBar = Math.max(1, Number.parseInt(tsParts[0] ?? "4", 10) || 4);
+      const startBeat = Math.max(0, (options.barStart ?? 0) * beatsPerBar);
+
+      // Find a lane without overlapping items at startBeat, or create a new lane
+      let targetLane = playlistLanes.value.find((lane) =>
+        lane.items.every(
+          (item) =>
+            item.start_beat + item.length_beats <= startBeat ||
+            item.start_beat >= startBeat + targetPattern.length_beats,
+        ),
+      );
+      if (!targetLane) {
+        const laneOrder = playlistLanes.value.length;
+        targetLane = {
+          id: createUuid(),
+          project_id: projectId.value,
+          name: `AI Lane ${laneOrder + 1}`,
+          color: targetPattern.color,
+          muted: false,
+          solo: false,
+          height_px: 56,
+          order: laneOrder,
+          items: [],
+        };
+        playlistLanes.value.push(targetLane);
+      }
+
+      const newItem: PlaylistItem = {
+        id: createUuid(),
+        lane_id: targetLane.id,
+        kind: "pattern",
+        name: targetPattern.name,
+        color: targetPattern.color,
+        start_beat: startBeat,
+        length_beats: targetPattern.length_beats,
+        offset_beats: 0,
+        pattern_id: targetPattern.id,
+        asset_id: null,
+        automation_clip_id: null,
+        storage_path: null,
+      };
+      targetLane.items.push(newItem);
+      selectedPlaylistItemId.value = newItem.id;
+    }
+
+    markDirtyAndSync();
+    return { patternId: targetPattern.id, channelIds: touchedChannelIds };
+  }
+
   function reset(): void {
+    isPreviewingAi.value = false;
     stopPatternPlayback();
     projectId.value = null;
     channels.value = [];
@@ -1722,6 +2034,11 @@ export const useDawStore = defineStore("daw", () => {
     moveInsertEffect,
     setInsertSend,
     removeInsertSend,
+    isPreviewingAi,
+    serializeContextSnapshot,
+    previewAiParts,
+    stopAiPreview,
+    applyGeneratedPartsToDaw,
     playActivePattern,
     playSongArrangement,
     seekDawBeat,

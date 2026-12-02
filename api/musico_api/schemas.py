@@ -241,7 +241,8 @@ class AssetRead(BaseModel):
     type: str
     size_bytes: int
     duration_s: float
-    source: Literal["upload", "generated", "stem"]
+    source: Literal["upload", "generated", "stem", "render"]
+    metadata_json: dict[str, object] | None = None
     created_at: datetime
     download_url: str | None = None
 
@@ -252,6 +253,14 @@ class StemJobCreate(BaseModel):
     asset_id: uuid.UUID
     project_id: uuid.UUID | None = None
     model: str = Field(default="htdemucs", min_length=1, max_length=64)
+
+
+class AudioToMidiJobCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    asset_id: uuid.UUID
+    project_id: uuid.UUID | None = None
+    bpm: int = Field(default=120, ge=20, le=300)
 
 
 class TextToAudioJobCreate(BaseModel):
@@ -268,7 +277,7 @@ class JobRead(BaseModel):
     id: uuid.UUID
     owner_id: uuid.UUID
     project_id: uuid.UUID | None
-    type: Literal["stem_separation", "text_to_audio"]
+    type: Literal["stem_separation", "text_to_audio", "audio_to_midi"]
     status: Literal["queued", "running", "succeeded", "failed"]
     input: dict[str, object]
     output: dict[str, object] | None
@@ -613,6 +622,123 @@ class DawProjectRead(BaseModel):
     patterns: list[PatternRead]
     playlist_lanes: list[PlaylistLaneRead] = Field(default_factory=list)
     mixer_inserts: list[MixerInsertRead] = Field(default_factory=list)
+
+
+# ── DAW Phase 5: AI Studio (Beat Maker & Context-Aware Project Fill) ─────────
+
+AiRole = Literal["drums", "bass", "chords", "lead", "arp", "pad"]
+AiFillMode = Literal["vertical", "horizontal"]
+
+
+class BarChordSummaryRead(BaseModel):
+    bar: int
+    symbol: str
+    roman: str
+    root_midi: int
+
+
+class AnalyzedContextRead(BaseModel):
+    key: str
+    detected_key: str
+    scale_pitch_classes: list[int]
+    bpm: int
+    time_signature: str
+    beats_per_bar: float
+    bar_start: int
+    bar_end: int
+    bar_chords: list[BarChordSummaryRead]
+    rhythmic_density: str
+    avg_onsets_per_bar: float
+    existing_roles: list[str]
+    total_notes_analyzed: int
+    summary_text: str
+
+
+class AiGeneratedPartRead(BaseModel):
+    role: AiRole
+    name: str
+    kind: ChannelKind
+    color: str
+    instrument_json: dict[str, object]
+    mixer_insert_index: int
+    steps: list[PatternStep]
+    notes: list[MidiNote]
+
+
+class BeatGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: uuid.UUID | None = None
+    prompt: str = Field(min_length=2, max_length=300)
+    genre: str = Field(default="hiphop", min_length=2, max_length=40)
+    key: str = Field(default="A minor", min_length=1, max_length=32)
+    bpm: int = Field(default=120, ge=20, le=300)
+    bars: int = Field(default=2, ge=1, le=4)
+    time_signature: str = Field(default="4/4", min_length=3, max_length=16)
+    include_bass: bool = True
+    include_melody: bool = False
+    scale_lock: bool = True
+
+
+class BeatGenerateResponse(BaseModel):
+    pattern_name: str
+    step_count: int
+    length_beats: float
+    swing: float
+    parts: list[AiGeneratedPartRead]
+    provider: str
+    attempts: int
+    latency_ms: int
+    cost_estimate: float
+    warnings: list[str] = Field(default_factory=list)
+    context: AnalyzedContextRead
+    quota: QuotaRead
+
+
+class FillGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: uuid.UUID | None = None
+    prompt: str = Field(min_length=2, max_length=300)
+    genre: str = Field(default="modern", min_length=2, max_length=40)
+    key: str = Field(default="C major", min_length=1, max_length=32)
+    bpm: int = Field(default=120, ge=20, le=300)
+    time_signature: str = Field(default="4/4", min_length=3, max_length=16)
+    fill_mode: AiFillMode = "vertical"
+    bar_start: int = Field(default=0, ge=0, le=128)
+    bar_end: int = Field(default=2, ge=1, le=132)
+    target_roles: list[AiRole] = Field(default_factory=lambda: ["drums", "bass"], min_length=1)
+    scale_lock: bool = True
+    # Optional serialized project DAW snapshot for instant in-memory context analysis
+    channels: list[dict[str, object]] = Field(default_factory=list)
+    patterns: list[dict[str, object]] = Field(default_factory=list)
+    playlist_lanes: list[dict[str, object]] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_bar_range(self) -> "FillGenerateRequest":
+        if self.bar_end <= self.bar_start:
+            raise ValueError("bar_end must be greater than bar_start.")
+        if self.bar_end - self.bar_start > 4:
+            raise ValueError("Context fill supports up to 4 bars per generation.")
+        return self
+
+
+class FillGenerateResponse(BaseModel):
+    pattern_name: str
+    step_count: int
+    length_beats: float
+    swing: float
+    bar_start: int
+    bar_end: int
+    fill_mode: AiFillMode
+    parts: list[AiGeneratedPartRead]
+    provider: str
+    attempts: int
+    latency_ms: int
+    cost_estimate: float
+    warnings: list[str] = Field(default_factory=list)
+    context: AnalyzedContextRead
+    quota: QuotaRead
 
 
 DawSaveRequest.model_rebuild()

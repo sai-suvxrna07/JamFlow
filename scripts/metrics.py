@@ -127,13 +127,19 @@ def collect_metrics(
 
             generations_by_type_total: dict[str, int] = {
                 "melody": melody_total,
+                "beat": 0,
+                "fill": 0,
                 "stem_separation": 0,
                 "text_to_audio": 0,
+                "audio_to_midi": 0,
             }
             generations_by_type_window: dict[str, int] = {
                 "melody": melody_in_window,
+                "beat": 0,
+                "fill": 0,
                 "stem_separation": 0,
                 "text_to_audio": 0,
+                "audio_to_midi": 0,
             }
             jobs_by_type: dict[str, dict[str, Any]] = {}
             for row in job_type_rows:
@@ -184,6 +190,47 @@ def collect_metrics(
                 round((succeeded_jobs / terminal_jobs) * 100.0, 2) if terminal_jobs > 0 else None
             )
 
+            # 4b. AI Studio synchronous generations telemetry (ai_generations table)
+            cur.execute(
+                """
+                SELECT
+                    kind,
+                    COUNT(*) AS total_count,
+                    COUNT(*) FILTER (WHERE created_at >= %(since)s) AS window_count,
+                    COUNT(*) FILTER (WHERE valid IS TRUE) AS valid_count,
+                    percentile_cont(0.50) WITHIN GROUP (ORDER BY latency_ms) AS p50_ms,
+                    percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) AS p95_ms,
+                    COALESCE(SUM(cost_estimate), 0.0) AS total_cost_usd
+                FROM ai_generations
+                GROUP BY kind
+                ORDER BY kind
+                """,
+                {"since": window_start},
+            )
+            ai_gen_by_kind: dict[str, dict[str, Any]] = {}
+            ai_gen_cost_total = 0.0
+            for row in cur.fetchall():
+                kind = str(row[0])
+                total_c = int(row[1])
+                win_c = int(row[2])
+                valid_c = int(row[3])
+                cost_c = float(row[6])
+                ai_gen_cost_total += cost_c
+                if kind in ("beat", "fill"):
+                    generations_by_type_total[kind] = total_c
+                    generations_by_type_window[kind] = win_c
+                ai_gen_by_kind[kind] = {
+                    "total": total_c,
+                    "in_window": win_c,
+                    "valid": valid_c,
+                    "validity_rate_pct": round((valid_c / total_c) * 100.0, 2)
+                    if total_c > 0
+                    else None,
+                    "latency_p50_ms": _round_or_none(row[4], 1),
+                    "latency_p95_ms": _round_or_none(row[5], 1),
+                    "cost_usd": round(cost_c, 6),
+                }
+
             # 5. Monthly & windowed AI/GPU cost
             cur.execute(
                 """
@@ -218,6 +265,8 @@ def collect_metrics(
         "generations": {
             "total_by_type": generations_by_type_total,
             "in_window_by_type": generations_by_type_window,
+            "ai_studio_by_kind": ai_gen_by_kind,
+            "ai_studio_cost_usd": round(ai_gen_cost_total, 6),
         },
         "jobs": {
             "total": total_jobs,

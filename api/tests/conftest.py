@@ -80,9 +80,9 @@ def db_engine(test_database_url: str) -> Generator[Engine, None, None]:
     with engine.begin() as conn:
         conn.execute(
             text(
-                "DROP TABLE IF EXISTS mixer_inserts, playlist_items, playlist_lanes, patterns, "
-                "channels, jobs, assets, usage_quota, clips, tracks, projects, profiles, "
-                "alembic_version CASCADE"
+                "DROP TABLE IF EXISTS ai_generations, mixer_inserts, playlist_items, "
+                "playlist_lanes, patterns, channels, jobs, assets, usage_quota, clips, "
+                "tracks, projects, profiles, alembic_version CASCADE"
             )
         )
     command.upgrade(build_alembic_config(test_database_url), "head")
@@ -96,8 +96,8 @@ def clean_db(db_engine: Engine) -> Generator[Engine, None, None]:
     with db_engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE mixer_inserts, playlist_items, playlist_lanes, patterns, channels, "
-                "jobs, assets, usage_quota, clips, tracks, projects, profiles "
+                "TRUNCATE TABLE ai_generations, mixer_inserts, playlist_items, playlist_lanes, "
+                "patterns, channels, jobs, assets, usage_quota, clips, tracks, projects, profiles "
                 "RESTART IDENTITY CASCADE"
             )
         )
@@ -105,8 +105,8 @@ def clean_db(db_engine: Engine) -> Generator[Engine, None, None]:
     with db_engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE mixer_inserts, playlist_items, playlist_lanes, patterns, channels, "
-                "jobs, assets, usage_quota, clips, tracks, projects, profiles "
+                "TRUNCATE TABLE ai_generations, mixer_inserts, playlist_items, playlist_lanes, "
+                "patterns, channels, jobs, assets, usage_quota, clips, tracks, projects, profiles "
                 "RESTART IDENTITY CASCADE"
             )
         )

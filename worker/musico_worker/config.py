@@ -22,6 +22,7 @@ class WorkerSettings(BaseSettings):
 
     # GPU provider settings & strict budget guardrails
     stem_provider: str = "mock"  # mock | replicate
+    audio_to_midi_provider: str = "mock"  # mock | basic_pitch
     enable_paid_gpu: bool = False
     enable_musicgen: bool = False
     monthly_gpu_budget_usd: float = 0.0

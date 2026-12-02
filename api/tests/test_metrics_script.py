@@ -27,8 +27,8 @@ def _clean_tables(db_url: str) -> None:
     with psycopg.connect(_psycopg_url(db_url)) as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "TRUNCATE TABLE jobs, assets, usage_quota, clips, tracks, projects, profiles "
-                "RESTART IDENTITY CASCADE"
+                "TRUNCATE TABLE ai_generations, jobs, assets, usage_quota, clips, tracks, "
+                "projects, profiles RESTART IDENTITY CASCADE"
             )
         conn.commit()
 
@@ -51,8 +51,11 @@ def test_metrics_script_handles_empty_database(
     }
     assert result["generations"]["total_by_type"] == {
         "melody": 0,
+        "beat": 0,
+        "fill": 0,
         "stem_separation": 0,
         "text_to_audio": 0,
+        "audio_to_midi": 0,
     }
     assert result["jobs"]["total"] == 0
     assert result["jobs"]["success_rate_pct"] is None
@@ -254,13 +257,19 @@ def test_metrics_script_computes_exact_counts_percentiles_and_costs(
     }
     assert result["generations"]["total_by_type"] == {
         "melody": 9,
+        "beat": 0,
+        "fill": 0,
         "stem_separation": 5,
         "text_to_audio": 1,
+        "audio_to_midi": 0,
     }
     assert result["generations"]["in_window_by_type"] == {
         "melody": 7,
+        "beat": 0,
+        "fill": 0,
         "stem_separation": 4,
         "text_to_audio": 1,
+        "audio_to_midi": 0,
     }
     assert result["jobs"]["total"] == 6
     assert result["jobs"]["queued"] == 1

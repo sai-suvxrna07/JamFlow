@@ -10,13 +10,12 @@ import {
   type WorkspacePanelId,
   useWorkspaceStore,
 } from "../stores/workspace";
-import AiAssistantPanel from "./AiAssistantPanel.vue";
+import AiStudioTab from "./AiStudioTab.vue";
 import BrowserPanel from "./BrowserPanel.vue";
 import ChannelRack from "./ChannelRack.vue";
 import MixerView from "./MixerView.vue";
 import PianoRoll from "./PianoRoll.vue";
 import PlaylistView from "./PlaylistView.vue";
-import StemsPanel from "./StemsPanel.vue";
 import TopTransportBar from "./TopTransportBar.vue";
 
 const emit = defineEmits<{
@@ -236,10 +235,7 @@ onUnmounted(() => {
           </div>
           <div class="dock-content">
             <PlaylistView v-if="workspace.maximizedPanel === 'playlist'" />
-            <div v-else-if="workspace.maximizedPanel === 'aiStudio'" class="ai-stack">
-              <AiAssistantPanel />
-              <StemsPanel />
-            </div>
+            <AiStudioTab v-else-if="workspace.maximizedPanel === 'aiStudio'" />
             <div v-else-if="workspace.maximizedPanel === 'pianoRoll'" class="piano-dock">
               <PianoRoll />
             </div>
@@ -314,10 +310,7 @@ onUnmounted(() => {
               </div>
               <div class="dock-content">
                 <PlaylistView v-if="activeMainTop === 'playlist'" />
-                <div v-else-if="activeMainTop === 'aiStudio'" class="ai-stack">
-                  <AiAssistantPanel />
-                  <StemsPanel />
-                </div>
+                <AiStudioTab v-else-if="activeMainTop === 'aiStudio'" />
                 <div v-else-if="activeMainTop === 'pianoRoll'" class="piano-dock">
                   <PianoRoll />
                 </div>
@@ -390,10 +383,7 @@ onUnmounted(() => {
                 </div>
               </div>
               <div class="dock-content">
-                <div v-if="activeRightTop === 'aiStudio'" class="ai-stack">
-                  <AiAssistantPanel />
-                  <StemsPanel />
-                </div>
+                <AiStudioTab v-if="activeRightTop === 'aiStudio'" />
                 <PlaylistView v-else-if="activeRightTop === 'playlist'" />
                 <ChannelRack v-else-if="activeRightTop === 'channelRack'" />
                 <MixerView v-else-if="activeRightTop === 'mixer'" />
@@ -474,10 +464,7 @@ onUnmounted(() => {
               <MixerView v-else-if="activeBottom === 'mixer'" />
               <ChannelRack v-else-if="activeBottom === 'channelRack'" />
               <PlaylistView v-else-if="activeBottom === 'playlist'" />
-              <div v-else-if="activeBottom === 'aiStudio'" class="ai-stack">
-                <AiAssistantPanel />
-                <StemsPanel />
-              </div>
+              <AiStudioTab v-else-if="activeBottom === 'aiStudio'" />
             </div>
           </section>
         </template>

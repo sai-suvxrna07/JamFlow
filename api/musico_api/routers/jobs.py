@@ -10,7 +10,12 @@ from sqlalchemy.orm import Session
 from musico_api.auth import AuthenticatedUser, get_authed_db, get_current_user
 from musico_api.models import Asset, Job, Project
 from musico_api.quota import consume_generation_quota
-from musico_api.schemas import JobRead, StemJobCreate, TextToAudioJobCreate
+from musico_api.schemas import (
+    AudioToMidiJobCreate,
+    JobRead,
+    StemJobCreate,
+    TextToAudioJobCreate,
+)
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
@@ -117,6 +122,46 @@ def create_text_to_audio_job(
             "duration_s": payload.duration_s,
             "model": "facebook/musicgen-small",
             "license": "CC-BY-NC-4.0 (non-commercial only)",
+        },
+    )
+    db.add(job)
+    db.flush()
+    db.refresh(job)
+    return JobRead.model_validate(job)
+
+
+@router.post("/audio-to-midi", response_model=JobRead, status_code=status.HTTP_202_ACCEPTED)
+def create_audio_to_midi_job(
+    payload: AudioToMidiJobCreate,
+    request: Request,
+    user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_authed_db)],
+) -> JobRead:
+    asset = db.scalar(select(Asset).where(Asset.id == payload.asset_id, Asset.owner_id == user.id))
+    if asset is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio asset not found.")
+
+    project_id = payload.project_id or asset.project_id
+    if project_id is not None:
+        owned_proj = db.scalar(
+            select(Project.id).where(Project.id == project_id, Project.owner_id == user.id)
+        )
+        if owned_proj is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
+
+    cfg = request.app.state.settings
+    consume_generation_quota(db, user.id, daily_limit=cfg.daily_generation_limit)
+
+    job = Job(
+        owner_id=user.id,
+        project_id=project_id,
+        type="audio_to_midi",
+        status="queued",
+        input={
+            "asset_id": str(asset.id),
+            "storage_path": asset.storage_path,
+            "duration_s": asset.duration_s,
+            "bpm": payload.bpm,
         },
     )
     db.add(job)

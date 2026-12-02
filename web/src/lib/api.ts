@@ -564,3 +564,128 @@ export function saveDawProject(
     },
   );
 }
+
+export type AiBeatGenre = "trap" | "lofi" | "house" | "boom_bap" | "pop" | "rnb" | "edm";
+export type AiFillMode = "vertical" | "horizontal";
+export type AiRole = "drums" | "bass" | "chords" | "lead" | "pad";
+
+export interface BarChordSummary {
+  bar: number;
+  symbol: string;
+  root_pitch_class: number;
+}
+
+export interface AnalyzedContext {
+  key: string;
+  scale_pitch_classes: number[];
+  bpm: number;
+  time_signature: string;
+  bar_start: number;
+  bar_end: number;
+  rhythmic_density: string;
+  existing_roles: string[];
+  bar_chords: BarChordSummary[];
+  total_notes_analyzed: number;
+  summary: string;
+}
+
+export interface AiGeneratedPart {
+  role: AiRole;
+  name: string;
+  kind: ChannelKind;
+  color: string;
+  instrument_json: Record<string, unknown>;
+  mixer_insert_index: number;
+  steps: PatternStep[];
+  notes: MidiNote[];
+}
+
+export interface BeatGenerateInput {
+  project_id?: string | null;
+  prompt: string;
+  genre?: AiBeatGenre;
+  key?: string;
+  bpm?: number;
+  bars?: number;
+  time_signature?: string;
+  include_bass?: boolean;
+  include_melody?: boolean;
+  scale_lock?: boolean;
+}
+
+export interface BeatGenerateResponse {
+  pattern_name: string;
+  step_count: 16 | 32 | 64;
+  length_beats: number;
+  swing: number;
+  parts: AiGeneratedPart[];
+  provider: string;
+  attempts: number;
+  latency_ms: number;
+  cost_estimate: number;
+  quota: QuotaInfo;
+}
+
+export interface FillGenerateInput {
+  project_id?: string | null;
+  prompt: string;
+  genre?: AiBeatGenre;
+  key?: string;
+  bpm?: number;
+  time_signature?: string;
+  fill_mode?: AiFillMode;
+  bar_start?: number;
+  bar_end?: number;
+  target_roles?: AiRole[];
+  scale_lock?: boolean;
+  channels?: Array<Record<string, unknown>>;
+  patterns?: Array<Record<string, unknown>>;
+  playlist_lanes?: Array<Record<string, unknown>>;
+}
+
+export interface FillGenerateResponse {
+  pattern_name: string;
+  step_count: 16 | 32 | 64;
+  length_beats: number;
+  swing: number;
+  bar_start: number;
+  bar_end: number;
+  fill_mode: AiFillMode;
+  parts: AiGeneratedPart[];
+  context: AnalyzedContext;
+  provider: string;
+  attempts: number;
+  latency_ms: number;
+  cost_estimate: number;
+  quota: QuotaInfo;
+}
+
+export function generateBeat(
+  accessToken: string,
+  payload: BeatGenerateInput,
+): Promise<BeatGenerateResponse> {
+  return apiRequest<BeatGenerateResponse>("/api/ai/beat", accessToken, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function generateContextFill(
+  accessToken: string,
+  payload: FillGenerateInput,
+): Promise<FillGenerateResponse> {
+  return apiRequest<FillGenerateResponse>("/api/ai/fill", accessToken, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function createAudioToMidiJob(
+  accessToken: string,
+  payload: { asset_id: string; project_id?: string | null; bpm?: number },
+): Promise<JobRecord> {
+  return apiRequest<JobRecord>("/api/jobs/audio-to-midi", accessToken, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
