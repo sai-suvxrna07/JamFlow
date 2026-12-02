@@ -12,6 +12,7 @@ test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll
   let savedPatterns: Array<Record<string, unknown>> = [];
   let savedPlaylistLanes: Array<Record<string, unknown>> = [];
   let savedMixerInserts: Array<Record<string, unknown>> = [];
+  let savedAutomationClips: Array<Record<string, unknown>> = [];
 
   // Mock Supabase Auth endpoints so @supabase/supabase-js runs its real magic-link flow.
   await page.route("http://127.0.0.1:54321/auth/v1/otp**", async (route) => {
@@ -150,6 +151,14 @@ test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll
           project_id: proj.id,
         }));
       }
+      if (Array.isArray(body.automation_clips)) {
+        savedAutomationClips = (body.automation_clips as Array<Record<string, unknown>>).map(
+          (clip) => ({
+            ...clip,
+            project_id: proj.id,
+          }),
+        );
+      }
       await route.fulfill({
         status: 200,
         contentType: "application/json",
@@ -159,6 +168,7 @@ test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll
           patterns: savedPatterns,
           playlist_lanes: savedPlaylistLanes,
           mixer_inserts: savedMixerInserts,
+          automation_clips: savedAutomationClips,
         }),
       });
       return;
@@ -172,6 +182,7 @@ test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll
         patterns: savedPatterns,
         playlist_lanes: savedPlaylistLanes,
         mixer_inserts: savedMixerInserts,
+        automation_clips: savedAutomationClips,
       }),
     });
   });
@@ -487,4 +498,46 @@ test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll
   await page.getByRole("button", { name: "Open Studio" }).click();
   await page.getByLabel("Piano Roll channel").selectOption({ label: "AI Warm Sub Bass" });
   await expect(page.getByTestId("piano-roll-note-count")).toHaveText("4 notes");
+
+  // 10. DAW Phase 6: Right-click Insert 1 volume fader -> Create automation clip ->
+  //     edit fade-in/fade-out points on Playlist overlay -> Save & reload -> verify persistence.
+  await page.getByLabel("Layout preset").selectOption("mixing");
+  await expect(page.getByTestId("mixer-view")).toBeVisible();
+  await page.getByTestId("mixer-fader-1").click({ button: "right" });
+  await expect(page.getByTestId("create-automation-clip-btn")).toBeVisible();
+  await page.getByTestId("create-automation-clip-btn").click();
+  await expect(page.getByTestId("mixer-auto-notice")).toContainText("Created automation clip");
+
+  await page.getByLabel("Layout preset").selectOption("arrangement");
+  await expect(page.getByTestId("automation-clip-overlay")).toBeVisible();
+  await expect(page.getByTestId("automation-point-count")).toHaveText("2 pts");
+
+  // Click two interior points on the automation curve canvas to shape a fade-in / fade-out
+  const autoCanvas = page.getByTestId("automation-clip-canvas");
+  await autoCanvas.scrollIntoViewIfNeeded();
+  const autoBox = await autoCanvas.boundingBox();
+  expect(autoBox).not.toBeNull();
+  if (autoBox) {
+    await autoCanvas.click({
+      position: {
+        x: Math.round(autoBox.width * 0.3),
+        y: Math.round(autoBox.height * 0.25),
+      },
+    });
+    await autoCanvas.click({
+      position: {
+        x: Math.round(autoBox.width * 0.7),
+        y: Math.round(autoBox.height * 0.75),
+      },
+    });
+  }
+  await expect(page.getByTestId("automation-point-count")).toHaveText("4 pts");
+
+  // Save & reload to confirm automation clip and edited curve points persist
+  await page.getByRole("button", { name: /Save/ }).click();
+  await expect(page.getByRole("button", { name: "Saved", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "← Projects" }).click();
+  await page.getByRole("button", { name: "Open Studio" }).click();
+  await expect(page.getByTestId("automation-clip-overlay")).toBeVisible();
+  await expect(page.getByTestId("automation-point-count")).toHaveText("4 pts");
 });
