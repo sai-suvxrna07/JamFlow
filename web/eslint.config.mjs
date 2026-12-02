@@ -6,7 +6,7 @@ import tseslint from "typescript-eslint";
 
 export default tseslint.config(
   {
-    ignores: ["dist/**", "node_modules/**"],
+    ignores: ["dist/**", "node_modules/**", "playwright-report/**", "test-results/**"],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
@@ -27,7 +27,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["vite.config.ts", "eslint.config.mjs"],
+    files: ["vite.config.ts", "playwright.config.ts", "eslint.config.mjs", "e2e/**/*.ts"],
     languageOptions: {
       globals: globals.node,
     },
