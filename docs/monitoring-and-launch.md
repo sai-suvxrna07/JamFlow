@@ -56,13 +56,14 @@ No secrets are stored in git. Complete these steps once to go live:
    - Create private Storage bucket `musico-audio` under *Storage -> Buckets*.
    - Copy: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`, and Postgres `DATABASE_URL`.
 2. **Render** ([dashboard.render.com](https://dashboard.render.com))
-   - **New -> Blueprint** -> connect `sai-suvxrna07/JamFlow` (reads `render.yaml` on `main`).
+   - **New -> Blueprint** -> connect `sai-suvxrna07/JamFlow` (reads `render.yaml` on `main`). This creates two free web services, `musico-api` and `musico-worker`. Free plans cannot run a background worker, so `musico-worker` binds `$PORT` and serves `GET /healthz` while the `SKIP LOCKED` poll loop runs in the same process.
    - Set `sync: false` secrets on `musico-api` and `musico-worker`:
      - `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`
      - `CORS_ORIGINS=https://<your-musico-web>.vercel.app`
      - Optional LLM keys: `OPENAI_API_KEY` or `GEMINI_API_KEY` (works with rule-based fallback if omitted)
      - Optional paid GPU stems: only set `REPLICATE_API_TOKEN`, `ENABLE_PAID_GPU=true`, `STEM_PROVIDER=replicate`, and an explicit `MONTHLY_GPU_BUDGET_USD` cap (e.g. `10.0`) when you want live GPU billing.
-   - Verify `https://<your-musico-api>.onrender.com/healthz` returns `200`.
+   - Verify `https://<your-musico-api>.onrender.com/healthz` returns `200` with `"service":"musico-api"`.
+   - Verify `https://<your-musico-worker>.onrender.com/healthz` returns `200` with `"service":"musico-worker"`. Free web services sleep after about 15 minutes without requests, which pauses job polling. Point an uptime check at the worker `/healthz` URL if queued jobs must keep moving.
 3. **Vercel** ([vercel.com/new](https://vercel.com/new))
    - Create a **new project** (`musico-web`) connected to `sai-suvxrna07/JamFlow` with **Root Directory = `web`**. (Keeping this separate preserves the legacy `jam-flow` project until cutover.)
    - Set environment variables:

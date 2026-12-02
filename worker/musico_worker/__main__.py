@@ -1,4 +1,4 @@
-from musico_worker.main import run_worker
+from musico_worker.main import main
 
 if __name__ == "__main__":
-    run_worker()
+    main()

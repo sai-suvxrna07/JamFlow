@@ -19,8 +19,8 @@ An AI-assisted browser music studio for generating MIDI melodies, exploring `mus
             ^                        | INSERT INTO jobs (queued)
             |                        v
             |                +-------+-----------------------+
-            +--------------->| Render Worker (worker/)       |
-            SELECT ... FOR   | Postgres SKIP LOCKED loop     |
+            +--------------->| Render web service (worker/)  |
+            SELECT ... FOR   | /healthz + SKIP LOCKED poll   |
             UPDATE SKIP      | Demucs (Replicate / mock)     |
             LOCKED           +-------------------------------+
 ```
@@ -29,11 +29,11 @@ An AI-assisted browser music studio for generating MIDI melodies, exploring `mus
 
 - `web/` — Vue 3 + Vite + TypeScript + Pinia frontend (`Tone.js`, `@tonejs/midi`, `WaveSurfer.js`, Vitest, Playwright E2E)
 - `api/` — FastAPI + Pydantic v2 + SQLAlchemy 2.x + Alembic backend (`music21`, `mido`, swappable AI providers, RLS on every table)
-- `worker/` — Standalone Postgres-polling background worker (`SELECT ... FOR UPDATE SKIP LOCKED`, no Redis)
+- `worker/` — Postgres-polling job worker (`SELECT ... FOR UPDATE SKIP LOCKED`, no Redis). On Render's free plan it runs as a second web service that also serves `GET /healthz` on `$PORT`.
 - `docs/models.md` — Model & library licenses (including Meta MusicGen `CC-BY-NC 4.0` non-commercial notice) and GPU budget guardrails
 - `docs/monitoring-and-launch.md` — UptimeRobot / Better Stack `/healthz` monitoring, production launch checklist, and truthful resume bullet templates
 - `scripts/metrics.py` — Postgres metrics script (users, projects, generations by type, job latency p50/p95, success rate, monthly AI cost)
-- `render.yaml` — Render Blueprint for `musico-api` + `musico-worker` (free tier)
+- `render.yaml` — Render Blueprint for free web services `musico-api` and `musico-worker`
 - `web/vercel.json` — Vercel SPA config for deploying `web/`
 - `frontend/` & `backend/` — Legacy JamFlow prototype (retained until Musico is live on Vercel + Render, then removed in a cleanup PR)
 
@@ -55,7 +55,7 @@ make migrate          # applies Alembic migrations 0001..0004 (tables + RLS)
 make dev              # starts FastAPI (:8000) and Vite (:5173)
 ```
 
-In a second terminal, start the background job worker:
+In a second terminal, start the job worker (poll loop plus `GET /healthz` on `$PORT`, or port 10000 when `PORT` is unset):
 
 ```bash
 make dev-worker
@@ -66,6 +66,8 @@ Verify health:
 ```bash
 curl http://localhost:8000/healthz
 # {"status":"ok","service":"musico-api"}
+curl http://localhost:10000/healthz
+# {"status":"ok","service":"musico-worker"}
 ```
 
 ### Tests, Coverage & Linting
@@ -91,7 +93,7 @@ See [`docs/models.md`](docs/models.md) for the complete table. Key points:
    - Create a Supabase project, enable **Email Magic Link** and **GitHub OAuth** in Authentication -> Providers, and create a private storage bucket named `musico-audio`.
    - Copy `Project URL`, `anon` key, `service_role` key (backend/worker ONLY — never expose to `web/`), `JWT Secret`, and the Postgres `DATABASE_URL` (Direct or Session pooler URI).
 2. **Render (`api/` + `worker/`)**:
-   - In Render Dashboard, choose **New -> Blueprint** and connect `sai-suvxrna07/JamFlow`. Render reads `render.yaml` and creates `musico-api` (web service, `/healthz`) and `musico-worker` (background worker) on the free tier.
+   - In Render Dashboard, choose **New -> Blueprint** and connect `sai-suvxrna07/JamFlow`. Render reads `render.yaml` and creates two free **web** services: `musico-api` (`/healthz`) and `musico-worker` (`/healthz` plus the Postgres poll loop). Free plans reject background workers, so `musico-worker` is not a worker service.
    - Fill in the `sync: false` secrets on both services (`DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`, `CORS_ORIGINS=https://<your-vercel-url>`, and optional `OPENAI_API_KEY` or `GEMINI_API_KEY`).
    - Migrations (`alembic upgrade head`) run automatically on `musico-api` boot.
 3. **Vercel (`web/`)**:

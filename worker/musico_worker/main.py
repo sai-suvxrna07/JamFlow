@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import argparse
 import json
 import logging
+import os
 import signal
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlsplit
 
 import psycopg
 from psycopg.rows import dict_row
@@ -22,6 +29,10 @@ from musico_worker.providers import (
 )
 
 logger = logging.getLogger("musico_worker")
+
+HEALTH_SERVICE_NAME = "musico-worker"
+DEFAULT_LISTEN_HOST = "0.0.0.0"
+DEFAULT_LISTEN_PORT = 10000
 
 CLAIM_JOB_SQL = """
 WITH next_job AS (
@@ -230,6 +241,106 @@ def _process_claimed_job(
         logger.warning("Job %s (%s) failed after %dms: %s", job_id, job_type, latency_ms, exc)
 
 
+class _HealthHandler(BaseHTTPRequestHandler):
+    """GET /healthz for Render. This server does not serve files or other routes."""
+
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self) -> None:
+        path = urlsplit(self.path).path
+        if path in {"/healthz", "/healthz/"}:
+            self._send_json(200, {"status": "ok", "service": HEALTH_SERVICE_NAME})
+            return
+        self._send_json(404, {"status": "not_found", "service": HEALTH_SERVICE_NAME})
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        logger.debug("%s - %s", self.address_string(), fmt % args)
+
+    def _send_json(self, status: int, payload: dict[str, str]) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def _port_from_env() -> int:
+    raw = os.environ.get("PORT", "").strip()
+    if not raw:
+        return DEFAULT_LISTEN_PORT
+    return int(raw)
+
+
+def parse_listen_args(argv: list[str] | None = None) -> tuple[str, int | None]:
+    parser = argparse.ArgumentParser(description="Musico Postgres job worker")
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_LISTEN_HOST,
+        help="Address to bind the /healthz server (default 0.0.0.0)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Port to bind. Defaults to the PORT environment variable, then 10000.",
+    )
+    args = parser.parse_args(argv)
+    return str(args.host), args.port
+
+
+def start_health_server(host: str, port: int) -> ThreadingHTTPServer:
+    """Bind host:port and serve GET /healthz on a daemon thread.
+
+    Returns only after /healthz has answered, so a later shutdown cannot race
+    the accept loop.
+    """
+    try:
+        server = ThreadingHTTPServer((host, port), _HealthHandler)
+    except OSError:
+        logger.exception("Failed to bind health server on %s:%s", host, port)
+        raise
+    server.daemon_threads = True
+
+    def _serve() -> None:
+        server.serve_forever(poll_interval=0.2)
+
+    thread = threading.Thread(target=_serve, name="musico-worker-health", daemon=True)
+    server.musico_health_thread = thread  # type: ignore[attr-defined]
+    thread.start()
+    bound_host, bound_port = server.server_address[:2]
+    try:
+        _wait_until_healthz(host, int(bound_port))
+    except Exception:
+        _stop_health_server(server)
+        raise
+    logger.info("Health server listening on http://%s:%s/healthz", bound_host, bound_port)
+    return server
+
+
+def _wait_until_healthz(host: str, port: int) -> None:
+    connect_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
+    url = f"http://{connect_host}:{port}/healthz"
+    deadline = time.monotonic() + 2
+    last_error: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=0.5) as response:
+                if response.status == 200:
+                    return
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            last_error = exc
+            time.sleep(0.01)
+    raise RuntimeError(f"GET /healthz did not return 200 on {host}:{port}") from last_error
+
+
+def _stop_health_server(server: ThreadingHTTPServer) -> None:
+    thread = getattr(server, "musico_health_thread", None)
+    if not isinstance(thread, threading.Thread) or thread.is_alive():
+        server.shutdown()
+    server.server_close()
+
+
 def poll_once(
     settings: WorkerSettings | None = None,
     *,
@@ -261,28 +372,8 @@ def poll_once(
         return True
 
 
-def run_worker(settings: WorkerSettings | None = None) -> None:
-    cfg = settings or get_worker_settings()
-    logging.basicConfig(
-        level=getattr(logging, cfg.worker_log_level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
-
-    stop_event = threading.Event()
-
-    def _handle_signal(signum: int, _frame: object) -> None:
-        logger.info("Received signal %s; shutting down worker.", signum)
-        stop_event.set()
-
-    signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
-
-    logger.info(
-        "Musico worker started (poll_interval=%.1fs, stem_provider=%s, paid_gpu=%s).",
-        cfg.worker_poll_interval_seconds,
-        cfg.stem_provider,
-        cfg.enable_paid_gpu,
-    )
+def run_poll_loop(cfg: WorkerSettings, stop_event: threading.Event) -> None:
+    """Keep claiming queued jobs with SELECT ... FOR UPDATE SKIP LOCKED."""
     while not stop_event.is_set():
         try:
             did_work = poll_once(cfg)
@@ -292,8 +383,61 @@ def run_worker(settings: WorkerSettings | None = None) -> None:
         if not did_work:
             stop_event.wait(cfg.worker_poll_interval_seconds)
 
-    logger.info("Musico worker stopped.")
+
+def run_worker(
+    settings: WorkerSettings | None = None,
+    *,
+    host: str = DEFAULT_LISTEN_HOST,
+    port: int | None = None,
+    stop_event: threading.Event | None = None,
+    on_listening: Callable[[str, int], None] | None = None,
+) -> None:
+    """Poll Postgres and serve GET /healthz on host:port in the same process.
+
+    Render free plans have no background workers, so this process binds
+    ``0.0.0.0:$PORT`` (or the given port) while the SKIP LOCKED loop runs.
+    """
+    cfg = settings or get_worker_settings()
+    logging.basicConfig(
+        level=getattr(logging, cfg.worker_log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    stop = stop_event or threading.Event()
+    listen_port = port if port is not None else _port_from_env()
+
+    def _handle_signal(signum: int, _frame: object) -> None:
+        logger.info("Received signal %s; shutting down worker.", signum)
+        stop.set()
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, _handle_signal)
+        signal.signal(signal.SIGTERM, _handle_signal)
+
+    server = start_health_server(host, listen_port)
+    try:
+        bound_port = int(server.server_address[1])
+        logger.info(
+            "Musico worker started (poll_interval=%.1fs, stem_provider=%s, paid_gpu=%s, "
+            "listen=%s:%s).",
+            cfg.worker_poll_interval_seconds,
+            cfg.stem_provider,
+            cfg.enable_paid_gpu,
+            host,
+            bound_port,
+        )
+        if on_listening is not None:
+            on_listening(host, bound_port)
+        run_poll_loop(cfg, stop)
+    finally:
+        _stop_health_server(server)
+        logger.info("Musico worker stopped.")
+
+
+def main(argv: list[str] | None = None) -> None:
+    host, port = parse_listen_args(argv)
+    run_worker(host=host, port=port)
 
 
 if __name__ == "__main__":
-    run_worker()
+    main()
