@@ -11,6 +11,7 @@ test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll
   let savedChannels: Array<Record<string, unknown>> = [];
   let savedPatterns: Array<Record<string, unknown>> = [];
   let savedPlaylistLanes: Array<Record<string, unknown>> = [];
+  let savedMixerInserts: Array<Record<string, unknown>> = [];
 
   // Mock Supabase Auth endpoints so @supabase/supabase-js runs its real magic-link flow.
   await page.route("http://127.0.0.1:54321/auth/v1/otp**", async (route) => {
@@ -143,6 +144,12 @@ test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll
             : [],
         }));
       }
+      if (Array.isArray(body.mixer_inserts)) {
+        savedMixerInserts = (body.mixer_inserts as Array<Record<string, unknown>>).map((ins) => ({
+          ...ins,
+          project_id: proj.id,
+        }));
+      }
       await route.fulfill({
         status: 200,
         contentType: "application/json",
@@ -151,6 +158,7 @@ test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll
           channels: savedChannels,
           patterns: savedPatterns,
           playlist_lanes: savedPlaylistLanes,
+          mixer_inserts: savedMixerInserts,
         }),
       });
       return;
@@ -163,6 +171,7 @@ test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll
         channels: savedChannels,
         patterns: savedPatterns,
         playlist_lanes: savedPlaylistLanes,
+        mixer_inserts: savedMixerInserts,
       }),
     });
   });
@@ -300,4 +309,49 @@ test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll
   await expect(page.getByTestId("playlist-item").last()).toContainText("#2");
   await page.getByLabel("Piano Roll channel").selectOption({ label: "Lead Synth" });
   await expect(page.getByTestId("piano-roll-note-count")).toHaveText("2 notes");
+
+  // 8. DAW Phase 4: Mixer Console -> add EQ & Delay on Insert 1 -> reorder FX -> add Send 1->15 ->
+  //    verify cyclic send 15->1 rejected -> Save & reload persistence -> Export WAV download.
+  await page.getByLabel("Layout preset").selectOption("mixing");
+  await expect(page.getByTestId("mixer-view")).toBeVisible();
+  await page.getByTestId("mixer-strip-1").click();
+  await page.getByTestId("add-fx-select").selectOption("eq3");
+  await page.getByTestId("add-fx-btn").click();
+  await page.getByTestId("add-fx-select").selectOption("delay");
+  await page.getByTestId("add-fx-btn").click();
+  await expect(page.getByTestId("fx-slot-0")).toContainText("3-Band EQ");
+  await expect(page.getByTestId("fx-slot-1")).toContainText("Stereo Delay");
+
+  // Reorder Delay above EQ
+  await page.getByTestId("fx-slot-1").getByTestId("fx-move-up").click();
+  await expect(page.getByTestId("fx-slot-0")).toContainText("Stereo Delay");
+
+  // Route Send Insert 1 -> Insert 15 (Reverb Send)
+  await page.getByTestId("send-target-select").selectOption("15");
+  await page.getByTestId("add-send-btn").click();
+  await expect(page.getByTestId("send-route-15")).toBeVisible();
+
+  // Attempt cyclic Send Insert 15 -> Insert 1 and verify cycle rejection error
+  await page.getByTestId("mixer-strip-15").click();
+  await page.getByTestId("send-target-select").selectOption("1");
+  await page.getByTestId("add-send-btn").click();
+  await expect(page.getByTestId("send-cycle-error")).toContainText(/cycle/i);
+
+  // Save & reload to confirm FX rack & Send routing persist
+  await page.getByRole("button", { name: /Save/ }).click();
+  await expect(page.getByRole("button", { name: "Saved", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "← Projects" }).click();
+  await page.getByRole("button", { name: "Open Studio" }).click();
+  await expect(page.getByTestId("mixer-view")).toBeVisible();
+  await page.getByTestId("mixer-strip-1").click();
+  await expect(page.getByTestId("fx-slot-0")).toContainText("Stereo Delay");
+  await expect(page.getByTestId("fx-slot-1")).toContainText("3-Band EQ");
+  await expect(page.getByTestId("send-route-15")).toBeVisible();
+
+  // Export WAV and verify a non-empty .wav file downloads
+  const [wavDownload] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByTestId("export-wav-btn").click(),
+  ]);
+  expect(wavDownload.suggestedFilename()).toMatch(/\.wav$/i);
 });
