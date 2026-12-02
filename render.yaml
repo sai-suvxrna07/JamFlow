@@ -1,0 +1,85 @@
+# Render Blueprint for Musico API + Postgres-polling worker (free tier).
+# Deploy from https://dashboard.render.com/select-repo -> select JamFlow -> Render reads this file.
+# Set all `sync: false` secrets in the Render Dashboard after importing; never commit secrets.
+
+services:
+  - type: web
+    name: musico-api
+    runtime: python
+    plan: free
+    branch: main
+    rootDir: api
+    buildCommand: pip install --upgrade pip && pip install .
+    startCommand: alembic -c alembic.ini upgrade head && uvicorn musico_api.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: DB_RLS_ROLE
+        value: authenticated
+      - key: SUPABASE_JWT_AUDIENCE
+        value: authenticated
+      - key: SUPABASE_STORAGE_BUCKET
+        value: musico-audio
+      - key: SIGNED_URL_EXPIRY_SECONDS
+        value: "300"
+      - key: DAILY_GENERATION_LIMIT
+        value: "20"
+      - key: LLM_PROVIDER
+        value: auto
+      - key: ENABLE_PAID_GPU
+        value: "false"
+      - key: ENABLE_MUSICGEN
+        value: "false"
+      - key: MONTHLY_GPU_BUDGET_USD
+        value: "0.0"
+      - key: CORS_ORIGINS
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_JWT_SECRET
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+
+  - type: worker
+    name: musico-worker
+    runtime: python
+    plan: free
+    branch: main
+    rootDir: worker
+    buildCommand: pip install --upgrade pip && pip install .
+    startCommand: python -m musico_worker.main
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: WORKER_POLL_INTERVAL_SECONDS
+        value: "2.0"
+      - key: WORKER_LOG_LEVEL
+        value: INFO
+      - key: SUPABASE_STORAGE_BUCKET
+        value: musico-audio
+      - key: STEM_PROVIDER
+        value: mock
+      - key: ENABLE_PAID_GPU
+        value: "false"
+      - key: ENABLE_MUSICGEN
+        value: "false"
+      - key: MONTHLY_GPU_BUDGET_USD
+        value: "0.0"
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: REPLICATE_API_TOKEN
+        sync: false
