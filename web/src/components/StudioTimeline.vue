@@ -2,6 +2,7 @@
 import { computed } from "vue";
 
 import { useTimelineStore } from "../stores/timeline";
+import AiAssistantPanel from "./AiAssistantPanel.vue";
 import AudioWaveform from "./AudioWaveform.vue";
 import PianoRoll from "./PianoRoll.vue";
 
@@ -111,6 +112,8 @@ function handleBack(): void {
     </div>
 
     <p v-if="store.error" class="feedback error" role="alert">{{ store.error }}</p>
+
+    <AiAssistantPanel />
 
     <div class="card tracks-card">
       <div class="tracks-toolbar">

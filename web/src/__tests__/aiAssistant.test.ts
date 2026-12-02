@@ -1,0 +1,108 @@
+import type { Session } from "@supabase/supabase-js";
+import { createPinia, setActivePinia } from "pinia";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { generateMelody, suggestChords } from "../lib/api";
+import { useAuthStore } from "../stores/auth";
+import { useTimelineStore } from "../stores/timeline";
+
+describe("Phase 3 AI melody and chords client flow", () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    const auth = useAuthStore();
+    auth.setSession({
+      access_token: "test-token",
+      token_type: "bearer",
+      expires_in: 3600,
+      refresh_token: "refresh",
+      user: {
+        id: "00000000-0000-0000-0000-000000000001",
+        email: "sai@example.com",
+        app_metadata: {},
+        user_metadata: {},
+        aud: "authenticated",
+        created_at: "2026-12-01T00:00:00Z",
+      },
+    } as Session);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("inserts AI melody and music21 chord tracks into timeline store", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            notes: [
+              { pitch: 60, start: 0, duration: 1, velocity: 0.85 },
+              { pitch: 64, start: 1, duration: 1, velocity: 0.8 },
+            ],
+            midi_base64: "TVRoZA==",
+            provider: "mock",
+            attempts: 1,
+            warnings: [],
+            quota: { date: "2026-12-01", used: 1, limit: 20, remaining: 19 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            key: "C major",
+            mood: "uplifting",
+            chords: [
+              {
+                roman: "I",
+                symbol: "C",
+                pitch_classes: ["C", "E", "G"],
+                midi_notes: [60, 64, 67],
+                start_beat: 0,
+                duration_beats: 4,
+              },
+            ],
+            explanation: "Diatonic tonic chord.",
+            variation_chords: null,
+            variation_explanation: null,
+            provider: "music21",
+            llm_used: false,
+            quota: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const melody = await generateMelody("test-token", {
+      prompt: "bright synth hook",
+      key: "C major",
+      bpm: 120,
+      bars: 4,
+      time_signature: "4/4",
+    });
+    expect(melody.notes).toHaveLength(2);
+    expect(melody.quota.remaining).toBe(19);
+
+    const timeline = useTimelineStore();
+    const track = timeline.addGeneratedMidiTrack(
+      "AI Melody",
+      "bright synth hook",
+      melody.notes,
+      16,
+    );
+    expect(timeline.tracks).toHaveLength(1);
+    expect(track.clips[0]?.midi_json).toHaveLength(2);
+    expect(timeline.dirty).toBe(true);
+
+    const chords = await suggestChords("test-token", {
+      key: "C major",
+      mood: "uplifting",
+      bars: 4,
+      vary_with_llm: false,
+    });
+    expect(chords.chords[0]?.symbol).toBe("C");
+  });
+});
