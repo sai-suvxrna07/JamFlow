@@ -3,21 +3,22 @@ from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-EXPECTED_TABLES = ("clips", "profiles", "projects", "tracks")
+EXPECTED_TABLES = ("clips", "profiles", "projects", "tracks", "usage_quota")
 
 
 def test_migrations_apply_cleanly_from_zero_and_roundtrip(
     db_engine: Engine,
     alembic_config: Config,
 ) -> None:
-    # Start from a completely empty schema (including dropping the local auth stub).
     with db_engine.begin() as conn:
         conn.execute(
-            text("DROP TABLE IF EXISTS clips, tracks, projects, profiles, alembic_version CASCADE")
+            text(
+                "DROP TABLE IF EXISTS usage_quota, clips, tracks, projects, profiles, "
+                "alembic_version CASCADE"
+            )
         )
         conn.execute(text("DROP SCHEMA IF EXISTS auth CASCADE"))
 
-    # Upgrade from zero.
     command.upgrade(alembic_config, "head")
 
     with db_engine.connect() as conn:
@@ -26,7 +27,7 @@ def test_migrations_apply_cleanly_from_zero_and_roundtrip(
                 text(
                     "SELECT tablename FROM pg_tables "
                     "WHERE schemaname = 'public' "
-                    "AND tablename IN ('profiles', 'projects', 'tracks', 'clips')"
+                    "AND tablename IN ('profiles', 'projects', 'tracks', 'clips', 'usage_quota')"
                 )
             ).all()
         )
@@ -35,7 +36,8 @@ def test_migrations_apply_cleanly_from_zero_and_roundtrip(
         rls_flags = conn.execute(
             text(
                 "SELECT relname, relrowsecurity, relforcerowsecurity "
-                "FROM pg_class WHERE relname IN ('profiles', 'projects', 'tracks', 'clips') "
+                "FROM pg_class WHERE relname IN "
+                "('profiles', 'projects', 'tracks', 'clips', 'usage_quota') "
                 "ORDER BY relname"
             )
         ).all()
@@ -46,7 +48,7 @@ def test_migrations_apply_cleanly_from_zero_and_roundtrip(
                 text(
                     "SELECT policyname FROM pg_policies "
                     "WHERE schemaname = 'public' "
-                    "AND tablename IN ('profiles', 'projects', 'tracks', 'clips')"
+                    "AND tablename IN ('profiles', 'projects', 'tracks', 'clips', 'usage_quota')"
                 )
             ).all()
         )
@@ -55,9 +57,9 @@ def test_migrations_apply_cleanly_from_zero_and_roundtrip(
             "projects_owner_all",
             "tracks_owner_all",
             "clips_owner_all",
+            "usage_quota_owner_all",
         }.issubset(policies)
 
-    # Downgrade cleanly to base.
     command.downgrade(alembic_config, "base")
 
     with db_engine.connect() as conn:
@@ -65,10 +67,9 @@ def test_migrations_apply_cleanly_from_zero_and_roundtrip(
             text(
                 "SELECT tablename FROM pg_tables "
                 "WHERE schemaname = 'public' "
-                "AND tablename IN ('profiles', 'projects', 'tracks', 'clips')"
+                "AND tablename IN ('profiles', 'projects', 'tracks', 'clips', 'usage_quota')"
             )
         ).all()
         assert remaining == []
 
-    # Re-apply from zero so subsequent tests have the full schema.
     command.upgrade(alembic_config, "head")

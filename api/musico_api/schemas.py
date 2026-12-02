@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -156,3 +156,67 @@ class TimelineSaveRequest(BaseModel):
 class TimelineRead(BaseModel):
     project: ProjectRead
     tracks: list[TrackRead]
+
+
+class QuotaRead(BaseModel):
+    date: date
+    used: int
+    limit: int
+    remaining: int
+
+
+class MelodyGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str = Field(min_length=2, max_length=300)
+    key: str = Field(default="C major", min_length=1, max_length=32)
+    bpm: int = Field(default=120, ge=20, le=300)
+    bars: int = Field(default=4, ge=1, le=16)
+    time_signature: str = Field(default="4/4", pattern=r"^\d{1,2}/\d{1,2}$")
+
+    @field_validator("prompt", "key")
+    @classmethod
+    def strip_ai_strings(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Must not be blank.")
+        return cleaned
+
+
+class MelodyGenerateResponse(BaseModel):
+    notes: list[MidiNote]
+    midi_base64: str
+    provider: str
+    attempts: int
+    warnings: list[str]
+    quota: QuotaRead
+
+
+class ChordItemRead(BaseModel):
+    roman: str
+    symbol: str
+    pitch_classes: list[str]
+    midi_notes: list[int]
+    start_beat: float
+    duration_beats: float
+
+
+class ChordSuggestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = Field(default="C major", min_length=1, max_length=32)
+    mood: str = Field(default="uplifting", min_length=1, max_length=32)
+    bars: int = Field(default=4, ge=2, le=16)
+    vary_with_llm: bool = False
+
+
+class ChordSuggestResponse(BaseModel):
+    key: str
+    mood: str
+    chords: list[ChordItemRead]
+    explanation: str
+    variation_chords: list[ChordItemRead] | None = None
+    variation_explanation: str | None = None
+    provider: str
+    llm_used: bool
+    quota: QuotaRead | None = None

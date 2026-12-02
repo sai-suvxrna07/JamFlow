@@ -20,6 +20,15 @@ class Settings(BaseSettings):
     supabase_jwt_audience: str = "authenticated"
     supabase_jwks_url: str | None = None
 
+    # AI providers & rate limits
+    daily_generation_limit: int = 20
+    llm_provider: str = "auto"  # auto | openai | gemini | mock
+    openai_api_key: str | None = None
+    openai_model: str = "gpt-4o-mini"
+    gemini_api_key: str | None = None
+    gemini_model: str = "gemini-2.0-flash"
+    external_request_timeout_s: float = 20.0
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]

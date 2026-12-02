@@ -326,6 +326,41 @@ export const useTimelineStore = defineStore("timeline", () => {
     }
   }
 
+  function addGeneratedMidiTrack(
+    trackName: string,
+    clipName: string,
+    notes: MidiNote[],
+    lengthBeats: number,
+  ): Track {
+    const trackId = createLocalId();
+    const clipId = createLocalId();
+    const track: Track = {
+      id: trackId,
+      project_id: project.value?.id ?? "",
+      kind: "midi",
+      name: trackName.slice(0, 120),
+      gain: 0.9,
+      muted: false,
+      solo: false,
+      order: tracks.value.length,
+      clips: [
+        {
+          id: clipId,
+          track_id: trackId,
+          name: clipName.slice(0, 120),
+          start_beat: 0,
+          length_beats: Math.max(4, lengthBeats),
+          midi_json: notes.map((n) => ({ ...n })),
+          storage_path: null,
+        },
+      ],
+    };
+    tracks.value.push(track);
+    selectedClipId.value = clipId;
+    dirty.value = true;
+    return track;
+  }
+
   function exportMidi(): Uint8Array | null {
     if (!project.value) return null;
     return downloadProjectMidi(
@@ -376,6 +411,7 @@ export const useTimelineStore = defineStore("timeline", () => {
     attachLocalAudioFile,
     togglePlayback,
     stopPlayback,
+    addGeneratedMidiTrack,
     exportMidi,
     closeStudio,
   };

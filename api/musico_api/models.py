@@ -1,10 +1,11 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -205,3 +206,23 @@ class Clip(Base):
     )
 
     track: Mapped[Track] = relationship(back_populates="clips")
+
+
+class UsageQuota(Base):
+    __tablename__ = "usage_quota"
+    __table_args__ = (CheckConstraint("generations_used >= 0", name="ck_usage_quota_non_negative"),)
+
+    owner_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    date: Mapped[date] = mapped_column(Date, primary_key=True)
+    generations_used: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
