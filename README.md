@@ -31,6 +31,8 @@ An AI-assisted browser music studio for generating MIDI melodies, exploring `mus
 - `api/` — FastAPI + Pydantic v2 + SQLAlchemy 2.x + Alembic backend (`music21`, `mido`, swappable AI providers, RLS on every table)
 - `worker/` — Standalone Postgres-polling background worker (`SELECT ... FOR UPDATE SKIP LOCKED`, no Redis)
 - `docs/models.md` — Model & library licenses (including Meta MusicGen `CC-BY-NC 4.0` non-commercial notice) and GPU budget guardrails
+- `docs/monitoring-and-launch.md` — UptimeRobot / Better Stack `/healthz` monitoring, production launch checklist, and truthful resume bullet templates
+- `scripts/metrics.py` — Postgres metrics script (users, projects, generations by type, job latency p50/p95, success rate, monthly AI cost)
 - `render.yaml` — Render Blueprint for `musico-api` + `musico-worker` (free tier)
 - `web/vercel.json` — Vercel SPA config for deploying `web/`
 - `frontend/` & `backend/` — Legacy JamFlow prototype (retained until Musico is live on Vercel + Render, then removed in a cleanup PR)
@@ -101,3 +103,8 @@ See [`docs/models.md`](docs/models.md) for the complete table. Key points:
    - Add your live Vercel URL to Supabase Authentication -> URL Configuration (Site URL + Redirect URLs) and to Render's `CORS_ORIGINS`.
 4. **Legacy Cleanup**:
    - Once Musico is verified live end-to-end on Vercel + Render, retire the old `jam-flow` Vercel project (or point its domain to `musico-web`) and open a cleanup PR deleting legacy `frontend/` and `backend/`.
+
+## Monitoring & Metrics
+
+- **Database metrics**: run `DATABASE_URL=postgresql://... make metrics` (or `python scripts/metrics.py --days 30 --json`) to query registered/active users, projects created, AI generations by type, job latency p50/p95, job success rate, and month-to-date GPU cost directly from Postgres.
+- **Uptime & launch runbook**: see [`docs/monitoring-and-launch.md`](docs/monitoring-and-launch.md) for UptimeRobot / Better Stack `/healthz` monitoring setup, the complete secrets/cutover checklist, and truthful resume bullet templates.

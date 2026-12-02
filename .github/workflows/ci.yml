@@ -47,10 +47,10 @@ jobs:
           pip install -e "./api[dev]" -e "./worker[dev]"
 
       - name: Lint (ruff)
-        run: ruff check api worker
+        run: ruff check api worker scripts
 
       - name: Format check (ruff)
-        run: ruff format --check api worker
+        run: ruff format --check api worker scripts
 
       - name: Verify migrations apply from zero
         run: alembic -c api/alembic.ini upgrade head
