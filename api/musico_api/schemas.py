@@ -1,5 +1,6 @@
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -61,3 +62,97 @@ class ProjectRead(BaseModel):
     time_signature: str
     created_at: datetime
     updated_at: datetime
+
+
+class MidiNote(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pitch: int = Field(ge=0, le=127)
+    start: float = Field(ge=0.0)
+    duration: float = Field(gt=0.0, le=64.0)
+    velocity: float = Field(default=0.8, gt=0.0, le=1.0)
+
+
+class ClipWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID | None = None
+    name: str = Field(default="Clip", min_length=1, max_length=120)
+    start_beat: float = Field(default=0.0, ge=0.0)
+    length_beats: float = Field(default=4.0, gt=0.0, le=1024.0)
+    midi_json: list[MidiNote] | None = None
+    storage_path: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def strip_clip_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Clip name must not be blank.")
+        return cleaned
+
+
+class ClipRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    track_id: uuid.UUID
+    name: str
+    start_beat: float
+    length_beats: float
+    midi_json: list[MidiNote] | None
+    storage_path: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class TrackWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID | None = None
+    kind: Literal["midi", "audio"]
+    name: str = Field(min_length=1, max_length=120)
+    gain: float = Field(default=1.0, ge=0.0, le=2.0)
+    muted: bool = False
+    solo: bool = False
+    order: int = Field(default=0, ge=0)
+    clips: list[ClipWrite] = Field(default_factory=list)
+
+    @field_validator("name")
+    @classmethod
+    def strip_track_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Track name must not be blank.")
+        return cleaned
+
+
+class TrackRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    project_id: uuid.UUID
+    kind: Literal["midi", "audio"]
+    name: str
+    gain: float
+    muted: bool
+    solo: bool
+    order: int
+    clips: list[ClipRead]
+    created_at: datetime
+    updated_at: datetime
+
+
+class TimelineSaveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    bpm: int | None = Field(default=None, ge=20, le=300)
+    key: str | None = Field(default=None, min_length=1, max_length=32)
+    time_signature: str | None = Field(default=None, pattern=r"^\d{1,2}/\d{1,2}$")
+    tracks: list[TrackWrite] = Field(default_factory=list)
+
+
+class TimelineRead(BaseModel):
+    project: ProjectRead
+    tracks: list[TrackRead]

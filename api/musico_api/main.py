@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from musico_api.config import Settings, get_settings
-from musico_api.routers import me, projects
+from musico_api.routers import me, projects, timeline
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -28,6 +28,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     application.include_router(me.router, prefix="/api")
     application.include_router(projects.router, prefix="/api")
+    application.include_router(timeline.router, prefix="/api")
 
     return application
 
