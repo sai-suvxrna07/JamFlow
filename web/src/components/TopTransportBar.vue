@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
+import { useDawStore } from "../stores/daw";
 import { useTimelineStore } from "../stores/timeline";
 import {
   PANEL_META,
@@ -15,6 +16,7 @@ const emit = defineEmits<{
 }>();
 
 const store = useTimelineStore();
+const daw = useDawStore();
 const workspace = useWorkspaceStore();
 
 const panelOrder: WorkspacePanelId[] = [
@@ -45,9 +47,49 @@ const lcdPosition = computed(() => {
   return `${String(bar).padStart(3, "0")}:${beatInBar}:${step}`;
 });
 
+const isAnyPlaying = computed(() => store.isPlaying || daw.isPlayingPattern);
+const isSaving = computed(() => store.saving || daw.saving);
+const isDirty = computed(() => store.dirty || daw.dirty);
+
 function handleBack(): void {
+  daw.reset();
   store.closeStudio();
   emit("back");
+}
+
+async function handleTogglePlay(): Promise<void> {
+  if (store.playbackMode === "pat") {
+    if (store.isPlaying) {
+      store.stopPlayback();
+    }
+    await daw.togglePatternPlayback();
+  } else {
+    if (daw.isPlayingPattern) {
+      daw.stopPatternPlayback();
+    }
+    await store.togglePlayback();
+  }
+}
+
+async function handleSaveAll(): Promise<void> {
+  await store.saveTimeline();
+  await daw.saveProjectDaw();
+}
+
+function handleUndo(): void {
+  if (daw.canUndoDaw) {
+    daw.undoDaw();
+  } else {
+    store.undo();
+  }
+}
+
+function handleRedo(): void {
+  if (daw.canRedoDaw) {
+    daw.redoDaw();
+  } else {
+    store.redo();
+  }
 }
 
 function handlePresetChange(event: Event): void {
@@ -95,9 +137,9 @@ function handleSnapChange(event: Event): void {
         type="button"
         class="btn primary compact"
         title="Play / Stop (Space)"
-        @click="store.togglePlayback()"
+        @click="handleTogglePlay"
       >
-        {{ store.isPlaying ? "Stop" : "Play" }}
+        {{ isAnyPlaying ? "Stop" : "Play" }}
       </button>
 
       <div class="lcd-display" title="Bar : Beat : Step">
@@ -173,18 +215,18 @@ function handleSnapChange(event: Event): void {
         <button
           type="button"
           class="btn ghost compact"
-          :disabled="!store.canUndo"
+          :disabled="!store.canUndo && !daw.canUndoDaw"
           title="Undo (Ctrl/Cmd+Z)"
-          @click="store.undo()"
+          @click="handleUndo"
         >
           Undo
         </button>
         <button
           type="button"
           class="btn ghost compact"
-          :disabled="!store.canRedo"
+          :disabled="!store.canRedo && !daw.canRedoDaw"
           title="Redo (Ctrl/Cmd+Shift+Z)"
-          @click="store.redo()"
+          @click="handleRedo"
         >
           Redo
         </button>
@@ -227,11 +269,11 @@ function handleSnapChange(event: Event): void {
       <button
         type="button"
         class="btn primary compact"
-        :disabled="store.saving"
+        :disabled="isSaving"
         title="Save project & workspace (Ctrl/Cmd+S)"
-        @click="store.saveTimeline()"
+        @click="handleSaveAll"
       >
-        {{ store.saving ? "Saving…" : store.dirty ? "Save*" : "Saved" }}
+        {{ isSaving ? "Saving…" : isDirty ? "Save*" : "Saved" }}
       </button>
     </div>
   </header>

@@ -12,6 +12,12 @@ This document records every third-party model, audio library, license, and cost 
 | MIDI conversion (backend) | `mido` | MIT | Render CPU (`api/`) | Allowed |
 | Chord theory & key analysis | `music21` | BSD-3-Clause | Render CPU (`api/`) | Allowed |
 
+## Bundled Starter Sample Pack
+
+| Pack | Location | License | Generation / Provenance | Commercial Use |
+| --- | --- | --- | --- | --- |
+| Musico Core Starter Kit (10 one-shot WAVs: kicks, snare, clap, closed/open hats, rim, tom, C2 808 sub, C4 warm pluck) | `web/public/samples/` (`manifest.json`, `LICENSE.txt`) | **CC0 1.0 Universal** | Programmatically synthesized from scratch via `scripts/generate_starter_samples.py` (no copyrighted third-party packs) | Allowed |
+
 ## AI Models & Providers
 
 | Feature | Model / Provider | Code License | Weights / API Terms | Typical Cost Estimate | Guardrails |

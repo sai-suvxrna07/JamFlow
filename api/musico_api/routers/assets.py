@@ -16,6 +16,26 @@ from musico_api.storage import StorageService, validate_uploaded_audio
 router = APIRouter(prefix="/assets", tags=["assets"])
 
 
+@router.get("", response_model=list[AssetRead])
+def list_assets(
+    request: Request,
+    user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_authed_db)],
+    project_id: uuid.UUID | None = None,
+) -> list[AssetRead]:
+    stmt = select(Asset).where(Asset.owner_id == user.id).order_by(Asset.created_at.desc())
+    if project_id is not None:
+        stmt = stmt.where((Asset.project_id == project_id) | (Asset.project_id.is_(None)))
+    assets = db.scalars(stmt).all()
+    storage = StorageService(request.app.state.settings)
+    results: list[AssetRead] = []
+    for asset in assets:
+        item = AssetRead.model_validate(asset)
+        item.download_url = storage.create_signed_url(asset.storage_path, asset.id)
+        results.append(item)
+    return results
+
+
 @router.post("/upload", response_model=AssetRead, status_code=status.HTTP_201_CREATED)
 async def upload_audio_asset(
     request: Request,

@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 
 import { attachDawShortcuts } from "../lib/shortcuts";
+import { useDawStore } from "../stores/daw";
 import { useTimelineStore } from "../stores/timeline";
 import {
   PANEL_META,
@@ -11,6 +12,8 @@ import {
 } from "../stores/workspace";
 import AiAssistantPanel from "./AiAssistantPanel.vue";
 import AudioWaveform from "./AudioWaveform.vue";
+import BrowserPanel from "./BrowserPanel.vue";
+import ChannelRack from "./ChannelRack.vue";
 import PianoRoll from "./PianoRoll.vue";
 import StemsPanel from "./StemsPanel.vue";
 import StudioTimeline from "./StudioTimeline.vue";
@@ -21,6 +24,7 @@ const emit = defineEmits<{
 }>();
 
 const store = useTimelineStore();
+const daw = useDawStore();
 const workspace = useWorkspaceStore();
 
 const workspaceBodyRef = ref<HTMLElement | null>(null);
@@ -129,7 +133,13 @@ let detachShortcuts: (() => void) | null = null;
 onMounted(() => {
   detachShortcuts = attachDawShortcuts({
     onTogglePlay: () => {
-      void store.togglePlayback();
+      if (store.playbackMode === "pat") {
+        if (store.isPlaying) store.stopPlayback();
+        void daw.togglePatternPlayback();
+      } else {
+        if (daw.isPlayingPattern) daw.stopPatternPlayback();
+        void store.togglePlayback();
+      }
     },
     onTogglePlaybackMode: () => {
       store.togglePlaybackMode();
@@ -138,13 +148,21 @@ onMounted(() => {
       store.toggleMetronome();
     },
     onSave: () => {
-      void store.saveTimeline();
+      void store.saveTimeline().then(() => daw.saveProjectDaw());
     },
     onUndo: () => {
-      store.undo();
+      if (daw.canUndoDaw) {
+        daw.undoDaw();
+      } else {
+        store.undo();
+      }
     },
     onRedo: () => {
-      store.redo();
+      if (daw.canRedoDaw) {
+        daw.redoDaw();
+      } else {
+        store.redo();
+      }
     },
     onTogglePanel: (panel) => {
       workspace.togglePanel(panel);
@@ -184,57 +202,8 @@ onUnmounted(() => {
             ×
           </button>
         </div>
-        <div class="drawer-body">
-          <div class="browser-section">
-            <div class="browser-heading">Project Tracks ({{ store.tracks.length }})</div>
-            <p v-if="store.tracks.length === 0" class="muted small-text">No tracks yet.</p>
-            <ul v-else class="browser-list">
-              <li v-for="track in store.tracks" :key="track.id" class="browser-item">
-                <span class="kind-badge" :data-kind="track.kind">{{ track.kind }}</span>
-                <span class="truncate">{{ track.name }}</span>
-              </li>
-            </ul>
-          </div>
-          <div class="browser-section">
-            <div class="browser-heading">Quick Actions</div>
-            <div class="drawer-actions">
-              <button type="button" class="btn secondary small-btn" @click="store.addTrack('midi')">
-                + MIDI Track
-              </button>
-              <button
-                type="button"
-                class="btn secondary small-btn"
-                @click="store.addTrack('audio')"
-              >
-                + Audio Track
-              </button>
-            </div>
-          </div>
-          <div class="browser-section">
-            <div class="browser-heading">Shortcuts</div>
-            <dl class="shortcut-list">
-              <div>
-                <dt>Space</dt>
-                <dd>Play / Stop</dd>
-              </div>
-              <div>
-                <dt>L / M</dt>
-                <dd>PAT-SONG / Click</dd>
-              </div>
-              <div>
-                <dt>Ctrl+Z</dt>
-                <dd>Undo / Redo</dd>
-              </div>
-              <div>
-                <dt>Ctrl+S</dt>
-                <dd>Save project</dd>
-              </div>
-              <div>
-                <dt>F5–F10</dt>
-                <dd>Toggle panels</dd>
-              </div>
-            </dl>
-          </div>
+        <div class="drawer-body browser-host">
+          <BrowserPanel />
         </div>
       </aside>
 
@@ -390,13 +359,7 @@ onUnmounted(() => {
               </template>
               <p v-else class="muted">Select a clip in the Playlist to inspect or edit notes.</p>
             </div>
-            <div v-else-if="workspace.maximizedPanel === 'channelRack'" class="placeholder-dock">
-              <h3>Channel Rack &amp; Step Sequencer</h3>
-              <p class="muted">
-                Tracks in project: {{ store.tracks.length }}. Full 16/32/64-step sequencer, built-in
-                kits, and sample drag-and-drop arrive in DAW Phase 2.
-              </p>
-            </div>
+            <ChannelRack v-else-if="workspace.maximizedPanel === 'channelRack'" />
             <div v-else-if="workspace.maximizedPanel === 'mixer'" class="placeholder-dock">
               <h3>Mixer Console</h3>
               <p class="muted">
@@ -495,13 +458,7 @@ onUnmounted(() => {
                   />
                   <p v-else class="muted">Select a MIDI clip in the Playlist to edit notes.</p>
                 </div>
-                <div v-else-if="activeMainTop === 'channelRack'" class="placeholder-dock">
-                  <h3>Channel Rack &amp; Step Sequencer</h3>
-                  <p class="muted">
-                    {{ store.tracks.length }} track(s) loaded. Full 16/32/64-step LED sequencer and
-                    built-in kits land in DAW Phase 2.
-                  </p>
-                </div>
+                <ChannelRack v-else-if="activeMainTop === 'channelRack'" />
                 <div v-else-if="activeMainTop === 'mixer'" class="placeholder-dock">
                   <h3>Mixer Console</h3>
                   <p class="muted">
@@ -581,13 +538,7 @@ onUnmounted(() => {
                   <StemsPanel />
                 </div>
                 <StudioTimeline v-else-if="activeRightTop === 'playlist'" docked />
-                <div v-else-if="activeRightTop === 'channelRack'" class="placeholder-dock">
-                  <h3>Channel Rack &amp; Step Sequencer</h3>
-                  <p class="muted">
-                    {{ store.tracks.length }} track(s) loaded. Full step sequencer lands in DAW
-                    Phase 2.
-                  </p>
-                </div>
+                <ChannelRack v-else-if="activeRightTop === 'channelRack'" />
                 <div v-else-if="activeRightTop === 'mixer'" class="placeholder-dock">
                   <h3>Mixer Console</h3>
                   <p class="muted">Full 16-insert Mixer &amp; FX rack land in DAW Phase 4.</p>
@@ -797,13 +748,7 @@ onUnmounted(() => {
                   meters, and WAV bounce arrive in DAW Phase 4.
                 </p>
               </div>
-              <div v-else-if="activeBottom === 'channelRack'" class="placeholder-dock">
-                <h3>Channel Rack &amp; Step Sequencer</h3>
-                <p class="muted">
-                  {{ store.tracks.length }} track(s) loaded. Full 16/32/64-step sequencer and
-                  built-in kits arrive in DAW Phase 2.
-                </p>
-              </div>
+              <ChannelRack v-else-if="activeBottom === 'channelRack'" />
               <StudioTimeline v-else-if="activeBottom === 'playlist'" docked />
               <div v-else-if="activeBottom === 'aiStudio'" class="ai-stack">
                 <AiAssistantPanel />
@@ -857,6 +802,13 @@ onUnmounted(() => {
   display: grid;
   gap: 1rem;
   align-content: start;
+}
+
+.drawer-body.browser-host {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
 .browser-section {

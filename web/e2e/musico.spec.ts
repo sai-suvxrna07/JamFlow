@@ -8,6 +8,8 @@ test("log in -> create project -> generate melody -> play -> DAW layout, shortcu
   const userId = "00000000-0000-0000-0000-000000000001";
   const projects: Array<Record<string, unknown>> = [];
   let savedTracks: Array<Record<string, unknown>> = [];
+  let savedChannels: Array<Record<string, unknown>> = [];
+  let savedPatterns: Array<Record<string, unknown>> = [];
 
   // Mock Supabase Auth endpoints so @supabase/supabase-js runs its real magic-link flow.
   await page.route("http://127.0.0.1:54321/auth/v1/otp**", async (route) => {
@@ -115,6 +117,55 @@ test("log in -> create project -> generate melody -> play -> DAW layout, shortcu
     });
   });
 
+  await page.route("http://127.0.0.1:8000/api/assets**", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: "[]",
+    });
+  });
+
+  await page.route("http://127.0.0.1:8000/api/projects/*/daw", async (route) => {
+    if (route.request().method() === "PUT") {
+      const body = route.request().postDataJSON() as Record<string, unknown>;
+      const proj = projects[0]!;
+      if (body.workspace_json !== undefined) proj.workspace_json = body.workspace_json;
+      if (body.swing !== undefined) proj.swing = body.swing;
+      if (body.playback_mode !== undefined) proj.playback_mode = body.playback_mode;
+      if (Array.isArray(body.channels)) {
+        savedChannels = (body.channels as Array<Record<string, unknown>>).map((c) => ({
+          ...c,
+          project_id: proj.id,
+        }));
+      }
+      if (Array.isArray(body.patterns)) {
+        savedPatterns = (body.patterns as Array<Record<string, unknown>>).map((p) => ({
+          ...p,
+          project_id: proj.id,
+        }));
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          project: proj,
+          channels: savedChannels,
+          patterns: savedPatterns,
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        project: projects[0],
+        channels: savedChannels,
+        patterns: savedPatterns,
+      }),
+    });
+  });
+
   await page.route("http://127.0.0.1:8000/api/ai/melody", async (route) => {
     await route.fulfill({
       status: 200,
@@ -188,4 +239,39 @@ test("log in -> create project -> generate melody -> play -> DAW layout, shortcu
   await page.getByRole("button", { name: "Open Studio" }).click();
   await expect(page.getByLabel("Layout preset")).toHaveValue("mixing");
   await expect(page.getByRole("complementary", { name: "Browser drawer" })).toHaveCount(0);
+
+  // 6. DAW Phase 2: Beat Maker preset -> Channel Rack 4-on-the-floor kick + offbeat hat ->
+  //    duplicate pattern -> add starter sample from Browser -> save & reload persists.
+  await page.getByLabel("Layout preset").selectOption("beatMaker");
+  await expect(page.getByRole("region", { name: "Channel Rack" })).toBeVisible();
+  await expect(page.getByRole("complementary", { name: "Browser drawer" })).toBeVisible();
+
+  await page.getByRole("button", { name: "Kick Punch step 1", exact: true }).click();
+  await page.getByRole("button", { name: "Kick Punch step 5", exact: true }).click();
+  await page.getByRole("button", { name: "Kick Punch step 9", exact: true }).click();
+  await page.getByRole("button", { name: "Kick Punch step 13", exact: true }).click();
+  await page.getByRole("button", { name: "Closed Hat step 3", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Kick Punch step 1", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+
+  await page.getByRole("button", { name: "Duplicate", exact: true }).click();
+  await expect(page.getByLabel("Active pattern")).toContainText("Pattern 1 (Copy)");
+
+  await page.getByRole("button", { name: "Add Open Hat to Channel Rack" }).click();
+  await expect(page.getByRole("button", { name: /Open Hat/ }).first()).toBeVisible();
+
+  await page.getByRole("button", { name: /Save/ }).click();
+  await expect(page.getByRole("button", { name: "Saved", exact: true })).toBeVisible();
+
+  // Leave and re-open to verify persisted step grid, duplicated pattern, and sample channel.
+  await page.getByRole("button", { name: "← Projects" }).click();
+  await page.getByRole("button", { name: "Open Studio" }).click();
+  await expect(
+    page.getByRole("button", { name: "Kick Punch step 1", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect(
+    page.getByRole("button", { name: "Closed Hat step 3", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByLabel("Active pattern")).toContainText("Pattern 1 (Copy)");
 });

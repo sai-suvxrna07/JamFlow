@@ -343,8 +343,120 @@ export function listJobs(accessToken: string, projectId?: string): Promise<JobRe
   return apiRequest<JobRecord[]>(`/api/jobs${qs}`, accessToken);
 }
 
+export function listAssets(accessToken: string, projectId?: string): Promise<AssetRecord[]> {
+  const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+  return apiRequest<AssetRecord[]>(`/api/assets${qs}`, accessToken);
+}
+
 export function retryJob(accessToken: string, jobId: string): Promise<JobRecord> {
   return apiRequest<JobRecord>(`/api/jobs/${encodeURIComponent(jobId)}/retry`, accessToken, {
     method: "POST",
   });
+}
+
+export type ChannelKind = "synth" | "fm_synth" | "drum_kit" | "sampler";
+
+export interface PatternStep {
+  active: boolean;
+  velocity: number;
+  pitch_offset: number;
+}
+
+export interface PatternChannelData {
+  steps: PatternStep[];
+  notes: MidiNote[];
+}
+
+export interface Channel {
+  id: string;
+  project_id: string;
+  name: string;
+  kind: ChannelKind;
+  color: string;
+  instrument_json: Record<string, unknown>;
+  asset_id: string | null;
+  volume: number;
+  pan: number;
+  muted: boolean;
+  solo: boolean;
+  mixer_insert_index: number;
+  order: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface Pattern {
+  id: string;
+  project_id: string;
+  name: string;
+  color: string;
+  length_beats: number;
+  step_count: 16 | 32 | 64;
+  swing: number;
+  channel_data: Record<string, PatternChannelData>;
+  order: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface DawProjectResponse {
+  project: Project;
+  channels: Channel[];
+  patterns: Pattern[];
+}
+
+export interface DawSaveInput {
+  title?: string;
+  bpm?: number;
+  key?: string;
+  time_signature?: string;
+  workspace_json?: Record<string, unknown> | null;
+  swing?: number;
+  playback_mode?: PlaybackMode;
+  channels: Array<{
+    id?: string;
+    name: string;
+    kind: ChannelKind;
+    color: string;
+    instrument_json: Record<string, unknown>;
+    asset_id: string | null;
+    volume: number;
+    pan: number;
+    muted: boolean;
+    solo: boolean;
+    mixer_insert_index: number;
+    order: number;
+  }>;
+  patterns: Array<{
+    id?: string;
+    name: string;
+    color: string;
+    length_beats: number;
+    step_count: 16 | 32 | 64;
+    swing: number;
+    channel_data: Record<string, PatternChannelData>;
+    order: number;
+  }>;
+}
+
+export function getDawProject(accessToken: string, projectId: string): Promise<DawProjectResponse> {
+  return apiRequest<DawProjectResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/daw`,
+    accessToken,
+  );
+}
+
+export function saveDawProject(
+  accessToken: string,
+  projectId: string,
+  payload: DawSaveInput,
+): Promise<DawProjectResponse> {
+  return apiRequest<DawProjectResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/daw`,
+    accessToken,
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    },
+  );
 }
