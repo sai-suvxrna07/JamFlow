@@ -7,6 +7,15 @@ import AudioWaveform from "./AudioWaveform.vue";
 import PianoRoll from "./PianoRoll.vue";
 import StemsPanel from "./StemsPanel.vue";
 
+const props = withDefaults(
+  defineProps<{
+    docked?: boolean;
+  }>(),
+  {
+    docked: false,
+  },
+);
+
 const emit = defineEmits<{
   (e: "back"): void;
 }>();
@@ -53,7 +62,7 @@ function handleBack(): void {
 
 <template>
   <section v-if="store.project" class="studio">
-    <div class="card transport-bar">
+    <div v-if="!props.docked" class="card transport-bar">
       <div class="transport-group">
         <button type="button" class="btn ghost" @click="handleBack">← Projects</button>
         <div>
@@ -112,11 +121,11 @@ function handleBack(): void {
       </div>
     </div>
 
-    <p v-if="store.error" class="feedback error" role="alert">{{ store.error }}</p>
+    <p v-if="!props.docked && store.error" class="feedback error" role="alert">{{ store.error }}</p>
 
-    <AiAssistantPanel />
+    <AiAssistantPanel v-if="!props.docked" />
 
-    <StemsPanel />
+    <StemsPanel v-if="!props.docked" />
 
     <div class="card tracks-card">
       <div class="tracks-toolbar">
@@ -222,7 +231,7 @@ function handleBack(): void {
       </div>
     </div>
 
-    <div v-if="store.selectedClipContext" class="card editor-card">
+    <div v-if="!props.docked && store.selectedClipContext" class="card editor-card">
       <div class="clip-inspector">
         <label class="compact-field wide">
           <span>Clip name</span>

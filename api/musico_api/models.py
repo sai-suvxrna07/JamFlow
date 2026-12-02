@@ -45,6 +45,8 @@ class Project(Base):
     __tablename__ = "projects"
     __table_args__ = (
         CheckConstraint("bpm >= 20 AND bpm <= 300", name="ck_projects_bpm_range"),
+        CheckConstraint("swing >= 0.0 AND swing <= 1.0", name="ck_projects_swing_range"),
+        CheckConstraint("playback_mode IN ('pat', 'song')", name="ck_projects_playback_mode"),
         Index("ix_projects_owner_updated", "owner_id", "updated_at"),
     )
 
@@ -68,6 +70,14 @@ class Project(Base):
         nullable=False,
         default="4/4",
         server_default="'4/4'",
+    )
+    workspace_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    swing: Mapped[float] = mapped_column(Float, nullable=False, default=0.0, server_default="0.0")
+    playback_mode: Mapped[str] = mapped_column(
+        String(8),
+        nullable=False,
+        default="song",
+        server_default=text("'song'"),
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

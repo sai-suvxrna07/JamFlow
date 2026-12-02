@@ -1,3 +1,5 @@
+export type PlaybackMode = "pat" | "song";
+
 export interface Project {
   id: string;
   owner_id: string;
@@ -5,6 +7,9 @@ export interface Project {
   bpm: number;
   key: string;
   time_signature: string;
+  workspace_json?: Record<string, unknown> | null;
+  swing?: number;
+  playback_mode?: PlaybackMode;
   created_at: string;
   updated_at: string;
 }
@@ -21,6 +26,9 @@ export interface ProjectUpdateInput {
   bpm?: number;
   key?: string;
   time_signature?: string;
+  workspace_json?: Record<string, unknown> | null;
+  swing?: number;
+  playback_mode?: PlaybackMode;
 }
 
 export interface MidiNote {
@@ -66,6 +74,9 @@ export interface TimelineSaveInput {
   bpm?: number;
   key?: string;
   time_signature?: string;
+  workspace_json?: Record<string, unknown> | null;
+  swing?: number;
+  playback_mode?: PlaybackMode;
   tracks: Array<{
     id?: string;
     kind: "midi" | "audio";

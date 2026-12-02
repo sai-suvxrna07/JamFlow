@@ -7,8 +7,32 @@
     "Segoe UI",
     sans-serif;
   line-height: 1.5;
-  background-color: #0e1015;
-  color: #f2f4f8;
+
+  /* Original Musico Dark DAW Design Tokens */
+  --daw-bg: #0d1016;
+  --daw-surface: #11141b;
+  --daw-panel: #171b24;
+  --daw-panel-alt: #1f2532;
+  --daw-input: #0e1118;
+  --daw-border: #252c3b;
+  --daw-border-strong: #353f54;
+  --daw-text: #f2f4f8;
+  --daw-text-dim: #b4bdce;
+  --daw-muted: #8b96ab;
+
+  /* Semantic Palette Tokens (Tracks, Patterns, LEDs) */
+  --daw-teal: #2dd4bf;
+  --daw-teal-dim: #14b8a6;
+  --daw-amber: #f59e0b;
+  --daw-coral: #f87171;
+  --daw-sky: #38bdf8;
+  --daw-violet: #a78bfa;
+  --daw-lime: #a3e635;
+
+  --daw-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  background-color: var(--daw-bg);
+  color: var(--daw-text);
 }
 
 * {
@@ -18,23 +42,25 @@
 body {
   margin: 0;
   min-height: 100vh;
+  background-color: var(--daw-bg);
+  color: var(--daw-text);
 }
 
 code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--daw-mono);
   font-size: 0.85em;
 }
 
 .card {
   padding: 1.25rem;
-  border: 1px solid #242936;
+  border: 1px solid var(--daw-border);
   border-radius: 10px;
-  background: #151923;
+  background: var(--daw-panel);
 }
 
 .muted {
   margin: 0;
-  color: #9ba5b8;
+  color: var(--daw-muted);
   font-size: 0.9rem;
 }
 
@@ -48,23 +74,23 @@ code {
   display: grid;
   gap: 0.35rem;
   font-size: 0.82rem;
-  color: #b4bdce;
+  color: var(--daw-text-dim);
 }
 
 .field input,
 .field select {
   height: 38px;
   padding: 0 0.7rem;
-  border: 1px solid #2c3345;
+  border: 1px solid var(--daw-border-strong);
   border-radius: 6px;
-  background: #0e1118;
-  color: #f2f4f8;
+  background: var(--daw-input);
+  color: var(--daw-text);
   font: inherit;
 }
 
 .field input:focus,
 .field select:focus {
-  outline: 2px solid #5eead4;
+  outline: 2px solid var(--daw-teal);
   outline-offset: 1px;
 }
 
@@ -72,34 +98,38 @@ code {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 0.35rem;
   padding: 0.48rem 0.9rem;
-  border: 1px solid #303749;
+  border: 1px solid var(--daw-border-strong);
   border-radius: 6px;
-  background: #1d2332;
-  color: #f2f4f8;
+  background: var(--daw-panel-alt);
+  color: var(--daw-text);
   font-size: 0.875rem;
   font-weight: 500;
   cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
 }
 
 .btn:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: not-allowed;
 }
 
 .btn.primary {
-  border-color: #2dd4bf;
-  background: #14b8a6;
-  color: #071312;
+  border-color: var(--daw-teal);
+  background: var(--daw-teal-dim);
+  color: #061312;
   font-weight: 600;
 }
 
 .btn.primary:hover:not(:disabled) {
-  background: #2dd4bf;
+  background: var(--daw-teal);
 }
 
 .btn.secondary:hover:not(:disabled) {
-  background: #252d40;
+  background: #272f40;
 }
 
 .btn.ghost {
@@ -107,7 +137,7 @@ code {
 }
 
 .btn.ghost:hover:not(:disabled) {
-  background: #1d2332;
+  background: var(--daw-panel-alt);
 }
 
 .btn.danger {

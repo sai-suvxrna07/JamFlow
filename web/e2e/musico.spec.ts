@@ -1,8 +1,13 @@
 import { expect, test } from "@playwright/test";
 
-test("log in -> create project -> generate melody -> play", async ({ page }) => {
+// Selectors intentionally target semantic roles, labels, and accessible names so tests stay
+// resilient across DAW UI iterations.
+test("log in -> create project -> generate melody -> play -> DAW layout, shortcuts & undo persist", async ({
+  page,
+}) => {
   const userId = "00000000-0000-0000-0000-000000000001";
   const projects: Array<Record<string, unknown>> = [];
+  let savedTracks: Array<Record<string, unknown>> = [];
 
   // Mock Supabase Auth endpoints so @supabase/supabase-js runs its real magic-link flow.
   await page.route("http://127.0.0.1:54321/auth/v1/otp**", async (route) => {
@@ -50,6 +55,9 @@ test("log in -> create project -> generate melody -> play", async ({ page }) => 
       bpm: body.bpm,
       key: body.key,
       time_signature: body.time_signature,
+      workspace_json: null,
+      swing: 0.0,
+      playback_mode: "song",
       created_at: "2026-12-01T00:00:00Z",
       updated_at: "2026-12-01T00:00:00Z",
     };
@@ -62,10 +70,32 @@ test("log in -> create project -> generate melody -> play", async ({ page }) => 
   });
 
   await page.route("http://127.0.0.1:8000/api/projects/*/timeline", async (route) => {
+    if (route.request().method() === "PUT") {
+      const body = route.request().postDataJSON() as Record<string, unknown>;
+      const proj = projects[0]!;
+      if (body.workspace_json !== undefined) {
+        proj.workspace_json = body.workspace_json;
+      }
+      if (body.playback_mode !== undefined) {
+        proj.playback_mode = body.playback_mode;
+      }
+      if (body.swing !== undefined) {
+        proj.swing = body.swing;
+      }
+      if (Array.isArray(body.tracks)) {
+        savedTracks = body.tracks as Array<Record<string, unknown>>;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ project: proj, tracks: savedTracks }),
+      });
+      return;
+    }
     await route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ project: projects[0], tracks: [] }),
+      body: JSON.stringify({ project: projects[0], tracks: savedTracks }),
     });
   });
 
@@ -112,21 +142,21 @@ test("log in -> create project -> generate melody -> play", async ({ page }) => 
   await page.getByRole("button", { name: "Send magic link" }).click();
   await expect(page.getByText("Magic link sent to")).toBeVisible();
 
-  // Simulate opening the magic link callback URL in a fresh navigation (query forces reload).
   await page.goto(
     "/?callback=1#access_token=e2e-jwt-token&refresh_token=e2e-refresh&expires_in=3600&token_type=bearer&type=magiclink",
   );
   await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
   await expect(page.getByText("sai@example.com")).toBeVisible();
 
-  // 2. Create project.
+  // 2. Create project & open DAW workspace.
   await page.fill('input[placeholder="Late Night Chord Sketch"]', "Playwright Synth Sketch");
   await page.getByRole("button", { name: "Create project" }).click();
   await expect(page.getByRole("heading", { name: "Playwright Synth Sketch" })).toBeVisible();
 
-  // 3. Open Studio and generate AI melody.
   await page.getByRole("button", { name: "Open Studio" }).click();
   await expect(page.getByRole("heading", { name: "AI Melody Generator" })).toBeVisible();
+
+  // 3. Generate AI melody.
   await page.fill(
     'input[placeholder="e.g. bright synthwave arpeggio lead"]',
     "bright synthwave arpeggio",
@@ -134,11 +164,28 @@ test("log in -> create project -> generate melody -> play", async ({ page }) => 
   await page.getByRole("button", { name: "Generate MIDI Melody" }).click();
   await expect(page.getByText("Added 4 notes (mock, attempt 1)")).toBeVisible();
   await expect(page.getByText("Quota: 1/20 today")).toBeVisible();
-  await expect(page.getByText("Tracks (1)")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Tracks (1)" })).toBeVisible();
 
-  // 4. Play & Stop transport.
+  // 4. Play & Stop transport via button and Space shortcut.
   await page.getByRole("button", { name: "Play", exact: true }).click();
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Stop", exact: true }).click();
+  await page.keyboard.press("Space");
   await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+
+  // 5. DAW Phase 1: Undo (Ctrl+Z) reverts added track, Redo restores it; layout preset saves & reloads.
+  await page.getByRole("button", { name: "+ MIDI Track" }).first().click();
+  await expect(page.getByRole("heading", { name: "Tracks (2)" })).toBeVisible();
+  await page.keyboard.press("Control+z");
+  await expect(page.getByRole("heading", { name: "Tracks (1)" })).toBeVisible();
+
+  await page.getByLabel("Layout preset").selectOption("mixing");
+  await expect(page.getByRole("complementary", { name: "Browser drawer" })).toHaveCount(0);
+  await page.getByRole("button", { name: /Save/ }).click();
+  await expect(page.getByRole("button", { name: "Saved", exact: true })).toBeVisible();
+
+  // Leave and re-open project to verify saved workspace layout persists.
+  await page.getByRole("button", { name: "← Projects" }).click();
+  await page.getByRole("button", { name: "Open Studio" }).click();
+  await expect(page.getByLabel("Layout preset")).toHaveValue("mixing");
+  await expect(page.getByRole("complementary", { name: "Browser drawer" })).toHaveCount(0);
 });

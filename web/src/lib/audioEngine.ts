@@ -118,6 +118,8 @@ export class TimelineAudioEngine {
   private synths = new Map<string, import("tone").PolySynth>();
   private parts: import("tone").Part[] = [];
   private players: import("tone").Player[] = [];
+  private metronomeSynth: import("tone").Synth | null = null;
+  private metronomeLoop: import("tone").Loop | null = null;
 
   private ensureMasterBus(Tone: ToneModule): import("tone").Gain {
     if (!this.masterBus) {
@@ -148,6 +150,8 @@ export class TimelineAudioEngine {
       loopStartBeat?: number;
       loopEndBeat?: number;
       audioUrlMap?: Record<string, string>;
+      metronomeEnabled?: boolean;
+      beatsPerBar?: number;
     } = {},
   ): Promise<void> {
     const Tone = await import("tone");
@@ -225,18 +229,42 @@ export class TimelineAudioEngine {
     }
 
     await Promise.all(loadPromises);
+
+    if (options.metronomeEnabled) {
+      const beatsPerBar = Math.max(1, options.beatsPerBar ?? 4);
+      let beatCount = 0;
+      const clickSynth = new Tone.Synth({
+        oscillator: { type: "sine" },
+        envelope: { attack: 0.002, decay: 0.04, sustain: 0, release: 0.02 },
+        volume: -12,
+      }).connect(this.ensureMasterBus(Tone));
+      this.metronomeSynth = clickSynth;
+      this.metronomeLoop = new Tone.Loop((time) => {
+        const isDownbeat = beatCount % beatsPerBar === 0;
+        clickSynth.triggerAttackRelease(isDownbeat ? "C6" : "G5", "32n", time, 0.7);
+        beatCount += 1;
+      }, "4n").start(0);
+    }
+
     transport.start("+0.05");
   }
 
   async previewNote(pitch: number): Promise<void> {
-    const Tone = await import("tone");
-    await Tone.start();
-    const synth = new Tone.Synth({
-      oscillator: { type: "triangle" },
-      volume: -10,
-    }).toDestination();
-    synth.triggerAttackRelease(midiPitchToNoteName(pitch), "8n");
-    window.setTimeout(() => synth.dispose(), 500);
+    if (typeof window === "undefined") {
+      return;
+    }
+    try {
+      const Tone = await import("tone");
+      await Tone.start();
+      const synth = new Tone.Synth({
+        oscillator: { type: "triangle" },
+        volume: -10,
+      }).toDestination();
+      synth.triggerAttackRelease(midiPitchToNoteName(pitch), "8n");
+      window.setTimeout(() => synth.dispose(), 500);
+    } catch {
+      // Ignore preview failures when Web Audio is unavailable.
+    }
   }
 
   updateMix(tracks: Track[]): void {
@@ -281,6 +309,10 @@ export class TimelineAudioEngine {
     for (const gain of this.gains.values()) {
       gain.dispose();
     }
+    this.metronomeLoop?.dispose();
+    this.metronomeLoop = null;
+    this.metronomeSynth?.dispose();
+    this.metronomeSynth = null;
     this.parts = [];
     this.players = [];
     this.synths.clear();

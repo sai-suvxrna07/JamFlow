@@ -39,6 +39,9 @@ class ProjectUpdate(BaseModel):
     bpm: int | None = Field(default=None, ge=20, le=300)
     key: str | None = Field(default=None, min_length=1, max_length=32)
     time_signature: str | None = Field(default=None, pattern=r"^\d{1,2}/\d{1,2}$")
+    workspace_json: dict[str, object] | None = None
+    swing: float | None = Field(default=None, ge=0.0, le=1.0)
+    playback_mode: Literal["pat", "song"] | None = None
 
     @field_validator("title", "key")
     @classmethod
@@ -60,6 +63,9 @@ class ProjectRead(BaseModel):
     bpm: int
     key: str
     time_signature: str
+    workspace_json: dict[str, object] | None = None
+    swing: float = 0.0
+    playback_mode: Literal["pat", "song"] = "song"
     created_at: datetime
     updated_at: datetime
 
@@ -150,6 +156,9 @@ class TimelineSaveRequest(BaseModel):
     bpm: int | None = Field(default=None, ge=20, le=300)
     key: str | None = Field(default=None, min_length=1, max_length=32)
     time_signature: str | None = Field(default=None, pattern=r"^\d{1,2}/\d{1,2}$")
+    workspace_json: dict[str, object] | None = None
+    swing: float | None = Field(default=None, ge=0.0, le=1.0)
+    playback_mode: Literal["pat", "song"] | None = None
     tracks: list[TrackWrite] = Field(default_factory=list)
 
 

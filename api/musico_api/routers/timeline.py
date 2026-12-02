@@ -69,6 +69,12 @@ def save_timeline(
         project.key = payload.key.strip()
     if payload.time_signature is not None:
         project.time_signature = payload.time_signature
+    if payload.workspace_json is not None:
+        project.workspace_json = payload.workspace_json
+    if payload.swing is not None:
+        project.swing = payload.swing
+    if payload.playback_mode is not None:
+        project.playback_mode = payload.playback_mode
     project.updated_at = now
 
     existing_tracks = {track.id: track for track in project.tracks}
