@@ -262,7 +262,7 @@ class Asset(Base):
     __tablename__ = "assets"
     __table_args__ = (
         CheckConstraint(
-            "source IN ('upload', 'generated', 'stem')",
+            "source IN ('upload', 'generated', 'stem', 'render')",
             name="ck_assets_source",
         ),
         CheckConstraint(
@@ -295,6 +295,7 @@ class Asset(Base):
         Float, nullable=False, default=0.0, server_default="0"
     )
     source: Mapped[str] = mapped_column(String(16), nullable=False)
+    metadata_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -306,7 +307,7 @@ class Job(Base):
     __tablename__ = "jobs"
     __table_args__ = (
         CheckConstraint(
-            "type IN ('stem_separation', 'text_to_audio')",
+            "type IN ('stem_separation', 'text_to_audio', 'audio_to_midi')",
             name="ck_jobs_type",
         ),
         CheckConstraint(
@@ -711,3 +712,48 @@ class MixerInsert(Base):
     )
 
     project: Mapped[Project] = relationship(back_populates="mixer_inserts")
+
+
+class AiGeneration(Base):
+    __tablename__ = "ai_generations"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('melody', 'chords', 'beat', 'fill')",
+            name="ck_ai_generations_kind",
+        ),
+        CheckConstraint("attempts >= 1", name="ck_ai_generations_attempts"),
+        CheckConstraint("latency_ms >= 0", name="ck_ai_generations_latency"),
+        CheckConstraint("cost_estimate >= 0.0", name="ck_ai_generations_cost"),
+        Index("ix_ai_generations_owner_created", "owner_id", "created_at"),
+        Index("ix_ai_generations_kind_created", "kind", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    owner_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    prompt: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="''")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    valid: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    cost_estimate: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.0, server_default="0.0"
+    )
+    metadata_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )

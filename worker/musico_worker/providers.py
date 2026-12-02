@@ -50,6 +50,27 @@ class TextToAudioResult:
     cost_estimate: float
 
 
+@dataclass(frozen=True)
+class AudioToMidiResult:
+    notes: list[dict[str, float | int]]
+    estimated_key: str
+    bpm: int
+    provider: str
+    cost_estimate: float
+
+
+class AudioToMidiProvider(Protocol):
+    name: str
+
+    def transcribe(
+        self,
+        *,
+        source_audio: bytes,
+        duration_s: float,
+        bpm: int,
+    ) -> AudioToMidiResult: ...
+
+
 class StemSeparationProvider(Protocol):
     name: str
 
@@ -172,6 +193,99 @@ def select_stem_provider(
             )
         return ReplicateDemucsProvider(settings)
     return MockDemucsProvider()
+
+
+class MockBasicPitchProvider:
+    """Deterministic zero-cost audio-to-MIDI extractor for tests & local dev."""
+
+    name = "mock-basic-pitch"
+
+    def transcribe(
+        self,
+        *,
+        source_audio: bytes,
+        duration_s: float,
+        bpm: int,
+    ) -> AudioToMidiResult:
+        if not source_audio:
+            raise ValueError("Source audio payload is empty.")
+        beats = max(4, min(16, int(round((duration_s if duration_s > 0 else 4.0) * (bpm / 60.0)))))
+        # Deterministic C major triad arpeggio derived from payload checksum
+        base_pitches = (60, 64, 67, 72, 69, 65, 67, 71)
+        offset = source_audio[0] % 3
+        notes = [
+            {
+                "pitch": base_pitches[(i + offset) % len(base_pitches)],
+                "start": float(i),
+                "duration": 0.75,
+                "velocity": 0.82,
+            }
+            for i in range(beats)
+        ]
+        return AudioToMidiResult(
+            notes=notes,
+            estimated_key="C major",
+            bpm=bpm,
+            provider=self.name,
+            cost_estimate=0.0,
+        )
+
+
+class BasicPitchCpuProvider:
+    """Optional Spotify Basic Pitch (Apache-2.0) CPU provider gated by AUDIO_TO_MIDI_PROVIDER."""
+
+    name = "basic-pitch-cpu"
+
+    def transcribe(
+        self,
+        *,
+        source_audio: bytes,
+        duration_s: float,
+        bpm: int,
+    ) -> AudioToMidiResult:
+        del duration_s
+        if not source_audio:
+            raise ValueError("Source audio payload is empty.")
+        try:
+            import tempfile
+
+            from basic_pitch.inference import predict
+        except ImportError as exc:
+            raise RuntimeError(
+                "AUDIO_TO_MIDI_PROVIDER=basic_pitch requires the optional 'basic-pitch' "
+                "package (Apache-2.0) installed in the worker environment."
+            ) from exc
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
+            tmp.write(source_audio)
+            tmp.flush()
+            _, _, note_events = predict(tmp.name)
+
+        sec_per_beat = 60.0 / max(20, bpm)
+        notes: list[dict[str, float | int]] = []
+        for start_s, end_s, pitch, amp, *_ in note_events[:256]:
+            dur_beats = max(0.125, (float(end_s) - float(start_s)) / sec_per_beat)
+            notes.append(
+                {
+                    "pitch": max(24, min(108, int(round(pitch)))),
+                    "start": round(max(0.0, float(start_s) / sec_per_beat), 4),
+                    "duration": round(min(16.0, dur_beats), 4),
+                    "velocity": round(max(0.1, min(1.0, float(amp))), 3),
+                }
+            )
+        return AudioToMidiResult(
+            notes=notes,
+            estimated_key="C major",
+            bpm=bpm,
+            provider=self.name,
+            cost_estimate=0.0,
+        )
+
+
+def select_audio_to_midi_provider(settings: WorkerSettings) -> AudioToMidiProvider:
+    if settings.audio_to_midi_provider.strip().lower() == "basic_pitch":
+        return BasicPitchCpuProvider()
+    return MockBasicPitchProvider()
 
 
 class WorkerStorage:
