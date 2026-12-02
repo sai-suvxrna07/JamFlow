@@ -3,13 +3,16 @@ import { onMounted, onUnmounted, watch } from "vue";
 
 import AuthPanel from "./components/AuthPanel.vue";
 import ProjectsPanel from "./components/ProjectsPanel.vue";
+import StudioTimeline from "./components/StudioTimeline.vue";
 import { useAuthStore } from "./stores/auth";
 import { useHealthStore } from "./stores/health";
 import { useProjectsStore } from "./stores/projects";
+import { useTimelineStore } from "./stores/timeline";
 
 const health = useHealthStore();
 const auth = useAuthStore();
 const projects = useProjectsStore();
+const timeline = useTimelineStore();
 
 watch(
   () => auth.isAuthenticated,
@@ -17,10 +20,19 @@ watch(
     if (signedIn) {
       void projects.fetchProjects();
     } else {
+      timeline.closeStudio();
       projects.reset();
     }
   },
 );
+
+async function handleOpenProject(projectId: string): Promise<void> {
+  await timeline.loadTimeline(projectId);
+}
+
+async function handleBackToProjects(): Promise<void> {
+  await projects.fetchProjects();
+}
 
 onMounted(() => {
   void health.checkHealth();
@@ -28,6 +40,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  timeline.closeStudio();
   auth.dispose();
 });
 </script>
@@ -50,7 +63,11 @@ onUnmounted(() => {
 
     <main>
       <p v-if="!auth.initialized" class="muted">Checking session…</p>
-      <ProjectsPanel v-else-if="auth.isAuthenticated" />
+      <StudioTimeline
+        v-else-if="auth.isAuthenticated && timeline.project"
+        @back="handleBackToProjects"
+      />
+      <ProjectsPanel v-else-if="auth.isAuthenticated" @open-project="handleOpenProject" />
       <AuthPanel v-else />
     </main>
   </div>
@@ -58,7 +75,7 @@ onUnmounted(() => {
 
 <style scoped>
 .shell {
-  max-width: 900px;
+  max-width: 1080px;
   margin: 0 auto;
   padding: 2rem 1.5rem 4rem;
 }

@@ -78,7 +78,9 @@ def jwt_factory():
 def db_engine(test_database_url: str) -> Generator[Engine, None, None]:
     engine = create_engine(test_database_url, pool_pre_ping=True)
     with engine.begin() as conn:
-        conn.execute(text("DROP TABLE IF EXISTS projects, profiles, alembic_version CASCADE"))
+        conn.execute(
+            text("DROP TABLE IF EXISTS clips, tracks, projects, profiles, alembic_version CASCADE")
+        )
     command.upgrade(build_alembic_config(test_database_url), "head")
     yield engine
     reset_engine()
@@ -88,10 +90,14 @@ def db_engine(test_database_url: str) -> Generator[Engine, None, None]:
 @pytest.fixture
 def clean_db(db_engine: Engine) -> Generator[Engine, None, None]:
     with db_engine.begin() as conn:
-        conn.execute(text("TRUNCATE TABLE projects, profiles RESTART IDENTITY CASCADE"))
+        conn.execute(
+            text("TRUNCATE TABLE clips, tracks, projects, profiles RESTART IDENTITY CASCADE")
+        )
     yield db_engine
     with db_engine.begin() as conn:
-        conn.execute(text("TRUNCATE TABLE projects, profiles RESTART IDENTITY CASCADE"))
+        conn.execute(
+            text("TRUNCATE TABLE clips, tracks, projects, profiles RESTART IDENTITY CASCADE")
+        )
 
 
 @pytest.fixture

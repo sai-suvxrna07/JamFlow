@@ -27,6 +27,10 @@ const TIME_SIGNATURES = ["4/4", "3/4", "6/8", "5/4", "7/8"];
 
 const store = useProjectsStore();
 
+const emit = defineEmits<{
+  (e: "open-project", projectId: string): void;
+}>();
+
 const newProject = reactive({
   title: "",
   bpm: 120,
@@ -201,6 +205,9 @@ async function handleDelete(projectId: string): Promise<void> {
               </p>
             </div>
             <div class="item-actions">
+              <button type="button" class="btn primary" @click="emit('open-project', project.id)">
+                Open Studio
+              </button>
               <button type="button" class="btn secondary" @click="startEdit(project)">Edit</button>
               <button
                 type="button"

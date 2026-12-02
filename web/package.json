@@ -15,8 +15,11 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.120.0",
+    "@tonejs/midi": "^2.0.28",
     "pinia": "^3.0.1",
-    "vue": "^3.5.13"
+    "tone": "^15.1.22",
+    "vue": "^3.5.13",
+    "wavesurfer.js": "^8.1.1"
   },
   "devDependencies": {
     "@eslint/js": "^9.20.0",

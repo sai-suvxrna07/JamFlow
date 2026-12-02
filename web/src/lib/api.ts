@@ -23,6 +23,68 @@ export interface ProjectUpdateInput {
   time_signature?: string;
 }
 
+export interface MidiNote {
+  pitch: number;
+  start: number;
+  duration: number;
+  velocity: number;
+}
+
+export interface Clip {
+  id: string;
+  track_id: string;
+  name: string;
+  start_beat: number;
+  length_beats: number;
+  midi_json: MidiNote[] | null;
+  storage_path: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface Track {
+  id: string;
+  project_id: string;
+  kind: "midi" | "audio";
+  name: string;
+  gain: number;
+  muted: boolean;
+  solo: boolean;
+  order: number;
+  clips: Clip[];
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface TimelineResponse {
+  project: Project;
+  tracks: Track[];
+}
+
+export interface TimelineSaveInput {
+  title?: string;
+  bpm?: number;
+  key?: string;
+  time_signature?: string;
+  tracks: Array<{
+    id?: string;
+    kind: "midi" | "audio";
+    name: string;
+    gain: number;
+    muted: boolean;
+    solo: boolean;
+    order: number;
+    clips: Array<{
+      id?: string;
+      name: string;
+      start_beat: number;
+      length_beats: number;
+      midi_json: MidiNote[] | null;
+      storage_path: string | null;
+    }>;
+  }>;
+}
+
 export class ApiError extends Error {
   readonly status: number;
 
@@ -39,14 +101,14 @@ export function getApiBaseUrl(): string {
   return (import.meta.env.VITE_API_URL || DEFAULT_API_URL).replace(/\/+$/, "");
 }
 
-async function apiRequest<T>(
+export async function apiRequest<T>(
   path: string,
   accessToken: string,
   options: RequestInit = {},
 ): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set("Authorization", `Bearer ${accessToken}`);
-  if (options.body && !headers.has("Content-Type")) {
+  if (options.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
 
@@ -100,4 +162,26 @@ export function deleteProject(accessToken: string, projectId: string): Promise<v
   return apiRequest<void>(`/api/projects/${encodeURIComponent(projectId)}`, accessToken, {
     method: "DELETE",
   });
+}
+
+export function getTimeline(accessToken: string, projectId: string): Promise<TimelineResponse> {
+  return apiRequest<TimelineResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/timeline`,
+    accessToken,
+  );
+}
+
+export function saveTimeline(
+  accessToken: string,
+  projectId: string,
+  payload: TimelineSaveInput,
+): Promise<TimelineResponse> {
+  return apiRequest<TimelineResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/timeline`,
+    accessToken,
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    },
+  );
 }
