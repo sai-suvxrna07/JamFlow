@@ -466,12 +466,38 @@ export interface MixerInsert {
   updated_at?: string;
 }
 
+export type AutomationTargetType = "mixer_insert" | "fx_slot" | "channel" | "master";
+export type AutomationCurveType = "linear" | "smooth" | "hold";
+
+export interface AutomationPoint {
+  beat: number;
+  value: number;
+  curve: AutomationCurveType;
+  tension?: number;
+}
+
+export interface AutomationClip {
+  id: string;
+  project_id: string;
+  name: string;
+  target_type: AutomationTargetType;
+  target_id: string;
+  param_path: string;
+  min_val: number;
+  max_val: number;
+  color: string;
+  points_json: AutomationPoint[];
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface DawProjectResponse {
   project: Project;
   channels: Channel[];
   patterns: Pattern[];
   playlist_lanes: PlaylistLane[];
   mixer_inserts: MixerInsert[];
+  automation_clips?: AutomationClip[];
 }
 
 export interface DawSaveInput {
@@ -540,6 +566,17 @@ export interface DawSaveInput {
     solo: boolean;
     effects_json: MixerEffectSlot[];
     sends_json: MixerSendRoute[];
+  }>;
+  automation_clips?: Array<{
+    id?: string;
+    name: string;
+    target_type: AutomationTargetType;
+    target_id: string;
+    param_path: string;
+    min_val: number;
+    max_val: number;
+    color: string;
+    points_json: AutomationPoint[];
   }>;
 }
 
