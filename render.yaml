@@ -1,6 +1,8 @@
-# Render Blueprint for Musico API + Postgres-polling worker (free tier).
+# Render Blueprint for Musico API + Postgres-polling job worker (free tier).
 # Deploy from https://dashboard.render.com/select-repo -> select JamFlow -> Render reads this file.
 # Set all `sync: false` secrets in the Render Dashboard after importing; never commit secrets.
+# Free plans reject background workers, so musico-worker is a second web service.
+# It binds 0.0.0.0:$PORT, serves GET /healthz, and keeps the SKIP LOCKED poll loop running.
 
 services:
   - type: web
@@ -50,14 +52,15 @@ services:
       - key: GEMINI_API_KEY
         sync: false
 
-  - type: worker
+  - type: web
     name: musico-worker
     runtime: python
     plan: free
     branch: main
     rootDir: worker
     buildCommand: pip install --upgrade pip && pip install .
-    startCommand: python -m musico_worker.main
+    startCommand: python -m musico_worker.main --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.7"

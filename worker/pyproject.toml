@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "musico-worker"
 version = "0.1.0"
-description = "Musico Postgres-polling background worker"
+description = "Musico Postgres-polling job worker with a /healthz endpoint for Render web services"
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.9,<3.0",

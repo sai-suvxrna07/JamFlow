@@ -55,7 +55,7 @@ dev-api: ## Run only the FastAPI dev server
 dev-web: ## Run only the Vite dev server
 	npm --prefix web run dev -- --port "$(WEB_PORT)"
 
-dev-worker: ## Run the Postgres-polling worker loop
+dev-worker: ## Run the job worker (SKIP LOCKED poll + /healthz on $PORT or :10000)
 	"$(VENV)/bin/python" -m musico_worker
 
 migrate: ## Apply Alembic migrations to head (uses DATABASE_URL from env or .env)
