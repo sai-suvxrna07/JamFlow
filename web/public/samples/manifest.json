@@ -1,0 +1,97 @@
+{
+  "pack": "Musico Core Starter Kit",
+  "license": "CC0-1.0",
+  "licenseFile": "/samples/LICENSE.txt",
+  "samples": [
+    {
+      "id": "kick-punch",
+      "name": "Kick Punch",
+      "category": "drums",
+      "url": "/samples/kick-punch.wav",
+      "rootNote": 60,
+      "durationMs": 320,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "kick-808",
+      "name": "Kick 808",
+      "category": "drums",
+      "url": "/samples/kick-808.wav",
+      "rootNote": 60,
+      "durationMs": 650,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "snare-crisp",
+      "name": "Snare Crisp",
+      "category": "drums",
+      "url": "/samples/snare-crisp.wav",
+      "rootNote": 60,
+      "durationMs": 240,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "clap-tight",
+      "name": "Clap Tight",
+      "category": "drums",
+      "url": "/samples/clap-tight.wav",
+      "rootNote": 60,
+      "durationMs": 220,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "hat-closed",
+      "name": "Closed Hat",
+      "category": "drums",
+      "url": "/samples/hat-closed.wav",
+      "rootNote": 60,
+      "durationMs": 90,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "hat-open",
+      "name": "Open Hat",
+      "category": "drums",
+      "url": "/samples/hat-open.wav",
+      "rootNote": 60,
+      "durationMs": 380,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "perc-rim",
+      "name": "Rim Perc",
+      "category": "drums",
+      "url": "/samples/perc-rim.wav",
+      "rootNote": 60,
+      "durationMs": 140,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "tom-low",
+      "name": "Low Tom",
+      "category": "drums",
+      "url": "/samples/tom-low.wav",
+      "rootNote": 60,
+      "durationMs": 340,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "bass-808-c2",
+      "name": "Sub 808 (C2)",
+      "category": "bass",
+      "url": "/samples/bass-808-c2.wav",
+      "rootNote": 36,
+      "durationMs": 850,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pluck-c4",
+      "name": "Warm Pluck (C4)",
+      "category": "melodic",
+      "url": "/samples/pluck-c4.wav",
+      "rootNote": 60,
+      "durationMs": 550,
+      "license": "CC0-1.0"
+    }
+  ]
+}

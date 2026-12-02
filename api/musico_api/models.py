@@ -96,6 +96,16 @@ class Project(Base):
         cascade="all, delete-orphan",
         order_by="Track.order",
     )
+    channels: Mapped[list["Channel"]] = relationship(
+        back_populates="project",
+        cascade="all, delete-orphan",
+        order_by="Channel.order",
+    )
+    patterns: Mapped[list["Pattern"]] = relationship(
+        back_populates="project",
+        cascade="all, delete-orphan",
+        order_by="Pattern.order",
+    )
 
 
 class Track(Base):
@@ -329,3 +339,174 @@ class Job(Base):
     )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Channel(Base):
+    __tablename__ = "channels"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('synth', 'fm_synth', 'drum_kit', 'sampler')",
+            name="ck_channels_kind",
+        ),
+        CheckConstraint("volume >= 0.0 AND volume <= 2.0", name="ck_channels_volume_range"),
+        CheckConstraint("pan >= -1.0 AND pan <= 1.0", name="ck_channels_pan_range"),
+        CheckConstraint(
+            "mixer_insert_index >= 0 AND mixer_insert_index <= 32",
+            name="ck_channels_mixer_insert_range",
+        ),
+        Index("ix_channels_project_order", "project_id", "order"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    color: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="#38bdf8",
+        server_default=text("'#38bdf8'"),
+    )
+    instrument_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
+    asset_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("assets.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    volume: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=0.85,
+        server_default=text("0.85"),
+    )
+    pan: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=0.0,
+        server_default=text("0.0"),
+    )
+    muted: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    solo: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    mixer_insert_index: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    order: Mapped[int] = mapped_column(
+        "order",
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    project: Mapped[Project] = relationship(back_populates="channels")
+
+
+class Pattern(Base):
+    __tablename__ = "patterns"
+    __table_args__ = (
+        CheckConstraint("length_beats > 0.0", name="ck_patterns_length_positive"),
+        CheckConstraint("step_count IN (16, 32, 64)", name="ck_patterns_step_count"),
+        CheckConstraint("swing >= 0.0 AND swing <= 1.0", name="ck_patterns_swing_range"),
+        Index("ix_patterns_project_order", "project_id", "order"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    color: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="#2dd4bf",
+        server_default=text("'#2dd4bf'"),
+    )
+    length_beats: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=4.0,
+        server_default=text("4.0"),
+    )
+    step_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=16,
+        server_default=text("16"),
+    )
+    swing: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=0.0,
+        server_default=text("0.0"),
+    )
+    channel_data: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
+    order: Mapped[int] = mapped_column(
+        "order",
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    project: Mapped[Project] = relationship(back_populates="patterns")

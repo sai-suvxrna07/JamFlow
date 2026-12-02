@@ -1,0 +1,14 @@
+Musico Core Starter Sample Pack — CC0 1.0 Universal (Public Domain Dedication)
+
+All audio files in this directory (`web/public/samples/*.wav`) were synthesized
+programmatically from scratch by `scripts/generate_starter_samples.py` using
+mathematical waveform and filtered noise generators (no third-party recordings
+or copyrighted sample libraries were used).
+
+To the extent possible under law, the Musico authors have waived all copyright
+and related or neighboring rights to these audio samples under the Creative
+Commons CC0 1.0 Universal Public Domain Dedication:
+https://creativecommons.org/publicdomain/zero/1.0/
+
+You can copy, modify, distribute, and perform these samples, even for commercial
+purposes, all without asking permission.

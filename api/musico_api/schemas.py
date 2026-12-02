@@ -279,3 +279,123 @@ class JobRead(BaseModel):
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+
+
+ChannelKind = Literal["synth", "fm_synth", "drum_kit", "sampler"]
+
+
+class PatternStep(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    active: bool = False
+    velocity: float = Field(default=0.85, ge=0.0, le=1.0)
+    pitch_offset: int = Field(default=0, ge=-24, le=24)
+
+
+class PatternChannelData(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    steps: list[PatternStep] = Field(default_factory=list)
+    notes: list[MidiNote] = Field(default_factory=list)
+
+
+class ChannelWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID | None = None
+    name: str = Field(min_length=1, max_length=120)
+    kind: ChannelKind = "sampler"
+    color: str = Field(default="#38bdf8", min_length=4, max_length=16)
+    instrument_json: dict[str, object] = Field(default_factory=dict)
+    asset_id: uuid.UUID | None = None
+    volume: float = Field(default=0.85, ge=0.0, le=2.0)
+    pan: float = Field(default=0.0, ge=-1.0, le=1.0)
+    muted: bool = False
+    solo: bool = False
+    mixer_insert_index: int = Field(default=0, ge=0, le=32)
+    order: int = Field(default=0, ge=0)
+
+    @field_validator("name")
+    @classmethod
+    def strip_channel_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Channel name must not be blank.")
+        return cleaned
+
+
+class ChannelRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    project_id: uuid.UUID
+    name: str
+    kind: ChannelKind
+    color: str
+    instrument_json: dict[str, object]
+    asset_id: uuid.UUID | None
+    volume: float
+    pan: float
+    muted: bool
+    solo: bool
+    mixer_insert_index: int
+    order: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class PatternWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID | None = None
+    name: str = Field(min_length=1, max_length=120)
+    color: str = Field(default="#2dd4bf", min_length=4, max_length=16)
+    length_beats: float = Field(default=4.0, gt=0.0, le=64.0)
+    step_count: Literal[16, 32, 64] = 16
+    swing: float = Field(default=0.0, ge=0.0, le=1.0)
+    channel_data: dict[str, PatternChannelData] = Field(default_factory=dict)
+    order: int = Field(default=0, ge=0)
+
+    @field_validator("name")
+    @classmethod
+    def strip_pattern_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Pattern name must not be blank.")
+        return cleaned
+
+
+class PatternRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    project_id: uuid.UUID
+    name: str
+    color: str
+    length_beats: float
+    step_count: Literal[16, 32, 64]
+    swing: float
+    channel_data: dict[str, PatternChannelData]
+    order: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class DawSaveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    bpm: int | None = Field(default=None, ge=20, le=300)
+    key: str | None = Field(default=None, min_length=1, max_length=32)
+    time_signature: str | None = Field(default=None, pattern=r"^\d{1,2}/\d{1,2}$")
+    workspace_json: dict[str, object] | None = None
+    swing: float | None = Field(default=None, ge=0.0, le=1.0)
+    playback_mode: Literal["pat", "song"] | None = None
+    channels: list[ChannelWrite] = Field(default_factory=list)
+    patterns: list[PatternWrite] = Field(default_factory=list)
+
+
+class DawProjectRead(BaseModel):
+    project: ProjectRead
+    channels: list[ChannelRead]
+    patterns: list[PatternRead]
