@@ -6,6 +6,7 @@ import {
   saveTimeline as apiSaveTimeline,
   type Clip,
   type MidiNote,
+  type PlaybackMode,
   type Project,
   type StemOutputItem,
   type Track,
@@ -13,6 +14,14 @@ import {
 import { TimelineAudioEngine } from "../lib/audioEngine";
 import { downloadProjectMidi } from "../lib/midiExport";
 import { useAuthStore } from "./auth";
+import { useHistoryStore } from "./history";
+import { useWorkspaceStore } from "./workspace";
+
+interface TimelineHistorySnapshot {
+  tracks: Track[];
+  selectedClipId: string | null;
+  bpm: number;
+}
 
 function createLocalId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -42,9 +51,16 @@ export const useTimelineStore = defineStore("timeline", () => {
   const loopEnabled = ref(true);
   const loopEndBeat = ref(16);
   const playheadBeat = ref(0);
+  const metronomeEnabled = ref(false);
+  const playbackMode = ref<PlaybackMode>("song");
+  const swing = ref(0);
 
   const engine = new TimelineAudioEngine();
   let playheadTimer: number | null = null;
+  let tapTimestamps: number[] = [];
+
+  const history = useHistoryStore();
+  const workspace = useWorkspaceStore();
 
   const selectedClipContext = computed<{ track: Track; clip: Clip } | null>(() => {
     if (!selectedClipId.value) return null;
@@ -56,6 +72,49 @@ export const useTimelineStore = defineStore("timeline", () => {
     }
     return null;
   });
+
+  const beatsPerBar = computed(() => {
+    const raw = project.value?.time_signature ?? "4/4";
+    const numerator = Number.parseInt(raw.split("/")[0] ?? "4", 10);
+    return Number.isFinite(numerator) && numerator > 0 ? numerator : 4;
+  });
+
+  function captureSnapshot(): TimelineHistorySnapshot {
+    return {
+      tracks: tracks.value,
+      selectedClipId: selectedClipId.value,
+      bpm: project.value?.bpm ?? 120,
+    };
+  }
+
+  function recordHistory(label: string): void {
+    history.push(label, captureSnapshot());
+  }
+
+  function applyHistorySnapshot(snap: TimelineHistorySnapshot): void {
+    tracks.value = snap.tracks;
+    selectedClipId.value = snap.selectedClipId;
+    if (project.value) {
+      project.value.bpm = snap.bpm;
+      engine.setBpm(snap.bpm);
+    }
+    engine.updateMix(tracks.value);
+    dirty.value = true;
+  }
+
+  function undo(): boolean {
+    const prev = history.undo<TimelineHistorySnapshot>(captureSnapshot());
+    if (!prev) return false;
+    applyHistorySnapshot(prev);
+    return true;
+  }
+
+  function redo(): boolean {
+    const next = history.redo<TimelineHistorySnapshot>(captureSnapshot());
+    if (!next) return false;
+    applyHistorySnapshot(next);
+    return true;
+  }
 
   function requireToken(): string {
     const auth = useAuthStore();
@@ -74,6 +133,13 @@ export const useTimelineStore = defineStore("timeline", () => {
       const response = await getTimeline(token, projectId);
       project.value = response.project;
       tracks.value = response.tracks;
+      playbackMode.value = response.project.playback_mode ?? "song";
+      swing.value = response.project.swing ?? 0;
+      workspace.hydrate(
+        projectId,
+        (response.project.workspace_json as Record<string, unknown> | null | undefined) ?? null,
+      );
+      history.clear();
       dirty.value = false;
       const firstClip = response.tracks[0]?.clips[0] ?? null;
       selectedClipId.value = firstClip?.id ?? null;
@@ -90,11 +156,15 @@ export const useTimelineStore = defineStore("timeline", () => {
     error.value = null;
     try {
       const token = requireToken();
+      const serializedWorkspace = workspace.serialize() as unknown as Record<string, unknown>;
       const saved = await apiSaveTimeline(token, project.value.id, {
         title: project.value.title,
         bpm: project.value.bpm,
         key: project.value.key,
         time_signature: project.value.time_signature,
+        workspace_json: serializedWorkspace,
+        swing: swing.value,
+        playback_mode: playbackMode.value,
         tracks: tracks.value.map((track, index) => ({
           id: track.id,
           kind: track.kind,
@@ -115,6 +185,7 @@ export const useTimelineStore = defineStore("timeline", () => {
       });
       project.value = saved.project;
       tracks.value = saved.tracks;
+      workspace.persistLocal();
       dirty.value = false;
       return true;
     } catch (err) {
@@ -126,6 +197,7 @@ export const useTimelineStore = defineStore("timeline", () => {
   }
 
   function addTrack(kind: "midi" | "audio", name?: string): Track {
+    recordHistory(`Add ${kind} track`);
     const projectId = project.value?.id ?? createLocalId();
     const count = tracks.value.filter((t) => t.kind === kind).length + 1;
     const trackId = createLocalId();
@@ -175,6 +247,7 @@ export const useTimelineStore = defineStore("timeline", () => {
   }
 
   function deleteTrack(trackId: string): void {
+    recordHistory("Delete track");
     const removed = tracks.value.find((t) => t.id === trackId);
     tracks.value = tracks.value
       .filter((t) => t.id !== trackId)
@@ -189,6 +262,7 @@ export const useTimelineStore = defineStore("timeline", () => {
   function addClip(trackId: string): Clip | null {
     const track = tracks.value.find((t) => t.id === trackId);
     if (!track) return null;
+    recordHistory("Add clip");
     const nextStart = track.clips.reduce(
       (maxEnd, clip) => Math.max(maxEnd, clip.start_beat + clip.length_beats),
       0,
@@ -211,6 +285,7 @@ export const useTimelineStore = defineStore("timeline", () => {
   function deleteClip(trackId: string, clipId: string): void {
     const track = tracks.value.find((t) => t.id === trackId);
     if (!track) return;
+    recordHistory("Delete clip");
     track.clips = track.clips.filter((c) => c.id !== clipId);
     if (selectedClipId.value === clipId) {
       selectedClipId.value = track.clips[0]?.id ?? null;
@@ -224,17 +299,52 @@ export const useTimelineStore = defineStore("timeline", () => {
   ): void {
     const track = tracks.value.find((t) => t.id === trackId);
     if (!track) return;
+    recordHistory("Update track");
     Object.assign(track, patch);
     dirty.value = true;
     engine.updateMix(tracks.value);
   }
 
   function updateProjectBpm(bpm: number): void {
-    if (!project.value) return;
+    if (!project.value || !Number.isFinite(bpm)) return;
     const clamped = Math.max(20, Math.min(300, Math.round(bpm)));
+    if (clamped === project.value.bpm) return;
+    recordHistory("Change BPM");
     project.value.bpm = clamped;
     dirty.value = true;
     engine.setBpm(clamped);
+  }
+
+  function tapTempo(nowMs = Date.now()): number | null {
+    const last = tapTimestamps[tapTimestamps.length - 1];
+    if (last !== undefined && nowMs - last > 2000) {
+      tapTimestamps = [];
+    }
+    tapTimestamps.push(nowMs);
+    if (tapTimestamps.length > 6) {
+      tapTimestamps.shift();
+    }
+    if (tapTimestamps.length < 2) {
+      return null;
+    }
+    let totalDelta = 0;
+    for (let i = 1; i < tapTimestamps.length; i += 1) {
+      totalDelta += tapTimestamps[i]! - tapTimestamps[i - 1]!;
+    }
+    const avgMs = totalDelta / (tapTimestamps.length - 1);
+    if (avgMs <= 0) return null;
+    const nextBpm = Math.max(20, Math.min(300, Math.round(60000 / avgMs)));
+    updateProjectBpm(nextBpm);
+    return nextBpm;
+  }
+
+  function togglePlaybackMode(): void {
+    playbackMode.value = playbackMode.value === "song" ? "pat" : "song";
+    dirty.value = true;
+  }
+
+  function toggleMetronome(): void {
+    metronomeEnabled.value = !metronomeEnabled.value;
   }
 
   function toggleMidiNote(
@@ -247,6 +357,7 @@ export const useTimelineStore = defineStore("timeline", () => {
     for (const track of tracks.value) {
       const clip = track.clips.find((c) => c.id === clipId);
       if (!clip || track.kind !== "midi") continue;
+      recordHistory("Edit MIDI note");
       const notes = [...(clip.midi_json ?? [])];
       const existingIndex = notes.findIndex(
         (n) => n.pitch === pitch && Math.abs(n.start - start) < 0.001,
@@ -272,6 +383,7 @@ export const useTimelineStore = defineStore("timeline", () => {
     for (const track of tracks.value) {
       const clip = track.clips.find((c) => c.id === clipId);
       if (!clip) continue;
+      recordHistory("Update clip");
       Object.assign(clip, patch);
       dirty.value = true;
       return;
@@ -304,6 +416,8 @@ export const useTimelineStore = defineStore("timeline", () => {
         loopStartBeat: 0,
         loopEndBeat: loopEndBeat.value,
         audioUrlMap: localAudioUrls.value,
+        metronomeEnabled: metronomeEnabled.value,
+        beatsPerBar: beatsPerBar.value,
       });
       isPlaying.value = true;
       if (typeof window !== "undefined") {
@@ -333,6 +447,7 @@ export const useTimelineStore = defineStore("timeline", () => {
     notes: MidiNote[],
     lengthBeats: number,
   ): Track {
+    recordHistory("Add AI melody track");
     const trackId = createLocalId();
     const clipId = createLocalId();
     const track: Track = {
@@ -363,6 +478,9 @@ export const useTimelineStore = defineStore("timeline", () => {
   }
 
   function addStemTracksToTimeline(stems: StemOutputItem[]): Track[] {
+    if (stems.length > 0) {
+      recordHistory("Add stem tracks");
+    }
     const bpm = project.value?.bpm ?? 120;
     const created: Track[] = [];
     for (const stem of stems) {
@@ -422,6 +540,7 @@ export const useTimelineStore = defineStore("timeline", () => {
     selectedClipId.value = null;
     dirty.value = false;
     error.value = null;
+    history.clear();
   }
 
   return {
@@ -438,6 +557,12 @@ export const useTimelineStore = defineStore("timeline", () => {
     loopEnabled,
     loopEndBeat,
     playheadBeat,
+    beatsPerBar,
+    metronomeEnabled,
+    playbackMode,
+    swing,
+    canUndo: computed(() => history.canUndo),
+    canRedo: computed(() => history.canRedo),
     loadTimeline,
     saveTimeline,
     addTrack,
@@ -446,6 +571,9 @@ export const useTimelineStore = defineStore("timeline", () => {
     deleteClip,
     updateTrackMix,
     updateProjectBpm,
+    tapTempo,
+    togglePlaybackMode,
+    toggleMetronome,
     toggleMidiNote,
     updateClipMeta,
     attachLocalAudioFile,
@@ -454,6 +582,8 @@ export const useTimelineStore = defineStore("timeline", () => {
     addGeneratedMidiTrack,
     addStemTracksToTimeline,
     exportMidi,
+    undo,
+    redo,
     closeStudio,
   };
 });
