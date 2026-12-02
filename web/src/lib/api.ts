@@ -432,11 +432,46 @@ export interface PlaylistLane {
   updated_at?: string;
 }
 
+export type MixerEffectType =
+  "eq3" | "filter" | "compressor" | "limiter" | "reverb" | "delay" | "chorus" | "distortion";
+
+export interface MixerEffectSlot {
+  id: string;
+  type: MixerEffectType;
+  enabled: boolean;
+  wet: number;
+  params: Record<string, number | string>;
+}
+
+export interface MixerSendRoute {
+  target_insert_index: number;
+  amount: number;
+  pre_fader: boolean;
+}
+
+export interface MixerInsert {
+  id: string;
+  project_id: string;
+  insert_index: number;
+  name: string;
+  color: string;
+  volume: number;
+  pan: number;
+  stereo_width: number;
+  muted: boolean;
+  solo: boolean;
+  effects_json: MixerEffectSlot[];
+  sends_json: MixerSendRoute[];
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface DawProjectResponse {
   project: Project;
   channels: Channel[];
   patterns: Pattern[];
   playlist_lanes: PlaylistLane[];
+  mixer_inserts: MixerInsert[];
 }
 
 export interface DawSaveInput {
@@ -492,6 +527,19 @@ export interface DawSaveInput {
       automation_clip_id: string | null;
       storage_path: string | null;
     }>;
+  }>;
+  mixer_inserts?: Array<{
+    id?: string;
+    insert_index: number;
+    name: string;
+    color: string;
+    volume: number;
+    pan: number;
+    stereo_width: number;
+    muted: boolean;
+    solo: boolean;
+    effects_json: MixerEffectSlot[];
+    sends_json: MixerSendRoute[];
   }>;
 }
 

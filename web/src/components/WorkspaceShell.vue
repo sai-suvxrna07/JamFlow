@@ -13,6 +13,7 @@ import {
 import AiAssistantPanel from "./AiAssistantPanel.vue";
 import BrowserPanel from "./BrowserPanel.vue";
 import ChannelRack from "./ChannelRack.vue";
+import MixerView from "./MixerView.vue";
 import PianoRoll from "./PianoRoll.vue";
 import PlaylistView from "./PlaylistView.vue";
 import StemsPanel from "./StemsPanel.vue";
@@ -243,13 +244,7 @@ onUnmounted(() => {
               <PianoRoll />
             </div>
             <ChannelRack v-else-if="workspace.maximizedPanel === 'channelRack'" />
-            <div v-else-if="workspace.maximizedPanel === 'mixer'" class="placeholder-dock">
-              <h3>Mixer Console</h3>
-              <p class="muted">
-                Quick track levels are active in Playlist. 16-insert Mixer, FX rack, Sends,
-                AudioWorklet metering, and WAV bounce arrive in DAW Phase 4.
-              </p>
-            </div>
+            <MixerView v-else-if="workspace.maximizedPanel === 'mixer'" />
           </div>
         </section>
 
@@ -327,13 +322,7 @@ onUnmounted(() => {
                   <PianoRoll />
                 </div>
                 <ChannelRack v-else-if="activeMainTop === 'channelRack'" />
-                <div v-else-if="activeMainTop === 'mixer'" class="placeholder-dock">
-                  <h3>Mixer Console</h3>
-                  <p class="muted">
-                    16 stereo inserts, reorderable FX rack, Sends, and AudioWorklet peak/RMS meters
-                    land in DAW Phase 4.
-                  </p>
-                </div>
+                <MixerView v-else-if="activeMainTop === 'mixer'" />
               </div>
             </section>
 
@@ -407,10 +396,7 @@ onUnmounted(() => {
                 </div>
                 <PlaylistView v-else-if="activeRightTop === 'playlist'" />
                 <ChannelRack v-else-if="activeRightTop === 'channelRack'" />
-                <div v-else-if="activeRightTop === 'mixer'" class="placeholder-dock">
-                  <h3>Mixer Console</h3>
-                  <p class="muted">Full 16-insert Mixer &amp; FX rack land in DAW Phase 4.</p>
-                </div>
+                <MixerView v-else-if="activeRightTop === 'mixer'" />
                 <div v-else-if="activeRightTop === 'pianoRoll'" class="piano-dock">
                   <PianoRoll />
                 </div>
@@ -485,13 +471,7 @@ onUnmounted(() => {
               <div v-if="activeBottom === 'pianoRoll'" class="piano-dock">
                 <PianoRoll />
               </div>
-              <div v-else-if="activeBottom === 'mixer'" class="placeholder-dock">
-                <h3>Mixer Console</h3>
-                <p class="muted">
-                  16 stereo inserts, 6-slot reorderable FX rack, Sends, AudioWorklet peak/RMS
-                  meters, and WAV bounce arrive in DAW Phase 4.
-                </p>
-              </div>
+              <MixerView v-else-if="activeBottom === 'mixer'" />
               <ChannelRack v-else-if="activeBottom === 'channelRack'" />
               <PlaylistView v-else-if="activeBottom === 'playlist'" />
               <div v-else-if="activeBottom === 'aiStudio'" class="ai-stack">

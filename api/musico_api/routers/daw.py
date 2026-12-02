@@ -7,11 +7,21 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from musico_api.auth import AuthenticatedUser, get_authed_db, get_current_user
-from musico_api.models import Asset, Channel, Pattern, PlaylistItem, PlaylistLane, Project, Track
+from musico_api.models import (
+    Asset,
+    Channel,
+    MixerInsert,
+    Pattern,
+    PlaylistItem,
+    PlaylistLane,
+    Project,
+    Track,
+)
 from musico_api.schemas import (
     ChannelRead,
     DawProjectRead,
     DawSaveRequest,
+    MixerInsertRead,
     PatternChannelData,
     PatternRead,
     PlaylistItemRead,
@@ -35,6 +45,7 @@ def _load_owned_daw_project(
             selectinload(Project.channels),
             selectinload(Project.patterns),
             selectinload(Project.playlist_lanes).selectinload(PlaylistLane.items),
+            selectinload(Project.mixer_inserts),
             selectinload(Project.tracks).selectinload(Track.clips),
         )
         .where(Project.id == project_id, Project.owner_id == owner_id)
@@ -180,6 +191,7 @@ def _serialize_daw(project: Project) -> DawProjectRead:
     sorted_channels = sorted(project.channels, key=lambda c: (c.order, c.created_at))
     sorted_patterns = sorted(project.patterns, key=lambda p: (p.order, p.created_at))
     sorted_lanes = sorted(project.playlist_lanes, key=lambda lane: (lane.order, lane.created_at))
+    sorted_inserts = sorted(project.mixer_inserts, key=lambda ins: ins.insert_index)
     lane_reads: list[PlaylistLaneRead] = []
     for lane in sorted_lanes:
         lane.items.sort(key=lambda item: (item.start_beat, item.created_at))
@@ -190,6 +202,7 @@ def _serialize_daw(project: Project) -> DawProjectRead:
         channels=[ChannelRead.model_validate(ch) for ch in sorted_channels],
         patterns=[PatternRead.model_validate(pat) for pat in sorted_patterns],
         playlist_lanes=lane_reads,
+        mixer_inserts=[MixerInsertRead.model_validate(ins) for ins in sorted_inserts],
     )
 
 
@@ -412,6 +425,46 @@ def save_daw_project(
         for lane in list(project.playlist_lanes):
             if lane.id not in kept_lane_ids:
                 project.playlist_lanes.remove(lane)
+
+    if payload.mixer_inserts is not None:
+        existing_by_idx = {ins.insert_index: ins for ins in project.mixer_inserts}
+        kept_indices: set[int] = set()
+        for ins_in in payload.mixer_inserts:
+            effects_data = [slot.model_dump(mode="json") for slot in ins_in.effects_json]
+            sends_data = [send.model_dump(mode="json") for send in ins_in.sends_json]
+            ins = existing_by_idx.get(ins_in.insert_index)
+            if ins is None:
+                ins = MixerInsert(
+                    id=ins_in.id or uuid.uuid4(),
+                    project_id=project.id,
+                    insert_index=ins_in.insert_index,
+                    name=ins_in.name,
+                    color=ins_in.color,
+                    volume=ins_in.volume,
+                    pan=ins_in.pan,
+                    stereo_width=ins_in.stereo_width,
+                    muted=ins_in.muted,
+                    solo=ins_in.solo,
+                    effects_json=effects_data,
+                    sends_json=sends_data,
+                )
+                project.mixer_inserts.append(ins)
+            else:
+                ins.name = ins_in.name
+                ins.color = ins_in.color
+                ins.volume = ins_in.volume
+                ins.pan = ins_in.pan
+                ins.stereo_width = ins_in.stereo_width
+                ins.muted = ins_in.muted
+                ins.solo = ins_in.solo
+                ins.effects_json = effects_data
+                ins.sends_json = sends_data
+                ins.updated_at = now
+            kept_indices.add(ins_in.insert_index)
+
+        for ins in list(project.mixer_inserts):
+            if ins.insert_index not in kept_indices:
+                project.mixer_inserts.remove(ins)
 
     db.flush()
     db.expire(project)

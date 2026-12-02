@@ -1,7 +1,9 @@
 import * as Tone from "tone";
 
-import type { Channel, Pattern, PlaylistLane } from "../api";
+import type { Channel, MixerInsert, Pattern, PlaylistLane } from "../api";
 import { ChannelVoicePool } from "./instruments";
+import type { StereoMeterReading } from "./meterWorklet";
+import { mixerGraph } from "./mixerGraph";
 import {
   compilePatternSchedule,
   compileSongSchedule,
@@ -47,8 +49,18 @@ class DawAudioEngine {
         attack: 0.01,
         release: 0.15,
       }).connect(this.masterLimiter);
-      this.voicePool.setDestination(this.masterCompressor);
+      this.voicePool.setDestinationResolver((insertIdx) => mixerGraph.getInsertInput(insertIdx));
     }
+  }
+
+  syncMixerInserts(inserts: MixerInsert[]): void {
+    if (typeof window === "undefined") return;
+    this.ensureMasterBus();
+    mixerGraph.syncInserts(inserts);
+  }
+
+  getMeterReading(insertIndex: number): StereoMeterReading {
+    return mixerGraph.getMeterReading(insertIndex);
   }
 
   syncChannels(channels: Channel[]): void {
@@ -325,6 +337,7 @@ class DawAudioEngine {
       const transport = Tone.getTransport();
       transport.stop();
       transport.seconds = 0;
+      mixerGraph.resetMetersToSilence();
     }
     if (notify) {
       callbacks?.onStop?.();

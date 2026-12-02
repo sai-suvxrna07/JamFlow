@@ -8,6 +8,9 @@ import {
   getDawProject,
   listAssets,
   type MidiNote,
+  type MixerEffectSlot,
+  type MixerEffectType,
+  type MixerInsert,
   type Pattern,
   type PatternChannelData,
   type PatternStep,
@@ -16,6 +19,12 @@ import {
   saveDawProject,
 } from "../lib/api";
 import { dawAudioEngine } from "../lib/audio/dawEngine";
+import {
+  createDefaultEffectSlot,
+  MAX_FX_SLOTS,
+  reorderEffects,
+  wouldCreateSendCycle,
+} from "../lib/audio/mixerGraph";
 import { duplicateNotes, quantizeNotes, transposeNotes } from "../lib/audio/pianoRollUtils";
 import {
   buildStepFill,
@@ -161,20 +170,89 @@ export interface DawHistorySnapshot {
   channels: Channel[];
   patterns: Pattern[];
   playlistLanes: PlaylistLane[];
+  mixerInserts: MixerInsert[];
   activePatternId: string | null;
   selectedChannelId: string | null;
 }
 
 const LANE_PALETTE = ["#2dd4bf", "#38bdf8", "#f59e0b", "#a78bfa", "#fb7185", "#84cc16"];
 
+export function createDefaultMixerInserts(pid: string): MixerInsert[] {
+  const inserts: MixerInsert[] = [];
+  for (let i = 0; i <= 16; i += 1) {
+    let name = i === 0 ? "Master" : `Insert ${i}`;
+    let effects: MixerEffectSlot[] = [];
+    if (i === 15) {
+      name = "Reverb Send";
+      effects = [
+        {
+          id: `fx-reverb-send-${i}`,
+          type: "reverb",
+          enabled: true,
+          wet: 1.0,
+          params: { decay: 2.8, preDelay: 0.02 },
+        },
+      ];
+    } else if (i === 16) {
+      name = "Delay Send";
+      effects = [
+        {
+          id: `fx-delay-send-${i}`,
+          type: "delay",
+          enabled: true,
+          wet: 1.0,
+          params: { delayTime: 0.375, feedback: 0.42 },
+        },
+      ];
+    }
+    inserts.push({
+      id: createUuid(),
+      project_id: pid,
+      insert_index: i,
+      name,
+      color:
+        i === 0 ? "#f97316" : i >= 15 ? "#a78bfa" : LANE_PALETTE[(i - 1) % LANE_PALETTE.length],
+      volume: i === 0 ? 0.88 : 0.85,
+      pan: 0,
+      stereo_width: 1,
+      muted: false,
+      solo: false,
+      effects_json: effects,
+      sends_json: [],
+    });
+  }
+  return inserts;
+}
+
+function mergeMixerInserts(pid: string, incoming?: MixerInsert[] | null): MixerInsert[] {
+  const base = createDefaultMixerInserts(pid);
+  if (!incoming || incoming.length === 0) {
+    return base;
+  }
+  const byIdx = new Map<number, MixerInsert>();
+  for (const ins of incoming) {
+    if (ins.insert_index >= 0 && ins.insert_index <= 16) {
+      byIdx.set(ins.insert_index, {
+        ...ins,
+        effects_json: Array.isArray(ins.effects_json) ? ins.effects_json : [],
+        sends_json: Array.isArray(ins.sends_json) ? ins.sends_json : [],
+      });
+    }
+  }
+  return base.map((fallback) => byIdx.get(fallback.insert_index) ?? fallback);
+}
+
 export const useDawStore = defineStore("daw", () => {
   const projectId = ref<string | null>(null);
   const channels = ref<Channel[]>([]);
   const patterns = ref<Pattern[]>([]);
   const playlistLanes = ref<PlaylistLane[]>([]);
+  const mixerInserts = ref<MixerInsert[]>([]);
   const activePatternId = ref<string | null>(null);
   const selectedChannelId = ref<string | null>(null);
   const selectedPlaylistItemId = ref<string | null>(null);
+  const selectedMixerInsertIndex = ref<number>(1);
+  const mixerSendError = ref<string | null>(null);
   const starterSamples = ref<StarterSample[]>([...BUILTIN_STARTER_SAMPLES]);
   const assets = ref<AssetRecord[]>([]);
   const loading = ref(false);
@@ -206,6 +284,14 @@ export const useDawStore = defineStore("daw", () => {
     return channels.value.find((c) => c.id === selectedChannelId.value) ?? channels.value[0];
   });
 
+  const selectedMixerInsert = computed<MixerInsert | null>(() => {
+    if (mixerInserts.value.length === 0) return null;
+    return (
+      mixerInserts.value.find((ins) => ins.insert_index === selectedMixerInsertIndex.value) ??
+      mixerInserts.value[0]
+    );
+  });
+
   const canUndoDaw = computed(() => pastSnapshots.value.length > 0);
   const canRedoDaw = computed(() => futureSnapshots.value.length > 0);
 
@@ -214,6 +300,7 @@ export const useDawStore = defineStore("daw", () => {
       channels: channels.value,
       patterns: patterns.value,
       playlistLanes: playlistLanes.value,
+      mixerInserts: mixerInserts.value,
       activePatternId: activePatternId.value,
       selectedChannelId: selectedChannelId.value,
     });
@@ -231,6 +318,7 @@ export const useDawStore = defineStore("daw", () => {
     dirty.value = true;
     const timeline = useTimelineStore();
     timeline.dirty = true;
+    dawAudioEngine.syncMixerInserts(mixerInserts.value);
     dawAudioEngine.syncChannels(channels.value);
     if (isPlayingPattern.value && activePattern.value && timeline.project) {
       dawAudioEngine.updateLivePattern(
@@ -262,6 +350,7 @@ export const useDawStore = defineStore("daw", () => {
     channels.value = prev.channels;
     patterns.value = prev.patterns;
     playlistLanes.value = prev.playlistLanes;
+    mixerInserts.value = prev.mixerInserts;
     activePatternId.value = prev.activePatternId;
     selectedChannelId.value = prev.selectedChannelId;
     markDirtyAndSync();
@@ -275,6 +364,7 @@ export const useDawStore = defineStore("daw", () => {
     channels.value = next.channels;
     patterns.value = next.patterns;
     playlistLanes.value = next.playlistLanes;
+    mixerInserts.value = next.mixerInserts;
     activePatternId.value = next.activePatternId;
     selectedChannelId.value = next.selectedChannelId;
     markDirtyAndSync();
@@ -427,6 +517,8 @@ export const useDawStore = defineStore("daw", () => {
     activePatternId.value = patId;
     selectedChannelId.value = kickId;
     playlistLanes.value = createDefaultPlaylistLanes(pid, patterns.value[0]);
+    mixerInserts.value = createDefaultMixerInserts(pid);
+    selectedMixerInsertIndex.value = 1;
   }
 
   function ensureChannelStepsInPattern(pattern: Pattern, channelId: string): PatternChannelData {
@@ -519,9 +611,11 @@ export const useDawStore = defineStore("daw", () => {
           data.playlist_lanes && data.playlist_lanes.length > 0
             ? data.playlist_lanes
             : createDefaultPlaylistLanes(pid, patterns.value[0]);
+        mixerInserts.value = mergeMixerInserts(pid, data.mixer_inserts);
         dirty.value = false;
       }
 
+      dawAudioEngine.syncMixerInserts(mixerInserts.value);
       dawAudioEngine.syncChannels(channels.value);
     } catch (err) {
       error.value = err instanceof Error ? err.message : "Failed to load Channel Rack.";
@@ -593,11 +687,27 @@ export const useDawStore = defineStore("daw", () => {
             storage_path: item.storage_path,
           })),
         })),
+        mixer_inserts: mixerInserts.value.map((ins) => ({
+          id: ins.id,
+          insert_index: ins.insert_index,
+          name: ins.name,
+          color: ins.color,
+          volume: ins.volume,
+          pan: ins.pan,
+          stereo_width: ins.stereo_width,
+          muted: ins.muted,
+          solo: ins.solo,
+          effects_json: ins.effects_json,
+          sends_json: ins.sends_json,
+        })),
       });
 
       channels.value = saved.channels;
       patterns.value = saved.patterns;
       playlistLanes.value = saved.playlist_lanes;
+      if (saved.mixer_inserts && saved.mixer_inserts.length > 0) {
+        mixerInserts.value = mergeMixerInserts(projectId.value, saved.mixer_inserts);
+      }
       if (!patterns.value.some((p) => p.id === activePatternId.value)) {
         activePatternId.value = patterns.value[0]?.id ?? null;
       }
@@ -1365,15 +1475,169 @@ export const useDawStore = defineStore("daw", () => {
     void dawAudioEngine.auditionSampleUrl(url);
   }
 
+  // ── Mixer Console, FX Rack & Sends ──────────────────────────────────────────
+
+  function ensureMixerInserts(): void {
+    if (mixerInserts.value.length === 0) {
+      mixerInserts.value = createDefaultMixerInserts(projectId.value ?? "local");
+    }
+  }
+
+  function selectMixerInsert(insertIndex: number): void {
+    ensureMixerInserts();
+    selectedMixerInsertIndex.value = Math.max(0, Math.min(16, Math.round(insertIndex)));
+    mixerSendError.value = null;
+  }
+
+  function clearMixerSendError(): void {
+    mixerSendError.value = null;
+  }
+
+  function updateMixerInsert(
+    insertIndex: number,
+    patch: Partial<
+      Pick<MixerInsert, "name" | "volume" | "pan" | "stereo_width" | "muted" | "solo">
+    >,
+  ): void {
+    ensureMixerInserts();
+    const ins = mixerInserts.value.find((item) => item.insert_index === insertIndex);
+    if (!ins) return;
+    recordUndoCheckpoint();
+    if (patch.name !== undefined) ins.name = patch.name.trim() || ins.name;
+    if (patch.volume !== undefined) ins.volume = Math.max(0, Math.min(1.5, patch.volume));
+    if (patch.pan !== undefined) ins.pan = Math.max(-1, Math.min(1, patch.pan));
+    if (patch.stereo_width !== undefined) {
+      ins.stereo_width = Math.max(0, Math.min(2, patch.stereo_width));
+    }
+    if (patch.muted !== undefined) ins.muted = patch.muted;
+    if (patch.solo !== undefined) ins.solo = patch.solo;
+    markDirtyAndSync();
+  }
+
+  function addInsertEffect(insertIndex: number, type: MixerEffectType): MixerEffectSlot | null {
+    ensureMixerInserts();
+    const ins = mixerInserts.value.find((item) => item.insert_index === insertIndex);
+    if (!ins || ins.effects_json.length >= MAX_FX_SLOTS) return null;
+    recordUndoCheckpoint();
+    const slot = createDefaultEffectSlot(type);
+    ins.effects_json = [...ins.effects_json, slot];
+    markDirtyAndSync();
+    return slot;
+  }
+
+  function removeInsertEffect(insertIndex: number, slotId: string): void {
+    ensureMixerInserts();
+    const ins = mixerInserts.value.find((item) => item.insert_index === insertIndex);
+    if (!ins) return;
+    recordUndoCheckpoint();
+    ins.effects_json = ins.effects_json.filter((fx) => fx.id !== slotId);
+    markDirtyAndSync();
+  }
+
+  function updateInsertEffect(
+    insertIndex: number,
+    slotId: string,
+    patch: { enabled?: boolean; wet?: number; params?: Record<string, number> },
+  ): void {
+    ensureMixerInserts();
+    const ins = mixerInserts.value.find((item) => item.insert_index === insertIndex);
+    if (!ins) return;
+    const idx = ins.effects_json.findIndex((fx) => fx.id === slotId);
+    if (idx === -1) return;
+    recordUndoCheckpoint();
+    const current = ins.effects_json[idx];
+    const next: MixerEffectSlot = {
+      ...current,
+      enabled: patch.enabled !== undefined ? patch.enabled : current.enabled,
+      wet: patch.wet !== undefined ? Math.max(0, Math.min(1, patch.wet)) : current.wet,
+      params: patch.params ? { ...current.params, ...patch.params } : { ...current.params },
+    };
+    const copy = [...ins.effects_json];
+    copy[idx] = next;
+    ins.effects_json = copy;
+    markDirtyAndSync();
+  }
+
+  function moveInsertEffect(insertIndex: number, fromIdx: number, toIdx: number): void {
+    ensureMixerInserts();
+    const ins = mixerInserts.value.find((item) => item.insert_index === insertIndex);
+    if (!ins) return;
+    if (
+      fromIdx === toIdx ||
+      fromIdx < 0 ||
+      toIdx < 0 ||
+      fromIdx >= ins.effects_json.length ||
+      toIdx >= ins.effects_json.length
+    ) {
+      return;
+    }
+    recordUndoCheckpoint();
+    ins.effects_json = reorderEffects(ins.effects_json, fromIdx, toIdx);
+    markDirtyAndSync();
+  }
+
+  function setInsertSend(
+    sourceIndex: number,
+    targetIndex: number,
+    amount: number,
+    preFader = false,
+  ): { ok: boolean; error: string | null } {
+    ensureMixerInserts();
+    const ins = mixerInserts.value.find((item) => item.insert_index === sourceIndex);
+    if (!ins) {
+      const err = `Insert ${sourceIndex} does not exist.`;
+      mixerSendError.value = err;
+      return { ok: false, error: err };
+    }
+    const cycleError = wouldCreateSendCycle(mixerInserts.value, sourceIndex, targetIndex);
+    if (cycleError) {
+      mixerSendError.value = cycleError;
+      return { ok: false, error: cycleError };
+    }
+    recordUndoCheckpoint();
+    mixerSendError.value = null;
+    const clampedAmount = Math.max(0, Math.min(1.25, amount));
+    const existingIdx = ins.sends_json.findIndex((s) => s.target_insert_index === targetIndex);
+    if (existingIdx >= 0) {
+      const next = [...ins.sends_json];
+      next[existingIdx] = {
+        target_insert_index: targetIndex,
+        amount: clampedAmount,
+        pre_fader: preFader,
+      };
+      ins.sends_json = next;
+    } else {
+      ins.sends_json = [
+        ...ins.sends_json,
+        { target_insert_index: targetIndex, amount: clampedAmount, pre_fader: preFader },
+      ];
+    }
+    markDirtyAndSync();
+    return { ok: true, error: null };
+  }
+
+  function removeInsertSend(sourceIndex: number, targetIndex: number): void {
+    ensureMixerInserts();
+    const ins = mixerInserts.value.find((item) => item.insert_index === sourceIndex);
+    if (!ins) return;
+    recordUndoCheckpoint();
+    mixerSendError.value = null;
+    ins.sends_json = ins.sends_json.filter((s) => s.target_insert_index !== targetIndex);
+    markDirtyAndSync();
+  }
+
   function reset(): void {
     stopPatternPlayback();
     projectId.value = null;
     channels.value = [];
     patterns.value = [];
     playlistLanes.value = [];
+    mixerInserts.value = [];
     activePatternId.value = null;
     selectedChannelId.value = null;
     selectedPlaylistItemId.value = null;
+    selectedMixerInsertIndex.value = 1;
+    mixerSendError.value = null;
     assets.value = [];
     pastSnapshots.value = [];
     futureSnapshots.value = [];
@@ -1386,9 +1650,13 @@ export const useDawStore = defineStore("daw", () => {
     channels,
     patterns,
     playlistLanes,
+    mixerInserts,
     activePatternId,
     selectedChannelId,
     selectedPlaylistItemId,
+    selectedMixerInsertIndex,
+    selectedMixerInsert,
+    mixerSendError,
     activePattern,
     selectedChannel,
     starterSamples,
@@ -1445,6 +1713,15 @@ export const useDawStore = defineStore("daw", () => {
     deletePlaylistItem,
     makePlaylistItemUnique,
     setLoopRange,
+    selectMixerInsert,
+    clearMixerSendError,
+    updateMixerInsert,
+    addInsertEffect,
+    removeInsertEffect,
+    updateInsertEffect,
+    moveInsertEffect,
+    setInsertSend,
+    removeInsertSend,
     playActivePattern,
     playSongArrangement,
     seekDawBeat,
