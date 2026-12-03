@@ -205,6 +205,7 @@ def test_ai_endpoints_and_daily_quota_enforcement_and_rls(
     # Verify DB-level RLS isolates usage_quota rows between User A and User B.
     with clean_db.begin() as conn:
         conn.execute(text("SET LOCAL ROLE authenticated"))
+        conn.execute(text("SELECT set_config('musico.via_api', 'on', true)"))
         conn.execute(
             text("SELECT set_config('request.jwt.claim.sub', :uid, true)"),
             {"uid": str(user_a)},

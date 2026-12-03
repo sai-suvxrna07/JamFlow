@@ -37,6 +37,54 @@ class Settings(BaseSettings):
     enable_paid_gpu: bool = False
     enable_musicgen: bool = False
     monthly_gpu_budget_usd: float = 0.0
+    max_job_retries: int = 3
+
+    # Optional strict issuer check (e.g. https://<ref>.supabase.co/auth/v1)
+    supabase_jwt_issuer: str | None = None
+
+    # Abuse protection (in-memory, per process)
+    rate_limit_enabled: bool = True
+    rate_limit_ip_per_minute: int = 600
+    rate_limit_user_per_minute: int = 300
+    rate_limit_expensive_per_minute: int = 20
+    # Number of reverse proxies in front of the API that append to X-Forwarded-For.
+    trusted_proxy_hops: int = 1
+    max_request_body_bytes: int = 4 * 1024 * 1024
+    max_upload_body_bytes: int = 21 * 1024 * 1024
+    db_statement_timeout_ms: int = 15000
+
+    # Observability
+    log_level: str = "INFO"
+    log_format: str = "json"  # json | text
+    sentry_dsn: str | None = None
+    sentry_traces_sample_rate: float = 0.0
+    audit_db_enabled: bool = True
+    audit_db_max_events_per_minute: int = 120
+    audit_retention_days: int = 90
+    audit_ip_salt: str | None = None
+    enable_api_docs: bool | None = None
+
+    # Admin usage endpoint (comma-separated). If ADMIN_USER_IDS is set it must also match.
+    admin_emails: str = ""
+    admin_user_ids: str = ""
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env.strip().lower() in {"production", "prod"}
+
+    @property
+    def api_docs_enabled(self) -> bool:
+        if self.enable_api_docs is not None:
+            return self.enable_api_docs
+        return not self.is_production
+
+    @property
+    def admin_email_set(self) -> set[str]:
+        return {e.strip().lower() for e in self.admin_emails.split(",") if e.strip()}
+
+    @property
+    def admin_user_id_set(self) -> set[str]:
+        return {u.strip().lower() for u in self.admin_user_ids.split(",") if u.strip()}
 
     @property
     def cors_origin_list(self) -> list[str]:

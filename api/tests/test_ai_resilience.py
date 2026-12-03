@@ -94,7 +94,8 @@ def test_unhandled_500_preserves_cors_headers_for_allowed_origin() -> None:
     assert allowed_resp.status_code == 500
     assert allowed_resp.json() == {"detail": "Internal server error."}
     assert allowed_resp.headers.get("access-control-allow-origin") == origin
-    assert allowed_resp.headers.get("access-control-allow-credentials") == "true"
+    # Bearer-token auth needs no cookies, so credentialed CORS stays off.
+    assert "access-control-allow-credentials" not in allowed_resp.headers
 
     disallowed_resp = client.get("/api/test-boom", headers={"Origin": "https://evil.example"})
     assert disallowed_resp.status_code == 500

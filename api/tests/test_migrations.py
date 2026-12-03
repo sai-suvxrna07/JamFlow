@@ -30,7 +30,8 @@ def test_migrations_apply_cleanly_from_zero_and_roundtrip(
             text(
                 "DROP TABLE IF EXISTS automation_clips, ai_generations, mixer_inserts, "
                 "playlist_items, playlist_lanes, patterns, channels, jobs, assets, "
-                "usage_quota, clips, tracks, projects, profiles, alembic_version CASCADE"
+                "usage_quota, clips, tracks, projects, profiles, security_events, "
+                "alembic_version CASCADE"
             )
         )
         conn.execute(text("DROP SCHEMA IF EXISTS auth CASCADE"))

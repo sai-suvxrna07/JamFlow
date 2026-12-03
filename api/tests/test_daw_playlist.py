@@ -274,6 +274,7 @@ def test_playlist_lanes_and_items_rls_isolation_db_level(
 
     with db_engine.begin() as conn:
         conn.execute(text("SET LOCAL ROLE authenticated;"))
+        conn.execute(text("SELECT set_config('musico.via_api', 'on', true)"))
         conn.execute(
             text("SELECT set_config('request.jwt.claim.sub', :uid, true);"),
             {"uid": str(user_b)},
@@ -293,6 +294,7 @@ def test_playlist_lanes_and_items_rls_isolation_db_level(
 
     with db_engine.begin() as conn:
         conn.execute(text("SET LOCAL ROLE authenticated;"))
+        conn.execute(text("SELECT set_config('musico.via_api', 'on', true)"))
         conn.execute(
             text("SELECT set_config('request.jwt.claim.sub', :uid, true);"),
             {"uid": str(user_a)},

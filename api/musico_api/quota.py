@@ -8,6 +8,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from musico_api import audit as audit_events
 from musico_api.models import UsageQuota
 
 
@@ -40,6 +41,15 @@ def get_quota_status(
     return QuotaStatus(date=day, used=used, limit=daily_limit)
 
 
+def _audit_exhausted(owner_id: uuid.UUID, used: int, limit: int) -> None:
+    audit_events.audit(
+        audit_events.QUOTA_EXHAUSTED,
+        status_code=429,
+        user_id=owner_id,
+        detail={"used": used, "limit": limit},
+    )
+
+
 def consume_generation_quota(
     db: Session,
     owner_id: uuid.UUID,
@@ -58,6 +68,7 @@ def consume_generation_quota(
     )
     if row is None:
         if daily_limit <= 0:
+            _audit_exhausted(owner_id, 0, daily_limit)
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Daily AI generation quota exceeded (0/0). Try again tomorrow.",
@@ -68,6 +79,7 @@ def consume_generation_quota(
         return QuotaStatus(date=day, used=1, limit=daily_limit)
 
     if row.generations_used >= daily_limit:
+        _audit_exhausted(owner_id, row.generations_used, daily_limit)
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=(

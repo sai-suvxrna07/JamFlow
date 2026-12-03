@@ -26,7 +26,7 @@ def get_engine(settings: Settings | None = None) -> Engine:
     if _engine is None or _engine_url != url:
         if _engine is not None:
             _engine.dispose()
-        _engine = create_engine(url, pool_pre_ping=True)
+        _engine = create_engine(url, pool_pre_ping=True, hide_parameters=True)
         _engine_url = url
         _session_factory = sessionmaker(bind=_engine, autoflush=False, expire_on_commit=False)
     return _engine
@@ -51,17 +51,29 @@ def apply_rls_context(
     session: Session,
     user_id: uuid.UUID,
     role: str | None = "authenticated",
+    statement_timeout_ms: int | None = None,
 ) -> None:
-    """Bind the current transaction to the authenticated user's JWT subject and RLS role."""
+    """Bind the current transaction to the authenticated user's JWT subject and RLS role.
+
+    ``musico.via_api`` marks the transaction as API-originated. Restrictive RLS policies
+    (migration 0011) require it, so Supabase Data API (PostgREST) clients holding the public
+    anon key plus a user JWT cannot read or write app tables directly and bypass API checks.
+    """
     sub = str(user_id)
     claims = json.dumps({"sub": sub, "role": role or "authenticated"})
     session.execute(
         text(
             "SELECT set_config('request.jwt.claim.sub', :sub, true), "
-            "set_config('request.jwt.claims', :claims, true)"
+            "set_config('request.jwt.claims', :claims, true), "
+            "set_config('musico.via_api', 'on', true)"
         ),
         {"sub": sub, "claims": claims},
     )
+    if statement_timeout_ms and statement_timeout_ms > 0:
+        session.execute(
+            text("SELECT set_config('statement_timeout', :ms, true)"),
+            {"ms": str(int(statement_timeout_ms))},
+        )
     if role:
         if not _SAFE_ROLE_RE.match(role):
             raise ValueError(f"Invalid Postgres role identifier: {role!r}")
@@ -76,5 +88,20 @@ def open_rls_session(
     factory = get_session_factory(cfg)
     with factory() as session:
         with session.begin():
-            apply_rls_context(session, user_id=user_id, role=cfg.db_rls_role)
+            apply_rls_context(
+                session,
+                user_id=user_id,
+                role=cfg.db_rls_role,
+                statement_timeout_ms=cfg.db_statement_timeout_ms,
+            )
             yield session
+
+
+def check_database(settings: Settings, timeout_ms: int = 3000) -> bool:
+    """Return True when ``SELECT 1`` succeeds within ``timeout_ms``."""
+    factory = get_session_factory(settings)
+    with factory() as session, session.begin():
+        session.execute(
+            text("SELECT set_config('statement_timeout', :ms, true)"), {"ms": str(timeout_ms)}
+        )
+        return session.execute(text("SELECT 1")).scalar() == 1

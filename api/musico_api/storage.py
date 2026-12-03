@@ -63,11 +63,11 @@ def measure_audio_duration(data: bytes, mime_type: str, declared_duration_s: flo
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid WAV audio file: {exc}",
+                detail="Invalid WAV audio file.",
             ) from exc
 
     if declared_duration_s is not None:
-        if declared_duration_s < 0:
+        if declared_duration_s < 0 or declared_duration_s != declared_duration_s:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Audio duration must be non-negative.",
@@ -209,6 +209,12 @@ class StorageService:
     def _resolve_local_path(self, storage_path: str) -> Path:
         root = Path(self.settings.local_storage_dir).resolve()
         candidate = (root / storage_path).resolve()
-        if not str(candidate).startswith(str(root)):
+        if candidate == root or not candidate.is_relative_to(root):
             raise ValueError("Invalid storage path traversal attempt.")
         return candidate
+
+
+def storage_path_belongs_to(storage_path: str, owner_id: uuid.UUID) -> bool:
+    """Object keys are always ``<owner_id>/...``; anything else must never be signed or read."""
+    parts = storage_path.split("/")
+    return len(parts) >= 2 and parts[0] == str(owner_id) and ".." not in parts

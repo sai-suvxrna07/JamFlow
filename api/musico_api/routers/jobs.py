@@ -173,10 +173,11 @@ def create_audio_to_midi_job(
 @router.post("/{job_id}/retry", response_model=JobRead)
 def retry_failed_job(
     job_id: uuid.UUID,
+    request: Request,
     user: Annotated[AuthenticatedUser, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_authed_db)],
 ) -> JobRead:
-    job = db.scalar(select(Job).where(Job.id == job_id, Job.owner_id == user.id))
+    job = db.scalar(select(Job).where(Job.id == job_id, Job.owner_id == user.id).with_for_update())
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
     if job.status != "failed":
@@ -185,6 +186,16 @@ def retry_failed_job(
             detail=f"Only failed jobs can be retried (current status: {job.status}).",
         )
 
+    cfg = request.app.state.settings
+    retries = int((job.input or {}).get("retry_count", 0) or 0)
+    if retries >= cfg.max_job_retries:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This job has already been retried {retries} times. Create a new job.",
+        )
+    consume_generation_quota(db, user.id, daily_limit=cfg.daily_generation_limit)
+
+    job.input = {**(job.input or {}), "retry_count": retries + 1}
     job.status = "queued"
     job.error = None
     job.started_at = None
