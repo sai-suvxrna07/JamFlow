@@ -507,12 +507,16 @@ class PlaylistLaneRead(BaseModel):
 MixerEffectType = Literal[
     "eq3",
     "filter",
+    "autofilter",
     "compressor",
     "limiter",
     "reverb",
     "delay",
     "chorus",
+    "phaser",
+    "tremolo",
     "distortion",
+    "bitcrusher",
 ]
 
 

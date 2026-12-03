@@ -32,6 +32,12 @@ import {
 } from "../lib/audio/mixerGraph";
 import { duplicateNotes, quantizeNotes, transposeNotes } from "../lib/audio/pianoRollUtils";
 import {
+  buildPresetInstrumentJson,
+  BUILTIN_INSTRUMENT_PRESETS,
+  getInstrumentPresetById,
+  type InstrumentPreset,
+} from "../lib/audio/presets";
+import {
   buildStepFill,
   createEmptySteps,
   resizeSteps,
@@ -914,6 +920,41 @@ export const useDawStore = defineStore("daw", () => {
     return created;
   }
 
+  function applyInstrumentPreset(
+    presetOrId: InstrumentPreset | string,
+    targetChannelId?: string,
+  ): Channel | null {
+    const preset =
+      typeof presetOrId === "string" ? getInstrumentPresetById(presetOrId) : presetOrId;
+    if (!preset) return null;
+
+    if (targetChannelId) {
+      const target = channels.value.find((c) => c.id === targetChannelId);
+      if (target) {
+        recordUndoCheckpoint();
+        target.name = preset.name;
+        target.kind = preset.channelKind;
+        target.color = preset.color;
+        target.asset_id = null;
+        target.instrument_json = buildPresetInstrumentJson(preset);
+        selectedChannelId.value = target.id;
+        markDirtyAndSync();
+        void dawAudioEngine.auditionPreset(preset);
+        return target;
+      }
+    }
+
+    const created = addChannel(preset.channelKind, {
+      name: preset.name,
+      color: preset.color,
+      instrument_json: buildPresetInstrumentJson(preset),
+    });
+    if (created) {
+      void dawAudioEngine.auditionPreset(preset);
+    }
+    return created;
+  }
+
   function createPattern(name?: string): Pattern | null {
     if (!projectId.value) return null;
     recordUndoCheckpoint();
@@ -1502,6 +1543,13 @@ export const useDawStore = defineStore("daw", () => {
     void dawAudioEngine.auditionSampleUrl(url);
   }
 
+  function auditionInstrumentPreset(presetOrId: InstrumentPreset | string): void {
+    const preset =
+      typeof presetOrId === "string" ? getInstrumentPresetById(presetOrId) : presetOrId;
+    if (!preset) return;
+    void dawAudioEngine.auditionPreset(preset);
+  }
+
   // ── Mixer Console, FX Rack & Sends ──────────────────────────────────────────
 
   function ensureMixerInserts(): void {
@@ -1564,7 +1612,7 @@ export const useDawStore = defineStore("daw", () => {
   function updateInsertEffect(
     insertIndex: number,
     slotId: string,
-    patch: { enabled?: boolean; wet?: number; params?: Record<string, number> },
+    patch: { enabled?: boolean; wet?: number; params?: Record<string, number | string> },
   ): void {
     ensureMixerInserts();
     const ins = mixerInserts.value.find((item) => item.insert_index === insertIndex);
@@ -2162,6 +2210,8 @@ export const useDawStore = defineStore("daw", () => {
     updateChannel,
     applyStarterSample,
     applyAssetSample,
+    applyInstrumentPreset,
+    instrumentPresets: BUILTIN_INSTRUMENT_PRESETS,
     createPattern,
     duplicatePattern,
     renamePattern,
@@ -2219,6 +2269,7 @@ export const useDawStore = defineStore("daw", () => {
     toggleSongPlayback,
     auditionChannel,
     auditionSample,
+    auditionInstrumentPreset,
     undoDaw,
     redoDaw,
     reset,

@@ -307,9 +307,15 @@
             data-testid="add-fx-select"
             aria-label="Effect Type"
           >
-            <option v-for="entry in fxCatalogEntries" :key="entry.type" :value="entry.type">
-              {{ entry.label }}
-            </option>
+            <optgroup
+              v-for="group in fxCatalogGroups"
+              :key="group.category"
+              :label="group.category"
+            >
+              <option v-for="entry in group.entries" :key="entry.type" :value="entry.type">
+                {{ entry.label }}
+              </option>
+            </optgroup>
           </select>
           <button
             type="button"
@@ -417,38 +423,62 @@
                 class="fx-param-row"
               >
                 <span class="fx-param-name">{{ param.label }}</span>
-                <input
-                  type="range"
-                  :min="param.min"
-                  :max="param.max"
-                  :step="param.step"
-                  :value="Number(slot.params[param.key] ?? param.defaultValue)"
-                  class="fx-param-slider"
-                  title="Right-click to create automation clip"
-                  @contextmenu.prevent.stop="
-                    openAutoMenu($event, {
-                      name: `${selectedInsert.name} ${getFxMeta(slot.type).label} ${param.label}`,
-                      targetType: 'fx_slot',
-                      targetId: `${selectedInsert.insert_index}:${slot.id}`,
-                      paramPath: param.key,
-                      minVal: param.min,
-                      maxVal: param.max,
-                      initialValue: Number(slot.params[param.key] ?? param.defaultValue),
-                    })
-                  "
-                  @input="
-                    daw.updateInsertEffect(selectedInsert.insert_index, slot.id, {
-                      params: {
-                        [param.key]: Number(($event.target as HTMLInputElement).value),
-                      },
-                    })
-                  "
-                />
-                <span class="fx-param-val">
-                  {{
-                    formatParamVal(Number(slot.params[param.key] ?? param.defaultValue), param.unit)
-                  }}
-                </span>
+                <template v-if="param.kind === 'select' && param.options">
+                  <select
+                    class="fx-param-select"
+                    :value="String(slot.params[param.key] ?? param.defaultValue)"
+                    :aria-label="`${getFxMeta(slot.type).label} ${param.label}`"
+                    @change="
+                      daw.updateInsertEffect(selectedInsert.insert_index, slot.id, {
+                        params: {
+                          [param.key]: ($event.target as HTMLSelectElement).value,
+                        },
+                      })
+                    "
+                  >
+                    <option v-for="opt in param.options" :key="opt.value" :value="opt.value">
+                      {{ opt.label }}
+                    </option>
+                  </select>
+                  <span class="fx-param-val"></span>
+                </template>
+                <template v-else>
+                  <input
+                    type="range"
+                    :min="param.min"
+                    :max="param.max"
+                    :step="param.step"
+                    :value="Number(slot.params[param.key] ?? param.defaultValue)"
+                    class="fx-param-slider"
+                    title="Right-click to create automation clip"
+                    @contextmenu.prevent.stop="
+                      openAutoMenu($event, {
+                        name: `${selectedInsert.name} ${getFxMeta(slot.type).label} ${param.label}`,
+                        targetType: 'fx_slot',
+                        targetId: `${selectedInsert.insert_index}:${slot.id}`,
+                        paramPath: param.key,
+                        minVal: param.min,
+                        maxVal: param.max,
+                        initialValue: Number(slot.params[param.key] ?? param.defaultValue),
+                      })
+                    "
+                    @input="
+                      daw.updateInsertEffect(selectedInsert.insert_index, slot.id, {
+                        params: {
+                          [param.key]: Number(($event.target as HTMLInputElement).value),
+                        },
+                      })
+                    "
+                  />
+                  <span class="fx-param-val">
+                    {{
+                      formatParamVal(
+                        Number(slot.params[param.key] ?? param.defaultValue),
+                        param.unit,
+                      )
+                    }}
+                  </span>
+                </template>
               </div>
             </div>
           </div>
@@ -600,7 +630,12 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import type { AutomationTargetType, Channel, MixerEffectType, MixerInsert } from "../lib/api";
 import { dawAudioEngine } from "../lib/audio/dawEngine";
 import { linearToMeterNorm } from "../lib/audio/meterWorklet";
-import { FX_CATALOG, type FxCatalogEntry } from "../lib/audio/mixerGraph";
+import {
+  FX_CATALOG,
+  FX_CATEGORY_ORDER,
+  type FxCatalogEntry,
+  type FxCategory,
+} from "../lib/audio/mixerGraph";
 import { useDawStore } from "../stores/daw";
 
 const daw = useDawStore();
@@ -641,7 +676,11 @@ function confirmCreateAutomationClip(): void {
 const newFxType = ref<MixerEffectType>("eq3");
 const newSendTarget = ref<number>(15);
 
-const fxCatalogEntries: FxCatalogEntry[] = FX_CATALOG;
+const fxCatalogGroups: Array<{ category: FxCategory; entries: FxCatalogEntry[] }> =
+  FX_CATEGORY_ORDER.map((category) => ({
+    category,
+    entries: FX_CATALOG.filter((entry) => entry.category === category),
+  })).filter((g) => g.entries.length > 0);
 
 const masterInsert = computed<MixerInsert | null>(
   () => daw.mixerInserts.find((ins) => ins.insert_index === 0) ?? null,
@@ -1386,6 +1425,16 @@ onBeforeUnmount(() => {
   width: 100%;
   accent-color: #38bdf8;
   height: 10px;
+}
+
+.fx-param-select {
+  width: 100%;
+  background: #0d1118;
+  border: 1px solid #2a3344;
+  border-radius: 3px;
+  color: #e6edf3;
+  font-size: 10px;
+  padding: 2px 4px;
 }
 
 .fx-param-val {

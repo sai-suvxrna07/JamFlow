@@ -2,6 +2,16 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 
 import type { AssetRecord, AutomationTargetType, Channel, ChannelKind } from "../lib/api";
+import {
+  BUILTIN_INSTRUMENT_PRESETS,
+  filterInstrumentPresets,
+  getCategoryMeta,
+  getChannelPreset,
+  getInstrumentPresetById,
+  INSTRUMENT_CATEGORIES,
+  type InstrumentCategory,
+  type InstrumentPreset,
+} from "../lib/audio/presets";
 import { type StarterSample, useDawStore } from "../stores/daw";
 import { useTimelineStore } from "../stores/timeline";
 
@@ -20,6 +30,25 @@ interface ChannelAutoMenuTarget {
 
 const autoMenu = ref<{ x: number; y: number; target: ChannelAutoMenuTarget } | null>(null);
 
+// Inline Preset Picker modal/popover for swapping any channel's instrument
+const presetPickerChannelId = ref<string | null>(null);
+const pickerSearch = ref("");
+const pickerCategory = ref<InstrumentCategory | "all">("all");
+
+const presetPickerChannel = computed(
+  () => daw.channels.find((c) => c.id === presetPickerChannelId.value) ?? null,
+);
+
+const pickerPresets = computed(() =>
+  filterInstrumentPresets(pickerSearch.value, pickerCategory.value),
+);
+
+const toolbarPresetGroups = INSTRUMENT_CATEGORIES.map((cat) => ({
+  id: cat.id,
+  label: cat.label,
+  presets: BUILTIN_INSTRUMENT_PRESETS.filter((p) => p.category === cat.id),
+}));
+
 function openAutoMenu(event: MouseEvent, target: ChannelAutoMenuTarget): void {
   autoMenu.value = { x: event.clientX, y: event.clientY, target };
 }
@@ -34,21 +63,48 @@ function confirmCreateAutomationClip(): void {
   autoMenu.value = null;
 }
 
+function openPresetPicker(channel: Channel): void {
+  daw.selectedChannelId = channel.id;
+  presetPickerChannelId.value = channel.id;
+  pickerSearch.value = "";
+  const existing = getChannelPreset(channel);
+  pickerCategory.value = existing ? existing.category : "all";
+}
+
+function closePresetPicker(): void {
+  presetPickerChannelId.value = null;
+}
+
+function selectPresetForChannel(preset: InstrumentPreset): void {
+  if (!presetPickerChannelId.value) return;
+  daw.applyInstrumentPreset(preset, presetPickerChannelId.value);
+  presetPickerChannelId.value = null;
+}
+
+function onGlobalKeydown(event: KeyboardEvent): void {
+  if (event.key === "Escape" && presetPickerChannelId.value) {
+    closePresetPicker();
+  }
+}
+
 onMounted(() => {
   if (typeof window !== "undefined") {
     window.addEventListener("click", closeAutoMenu);
+    window.addEventListener("keydown", onGlobalKeydown);
   }
 });
 
 onBeforeUnmount(() => {
   if (typeof window !== "undefined") {
     window.removeEventListener("click", closeAutoMenu);
+    window.removeEventListener("keydown", onGlobalKeydown);
   }
 });
 
 const graphEditorOpen = ref(false);
 const graphMetric = ref<"velocity" | "pitch">("velocity");
-const newChannelKind = ref<ChannelKind>("sampler");
+// Supports classic kinds ("sampler" | "synth" | "fm_synth") or "preset:<id>"
+const newChannelSelection = ref<string>("sampler");
 const renamingPattern = ref(false);
 const renameDraft = ref("");
 const dragOverChannelId = ref<string | null>(null);
@@ -67,6 +123,14 @@ const selectedSteps = computed(() => {
   return daw.getStepsForChannel(selectedChannel.value.id);
 });
 
+function getChannelBadge(channel: Channel): string {
+  const preset = getChannelPreset(channel);
+  if (preset) {
+    return getCategoryMeta(preset.category).shortLabel;
+  }
+  return channel.kind === "fm_synth" ? "FM" : channel.kind;
+}
+
 function beginRename(): void {
   if (!activePattern.value) return;
   renameDraft.value = activePattern.value.name;
@@ -81,7 +145,15 @@ function commitRename(): void {
 }
 
 function handleAddChannel(): void {
-  daw.addChannel(newChannelKind.value);
+  const sel = newChannelSelection.value;
+  if (sel.startsWith("preset:")) {
+    const preset = getInstrumentPresetById(sel.slice("preset:".length));
+    if (preset) {
+      daw.applyInstrumentPreset(preset);
+      return;
+    }
+  }
+  daw.addChannel(sel as ChannelKind);
 }
 
 function onStepPointerDown(channelId: string, stepIndex: number, event: PointerEvent): void {
@@ -129,7 +201,23 @@ function onChannelDragLeave(channelId: string): void {
 
 function parseDropPayload(
   event: DragEvent,
-): { kind: "sample"; data: StarterSample } | { kind: "asset"; data: AssetRecord } | null {
+):
+  | { kind: "preset"; data: InstrumentPreset }
+  | { kind: "sample"; data: StarterSample }
+  | { kind: "asset"; data: AssetRecord }
+  | null {
+  const presetRaw = event.dataTransfer?.getData("application/x-musico-preset");
+  if (presetRaw) {
+    try {
+      const parsed = JSON.parse(presetRaw) as { id?: string };
+      const preset = getInstrumentPresetById(parsed.id);
+      if (preset) {
+        return { kind: "preset", data: preset };
+      }
+    } catch {
+      return null;
+    }
+  }
   const sampleRaw = event.dataTransfer?.getData("application/x-musico-sample");
   if (sampleRaw) {
     try {
@@ -156,7 +244,9 @@ function onChannelDrop(channelId: string, event: DragEvent): void {
   dragOverRack.value = false;
   const payload = parseDropPayload(event);
   if (!payload) return;
-  if (payload.kind === "sample") {
+  if (payload.kind === "preset") {
+    daw.applyInstrumentPreset(payload.data, channelId);
+  } else if (payload.kind === "sample") {
     daw.applyStarterSample(payload.data, channelId);
   } else {
     daw.applyAssetSample(payload.data, channelId);
@@ -178,7 +268,9 @@ function onRackDrop(event: DragEvent): void {
   dragOverChannelId.value = null;
   const payload = parseDropPayload(event);
   if (!payload) return;
-  if (payload.kind === "sample") {
+  if (payload.kind === "preset") {
+    daw.applyInstrumentPreset(payload.data);
+  } else if (payload.kind === "sample") {
     daw.applyStarterSample(payload.data);
   } else {
     daw.applyAssetSample(payload.data);
@@ -304,15 +396,30 @@ function handleTogglePatPlay(): void {
 
       <div class="rack-group">
         <select
-          v-model="newChannelKind"
-          class="rack-select compact"
+          v-model="newChannelSelection"
+          class="rack-select compact instrument-add-select"
+          data-testid="new-channel-select"
           aria-label="New channel instrument"
         >
-          <option value="sampler">Sampler</option>
-          <option value="synth">Subtractive Synth</option>
-          <option value="fm_synth">FM Synth</option>
+          <optgroup label="Classic Engines">
+            <option value="sampler">Sampler</option>
+            <option value="synth">Subtractive Synth</option>
+            <option value="fm_synth">FM Synth</option>
+          </optgroup>
+          <optgroup v-for="group in toolbarPresetGroups" :key="group.id" :label="group.label">
+            <option v-for="preset in group.presets" :key="preset.id" :value="`preset:${preset.id}`">
+              {{ preset.name }}
+            </option>
+          </optgroup>
         </select>
-        <button type="button" class="rack-chip accent" @click="handleAddChannel">+ Channel</button>
+        <button
+          type="button"
+          class="rack-chip accent"
+          data-testid="add-channel-btn"
+          @click="handleAddChannel"
+        >
+          + Channel
+        </button>
       </div>
     </header>
 
@@ -422,11 +529,22 @@ function handleTogglePatPlay(): void {
             type="button"
             class="channel-plate"
             :style="{ '--ch-color': channel.color }"
-            :title="`Audition ${channel.name} (${channel.kind})`"
+            :title="`Audition ${channel.name} (${getChannelBadge(channel)})`"
             @click="onChannelClick(channel)"
           >
             <span class="plate-name">{{ channel.name }}</span>
-            <span class="plate-kind">{{ channel.kind === "fm_synth" ? "FM" : channel.kind }}</span>
+            <span class="plate-kind">{{ getChannelBadge(channel) }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="swap-preset-btn"
+            :data-testid="`swap-preset-btn-${channel.id}`"
+            :title="`Swap instrument preset for ${channel.name}`"
+            :aria-label="`Swap instrument preset for ${channel.name}`"
+            @click.stop="openPresetPicker(channel)"
+          >
+            ⇄
           </button>
 
           <div class="quick-fill-group">
@@ -500,7 +618,7 @@ function handleTogglePatPlay(): void {
       </div>
 
       <div v-if="daw.channels.length === 0" class="rack-empty">
-        Drop a sample from the Browser or click <strong>+ Channel</strong> to begin.
+        Drop an instrument or sample from the Browser, or click <strong>+ Channel</strong> to begin.
       </div>
     </div>
 
@@ -580,9 +698,99 @@ function handleTogglePatPlay(): void {
     </div>
 
     <footer class="rack-drop-hint">
-      Tip: Drag any sample from the left <strong>Browser</strong> onto a channel to swap its sound,
-      or drop anywhere on the rack to add a new sampler channel. Right-click Volume/Pan to automate.
+      Tip: Click <strong>⇄</strong> on any row or drag an instrument/sample from the
+      <strong>Browser</strong> to swap its sound without losing notes. Right-click Volume/Pan to
+      automate.
     </footer>
+
+    <!-- Inline Instrument Preset Picker Modal -->
+    <div
+      v-if="presetPickerChannel"
+      class="preset-picker-backdrop"
+      data-testid="preset-picker-modal"
+      @click.self="closePresetPicker"
+    >
+      <div class="preset-picker-dialog" role="dialog" aria-label="Choose Instrument Preset">
+        <header class="picker-head">
+          <div class="picker-title-wrap">
+            <span class="picker-title">Swap Instrument</span>
+            <span class="picker-sub">Channel: {{ presetPickerChannel.name }}</span>
+          </div>
+          <button type="button" class="picker-close" aria-label="Close" @click="closePresetPicker">
+            ×
+          </button>
+        </header>
+
+        <div class="picker-controls">
+          <input
+            v-model="pickerSearch"
+            type="search"
+            class="picker-search"
+            data-testid="preset-picker-search"
+            placeholder="Search presets (e.g. Grand Piano, Trap 808, Violin, Reese)..."
+            aria-label="Search instrument presets"
+          />
+          <div class="picker-cats">
+            <button
+              type="button"
+              class="picker-cat-btn"
+              :class="{ active: pickerCategory === 'all' }"
+              @click="pickerCategory = 'all'"
+            >
+              All ({{ BUILTIN_INSTRUMENT_PRESETS.length }})
+            </button>
+            <button
+              v-for="cat in INSTRUMENT_CATEGORIES"
+              :key="cat.id"
+              type="button"
+              class="picker-cat-btn"
+              :class="{ active: pickerCategory === cat.id }"
+              :style="{ '--cat-color': cat.color }"
+              @click="pickerCategory = cat.id"
+            >
+              <span class="picker-dot" :style="{ background: cat.color }" />
+              {{ cat.shortLabel }}
+            </button>
+          </div>
+        </div>
+
+        <div class="picker-list">
+          <div
+            v-for="preset in pickerPresets"
+            :key="preset.id"
+            class="picker-row"
+            :class="{
+              active: getChannelPreset(presetPickerChannel)?.id === preset.id,
+            }"
+            :data-testid="`picker-preset-${preset.id}`"
+          >
+            <button
+              type="button"
+              class="picker-audition"
+              :title="`Audition ${preset.name}`"
+              @click="daw.auditionInstrumentPreset(preset)"
+            >
+              <span class="picker-play" :style="{ color: preset.color }">▶</span>
+            </button>
+            <div class="picker-info" @click="selectPresetForChannel(preset)">
+              <div class="picker-name-row">
+                <span class="picker-name">{{ preset.name }}</span>
+                <span class="picker-cat-tag">{{
+                  getCategoryMeta(preset.category).shortLabel
+                }}</span>
+              </div>
+              <div class="picker-desc">{{ preset.description }}</div>
+            </div>
+            <button type="button" class="picker-load-btn" @click="selectPresetForChannel(preset)">
+              Load
+            </button>
+          </div>
+          <p v-if="pickerPresets.length === 0" class="picker-empty">
+            No presets match "{{ pickerSearch }}".
+          </p>
+        </div>
+      </div>
+    </div>
 
     <div
       v-if="autoMenu"
@@ -667,6 +875,10 @@ function handleTogglePatPlay(): void {
   padding: 0.22rem 0.35rem;
 }
 
+.instrument-add-select {
+  max-width: 175px;
+}
+
 .rename-input {
   background: var(--daw-bg-deep);
   border: 1px solid var(--daw-teal);
@@ -730,7 +942,7 @@ function handleTogglePatPlay(): void {
 
 .channel-row {
   display: grid;
-  grid-template-columns: 340px 1fr;
+  grid-template-columns: 368px 1fr;
   align-items: center;
   gap: 0.5rem;
   padding: 0.3rem 0.45rem;
@@ -752,7 +964,7 @@ function handleTogglePatPlay(): void {
 .channel-controls {
   display: flex;
   align-items: center;
-  gap: 0.28rem;
+  gap: 0.26rem;
   min-width: 0;
 }
 
@@ -782,13 +994,13 @@ function handleTogglePatPlay(): void {
 }
 
 .mini-slider {
-  width: 44px;
+  width: 42px;
   accent-color: var(--daw-teal);
   cursor: pointer;
 }
 
 .mini-slider.pan {
-  width: 38px;
+  width: 36px;
   accent-color: var(--daw-sky);
 }
 
@@ -836,10 +1048,30 @@ function handleTogglePatPlay(): void {
 }
 
 .plate-kind {
-  font-size: 0.6rem;
+  font-size: 0.58rem;
   text-transform: uppercase;
   color: var(--daw-text-dim);
   flex-shrink: 0;
+}
+
+.swap-preset-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  border: 1px solid var(--daw-border);
+  background: var(--daw-bg-deep);
+  color: var(--daw-sky);
+  font-size: 0.72rem;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.swap-preset-btn:hover {
+  border-color: var(--daw-sky);
+  background: rgba(56, 189, 248, 0.16);
 }
 
 .quick-fill-group {
@@ -987,6 +1219,231 @@ function handleTogglePatPlay(): void {
 .rack-error {
   margin: 0;
   font-size: 0.78rem;
+}
+
+/* Inline Preset Picker Modal */
+.preset-picker-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: rgba(5, 8, 14, 0.7);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+
+.preset-picker-dialog {
+  width: 100%;
+  max-width: 560px;
+  max-height: 78vh;
+  background: #121722;
+  border: 1px solid #2b3548;
+  border-radius: 10px;
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.65rem 0.85rem;
+  background: #161c2a;
+  border-bottom: 1px solid #242d3e;
+}
+
+.picker-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.picker-title {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.picker-sub {
+  font-size: 0.72rem;
+  color: #94a3b8;
+}
+
+.picker-close {
+  width: 26px;
+  height: 26px;
+  border-radius: 5px;
+  border: 1px solid #2c374c;
+  background: #0d1118;
+  color: #cbd5e1;
+  font-size: 0.95rem;
+  cursor: pointer;
+}
+
+.picker-controls {
+  padding: 0.6rem 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  border-bottom: 1px solid #1f2737;
+}
+
+.picker-search {
+  width: 100%;
+  background: #0b0f17;
+  border: 1px solid #2a3447;
+  border-radius: 6px;
+  color: #f1f5f9;
+  padding: 0.38rem 0.6rem;
+  font-size: 0.78rem;
+}
+
+.picker-search:focus {
+  outline: none;
+  border-color: #38bdf8;
+}
+
+.picker-cats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.28rem;
+}
+
+.picker-cat-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.26rem;
+  padding: 0.2rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid #273145;
+  background: #0d121c;
+  color: #94a3b8;
+  font-size: 0.7rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.picker-cat-btn.active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: var(--cat-color, #38bdf8);
+  color: #f8fafc;
+}
+
+.picker-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.picker-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0.5rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+}
+
+.picker-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.36rem 0.45rem;
+  border-radius: 6px;
+  border: 1px solid #1e2636;
+  background: #0e131d;
+}
+
+.picker-row:hover {
+  border-color: #33415a;
+  background: #151c2b;
+}
+
+.picker-row.active {
+  border-color: #2dd4bf;
+  background: rgba(45, 212, 191, 0.08);
+}
+
+.picker-audition {
+  width: 28px;
+  height: 28px;
+  border-radius: 5px;
+  border: 1px solid #263144;
+  background: #141b29;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.picker-audition:hover {
+  border-color: #38bdf8;
+}
+
+.picker-play {
+  font-size: 0.7rem;
+}
+
+.picker-info {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.picker-name-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.picker-name {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #f1f5f9;
+}
+
+.picker-cat-tag {
+  font-size: 0.6rem;
+  text-transform: uppercase;
+  padding: 0.06rem 0.32rem;
+  border-radius: 3px;
+  background: #1d2638;
+  color: #94a3b8;
+}
+
+.picker-desc {
+  font-size: 0.69rem;
+  color: #8b98ad;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.picker-load-btn {
+  padding: 0.24rem 0.55rem;
+  border-radius: 5px;
+  border: 1px solid rgba(45, 212, 191, 0.5);
+  background: rgba(45, 212, 191, 0.14);
+  color: #5eead4;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.picker-load-btn:hover {
+  background: rgba(45, 212, 191, 0.26);
+}
+
+.picker-empty {
+  text-align: center;
+  padding: 1.2rem;
+  font-size: 0.78rem;
+  color: #7c8aa0;
 }
 
 .rack-auto-menu {

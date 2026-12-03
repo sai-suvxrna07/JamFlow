@@ -433,7 +433,18 @@ export interface PlaylistLane {
 }
 
 export type MixerEffectType =
-  "eq3" | "filter" | "compressor" | "limiter" | "reverb" | "delay" | "chorus" | "distortion";
+  | "eq3"
+  | "filter"
+  | "autofilter"
+  | "compressor"
+  | "limiter"
+  | "reverb"
+  | "delay"
+  | "chorus"
+  | "phaser"
+  | "tremolo"
+  | "distortion"
+  | "bitcrusher";
 
 export interface MixerEffectSlot {
   id: string;
