@@ -27,12 +27,12 @@ Tracked metrics:
 
 ## 2. Uptime Monitoring on `/healthz`
 
-Monitor `https://<your-musico-api>.onrender.com/healthz`, which returns HTTP `200` with `{"status":"ok","service":"musico-api"}`.
+Monitor `https://<your-musico-api>.onrender.com/healthz`, which returns HTTP `200` with `{"status":"ok","service":"musico-api","db":"ok"}`. It stays `200` for Render's health check even when Postgres is down (`"status":"degraded","db":"error"`), so point uptime monitors at `/readyz`, which returns `503` when the database is unreachable. The worker's `/healthz` reports `"db"` the same way.
 
 ### Option A: UptimeRobot (Free Tier — Recommended)
 1. Create a free account at [uptimerobot.com](https://uptimerobot.com).
 2. Click **Add New Monitor**:
-   - **Monitor Type**: `HTTP(s)` (or `Keyword` matching `"status":"ok"`).
+   - **Monitor Type**: `HTTP(s)` on `/readyz` (or `Keyword` matching `"db":"ok"` on `/healthz`).
    - **Friendly Name**: `Musico API (/healthz)`
    - **URL**: `https://<your-musico-api>.onrender.com/healthz`
    - **Monitoring Interval**: `5 minutes` (keeps Render free-tier web service responsive and logs real uptime %).
