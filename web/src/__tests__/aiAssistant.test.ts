@@ -2,7 +2,7 @@ import type { Session } from "@supabase/supabase-js";
 import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { generateMelody, suggestChords } from "../lib/api";
+import { ApiError, generateBeat, generateMelody, suggestChords } from "../lib/api";
 import { useAuthStore } from "../stores/auth";
 import { useTimelineStore } from "../stores/timeline";
 
@@ -104,5 +104,24 @@ describe("Phase 3 AI melody and chords client flow", () => {
       vary_with_llm: false,
     });
     expect(chords.chords[0]?.symbol).toBe("C");
+  });
+
+  it("maps opaque browser Load failed TypeError to a clear retryable ApiError", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(new TypeError("Load failed")));
+
+    await expect(
+      generateBeat("test-token", {
+        prompt: "trap beat",
+        genre: "trap",
+        key: "C minor",
+        bpm: 140,
+        bars: 2,
+      }),
+    ).rejects.toMatchObject({
+      name: "ApiError",
+      status: 0,
+      message: expect.stringContaining("Could not reach the Musico API server"),
+    });
+    expect(new ApiError(0, "x").status).toBe(0);
   });
 });

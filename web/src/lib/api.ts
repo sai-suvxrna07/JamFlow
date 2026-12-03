@@ -107,6 +107,7 @@ export class ApiError extends Error {
 }
 
 const DEFAULT_API_URL = "http://localhost:8000";
+const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
 
 export function getApiBaseUrl(): string {
   return (import.meta.env.VITE_API_URL || DEFAULT_API_URL).replace(/\/+$/, "");
@@ -123,10 +124,47 @@ export async function apiRequest<T>(
     headers.set("Content-Type", "application/json");
   }
 
-  const response = await fetch(`${getApiBaseUrl()}${path}`, {
-    ...options,
-    headers,
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  const externalSignal = options.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  const timeoutId = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, DEFAULT_REQUEST_TIMEOUT_MS);
+
+  let response: Response;
+  try {
+    response = await fetch(`${getApiBaseUrl()}${path}`, {
+      ...options,
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(0, "Request timed out while waiting for the server. Please try again.");
+    }
+    if (
+      err instanceof TypeError ||
+      (err instanceof Error && /load failed|failed to fetch|networkerror/i.test(err.message))
+    ) {
+      throw new ApiError(
+        0,
+        "Could not reach the Musico API server (network interruption or server timeout). Please try again.",
+      );
+    }
+    throw err;
+  } finally {
+    globalThis.clearTimeout(timeoutId);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+  }
 
   if (!response.ok) {
     let detail = `HTTP ${response.status}`;

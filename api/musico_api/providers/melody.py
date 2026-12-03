@@ -33,6 +33,10 @@ def _build_melody_prompt(req: MelodyRequest, retry_feedback: str | None = None) 
     return base
 
 
+_NON_RETRYABLE_STATUS_CODES = frozenset({400, 401, 403, 404})
+_MAX_PROVIDER_ATTEMPTS = 2
+
+
 class OpenAIMelodyProvider:
     name = "openai"
 
@@ -42,7 +46,7 @@ class OpenAIMelodyProvider:
     def generate_raw_json(self, req: MelodyRequest, retry_feedback: str | None = None) -> str:
         prompt = _build_melody_prompt(req, retry_feedback)
         last_err: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(_MAX_PROVIDER_ATTEMPTS):
             try:
                 with httpx.Client(timeout=self.settings.external_request_timeout_s) as client:
                     resp = client.post(
@@ -64,9 +68,15 @@ class OpenAIMelodyProvider:
                     resp.raise_for_status()
                     data: dict[str, Any] = resp.json()
                     return str(data["choices"][0]["message"]["content"])
+            except httpx.HTTPStatusError as exc:
+                last_err = exc
+                if exc.response.status_code in _NON_RETRYABLE_STATUS_CODES:
+                    break
+                if attempt < _MAX_PROVIDER_ATTEMPTS - 1:
+                    time.sleep(0.5 * (2**attempt))
             except Exception as exc:
                 last_err = exc
-                if attempt < 2:
+                if attempt < _MAX_PROVIDER_ATTEMPTS - 1:
                     time.sleep(0.5 * (2**attempt))
         raise RuntimeError(f"OpenAI melody request failed: {last_err}") from last_err
 
@@ -84,7 +94,7 @@ class GeminiMelodyProvider:
             f"{self.settings.gemini_model}:generateContent"
         )
         last_err: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(_MAX_PROVIDER_ATTEMPTS):
             try:
                 with httpx.Client(timeout=self.settings.external_request_timeout_s) as client:
                     resp = client.post(
@@ -98,9 +108,15 @@ class GeminiMelodyProvider:
                     resp.raise_for_status()
                     data: dict[str, Any] = resp.json()
                     return str(data["candidates"][0]["content"]["parts"][0]["text"])
+            except httpx.HTTPStatusError as exc:
+                last_err = exc
+                if exc.response.status_code in _NON_RETRYABLE_STATUS_CODES:
+                    break
+                if attempt < _MAX_PROVIDER_ATTEMPTS - 1:
+                    time.sleep(0.5 * (2**attempt))
             except Exception as exc:
                 last_err = exc
-                if attempt < 2:
+                if attempt < _MAX_PROVIDER_ATTEMPTS - 1:
                     time.sleep(0.5 * (2**attempt))
         raise RuntimeError(f"Gemini melody request failed: {last_err}") from last_err
 
