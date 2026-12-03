@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import base64
+import logging
+import re
 import time
 from typing import Annotated
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -11,15 +14,21 @@ from sqlalchemy.orm import Session
 from musico_api.auth import AuthenticatedUser, get_authed_db, get_current_user
 from musico_api.config import Settings
 from musico_api.models import AiGeneration, Channel, Pattern, PlaylistLane, Project
-from musico_api.providers.base import ChordRequest, MelodyRequest
+from musico_api.providers.base import ChordRequest, MelodyRequest, MelodyResult
 from musico_api.providers.beat_fill import (
     BeatFillRequest,
+    BeatFillResult,
     BeatFillService,
+    RuleBasedMockBeatFillProvider,
     select_beat_fill_provider,
 )
 from musico_api.providers.chords import Music21ChordProvider
 from musico_api.providers.context import AnalyzedProjectContext, ProjectContextAnalyzer
-from musico_api.providers.melody import MelodyGeneratorService, select_melody_provider
+from musico_api.providers.melody import (
+    MelodyGeneratorService,
+    RuleBasedMockMelodyProvider,
+    select_melody_provider,
+)
 from musico_api.quota import consume_generation_quota, get_quota_status
 from musico_api.schemas import (
     AiGeneratedPartRead,
@@ -37,7 +46,14 @@ from musico_api.schemas import (
     QuotaRead,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/ai", tags=["ai"])
+
+_SENSITIVE_KEY_PARAM_RE = re.compile(r"([?&]key=)[^&\s'\"]+", re.IGNORECASE)
+
+
+def _sanitize_error_for_log(exc: Exception) -> str:
+    return _SENSITIVE_KEY_PARAM_RE.sub(r"\1[REDACTED]", str(exc))
 
 
 def _get_settings(request: Request) -> Settings:
@@ -65,20 +81,46 @@ def generate_melody(
     cfg = _get_settings(request)
     qs = consume_generation_quota(db, user.id, daily_limit=cfg.daily_generation_limit)
 
-    override_provider = getattr(request.app.state, "melody_provider_override", None)
-    provider = override_provider or select_melody_provider(cfg)
-    service = MelodyGeneratorService(provider)
+    llm_mode = cfg.llm_provider.lower().strip()
+    melody_req = MelodyRequest(
+        prompt=payload.prompt,
+        key=payload.key,
+        bpm=payload.bpm,
+        bars=payload.bars,
+        time_signature=payload.time_signature,
+    )
 
+    override_provider = getattr(request.app.state, "melody_provider_override", None)
+    provider_name = getattr(override_provider, "name", llm_mode)
     try:
-        result = service.generate(
-            MelodyRequest(
-                prompt=payload.prompt,
-                key=payload.key,
-                bpm=payload.bpm,
-                bars=payload.bars,
-                time_signature=payload.time_signature,
-            )
+        provider = override_provider or select_melody_provider(cfg)
+        provider_name = provider.name
+        service = MelodyGeneratorService(provider)
+        result = service.generate(melody_req)
+    except (RuntimeError, httpx.HTTPError) as exc:
+        logger.warning(
+            "AI melody provider '%s' failed (mode=%s): %s",
+            provider_name,
+            llm_mode,
+            _sanitize_error_for_log(exc),
         )
+        if llm_mode == "auto" and provider_name != "mock":
+            fallback = MelodyGeneratorService(RuleBasedMockMelodyProvider()).generate(melody_req)
+            result = MelodyResult(
+                notes=fallback.notes,
+                midi_bytes=fallback.midi_bytes,
+                provider=fallback.provider,
+                attempts=fallback.attempts,
+                warnings=[
+                    f"Upstream AI provider ({provider_name}) unavailable; "
+                    "used built-in melody generator."
+                ],
+            )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="AI melody provider request failed. Please retry shortly.",
+            ) from exc
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -270,26 +312,72 @@ def generate_beat(
     if payload.include_melody:
         roles.append("lead")
 
+    llm_mode = cfg.llm_provider.lower().strip()
     override_provider = getattr(request.app.state, "beat_fill_provider_override", None)
     provider = override_provider or select_beat_fill_provider(cfg)
     service = BeatFillService(provider)
+    beat_req = BeatFillRequest(
+        mode="beat",
+        prompt=payload.prompt,
+        genre=payload.genre,
+        key=payload.key,
+        bpm=payload.bpm,
+        bars=payload.bars,
+        time_signature=payload.time_signature,
+        scale_lock=payload.scale_lock,
+        target_roles=roles,
+        context=ctx,
+    )
 
     start_ns = time.monotonic_ns()
     try:
-        result = service.generate(
-            BeatFillRequest(
-                mode="beat",
-                prompt=payload.prompt,
-                genre=payload.genre,
-                key=payload.key,
-                bpm=payload.bpm,
-                bars=payload.bars,
-                time_signature=payload.time_signature,
-                scale_lock=payload.scale_lock,
-                target_roles=roles,
-                context=ctx,
-            )
+        result = service.generate(beat_req)
+    except (RuntimeError, httpx.HTTPError) as exc:
+        logger.warning(
+            "AI beat provider '%s' failed (mode=%s): %s",
+            provider.name,
+            llm_mode,
+            _sanitize_error_for_log(exc),
         )
+        if llm_mode == "auto" and provider.name != "mock":
+            fallback = BeatFillService(RuleBasedMockBeatFillProvider()).generate(beat_req)
+            result = BeatFillResult(
+                pattern_name=fallback.pattern_name,
+                step_count=fallback.step_count,
+                length_beats=fallback.length_beats,
+                swing=fallback.swing,
+                parts=fallback.parts,
+                provider=fallback.provider,
+                attempts=fallback.attempts,
+                latency_ms=int((time.monotonic_ns() - start_ns) / 1_000_000),
+                cost_estimate=0.0,
+                warnings=[
+                    *fallback.warnings,
+                    f"Upstream AI provider ({provider.name}) unavailable; "
+                    "used built-in beat generator.",
+                ],
+            )
+        else:
+            elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+            db.add(
+                AiGeneration(
+                    owner_id=user.id,
+                    project_id=payload.project_id,
+                    kind="beat",
+                    provider=provider.name,
+                    prompt=payload.prompt,
+                    attempts=1,
+                    valid=False,
+                    latency_ms=elapsed_ms,
+                    cost_estimate=0.0,
+                    metadata_json={"genre": payload.genre, "error": "upstream_provider_error"},
+                )
+            )
+            db.flush()
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="AI beat provider request failed. Please retry shortly.",
+            ) from exc
     except ValueError as exc:
         elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
         db.add(
@@ -380,27 +468,76 @@ def generate_context_fill(
     )
 
     bars = payload.bar_end - payload.bar_start
+    llm_mode = cfg.llm_provider.lower().strip()
     override_provider = getattr(request.app.state, "beat_fill_provider_override", None)
     provider = override_provider or select_beat_fill_provider(cfg)
     service = BeatFillService(provider)
+    fill_req = BeatFillRequest(
+        mode="fill",
+        prompt=payload.prompt,
+        genre=payload.genre,
+        key=payload.key,
+        bpm=payload.bpm,
+        bars=bars,
+        time_signature=payload.time_signature,
+        scale_lock=payload.scale_lock,
+        target_roles=list(payload.target_roles),
+        fill_mode=payload.fill_mode,
+        context=ctx,
+    )
 
     start_ns = time.monotonic_ns()
     try:
-        result = service.generate(
-            BeatFillRequest(
-                mode="fill",
-                prompt=payload.prompt,
-                genre=payload.genre,
-                key=payload.key,
-                bpm=payload.bpm,
-                bars=bars,
-                time_signature=payload.time_signature,
-                scale_lock=payload.scale_lock,
-                target_roles=list(payload.target_roles),
-                fill_mode=payload.fill_mode,
-                context=ctx,
-            )
+        result = service.generate(fill_req)
+    except (RuntimeError, httpx.HTTPError) as exc:
+        logger.warning(
+            "AI fill provider '%s' failed (mode=%s): %s",
+            provider.name,
+            llm_mode,
+            _sanitize_error_for_log(exc),
         )
+        if llm_mode == "auto" and provider.name != "mock":
+            fallback = BeatFillService(RuleBasedMockBeatFillProvider()).generate(fill_req)
+            result = BeatFillResult(
+                pattern_name=fallback.pattern_name,
+                step_count=fallback.step_count,
+                length_beats=fallback.length_beats,
+                swing=fallback.swing,
+                parts=fallback.parts,
+                provider=fallback.provider,
+                attempts=fallback.attempts,
+                latency_ms=int((time.monotonic_ns() - start_ns) / 1_000_000),
+                cost_estimate=0.0,
+                warnings=[
+                    *fallback.warnings,
+                    f"Upstream AI provider ({provider.name}) unavailable; "
+                    "used built-in fill generator.",
+                ],
+            )
+        else:
+            elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+            db.add(
+                AiGeneration(
+                    owner_id=user.id,
+                    project_id=payload.project_id,
+                    kind="fill",
+                    provider=provider.name,
+                    prompt=payload.prompt,
+                    attempts=1,
+                    valid=False,
+                    latency_ms=elapsed_ms,
+                    cost_estimate=0.0,
+                    metadata_json={
+                        "fill_mode": payload.fill_mode,
+                        "error": "upstream_provider_error",
+                    },
+                )
+            )
+            db.flush()
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="AI context fill provider request failed. Please retry shortly.",
+            ) from exc
     except ValueError as exc:
         elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
         db.add(

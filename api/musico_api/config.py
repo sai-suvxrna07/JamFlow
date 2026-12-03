@@ -30,8 +30,8 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
     openai_model: str = "gpt-4o-mini"
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-2.0-flash"
-    external_request_timeout_s: float = 20.0
+    gemini_model: str = "gemini-2.5-flash"
+    external_request_timeout_s: float = 15.0
 
     # GPU job guardrails — disabled until owner provides key & explicit budget cap
     enable_paid_gpu: bool = False
