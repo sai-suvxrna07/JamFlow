@@ -5,28 +5,47 @@ import { SILENT_METER, StereoMeterTap, type StereoMeterReading } from "./meterWo
 
 export const MAX_FX_SLOTS = 6;
 
+export type FxCategory = "Tone & Filter" | "Dynamics" | "Drive & Lo-Fi" | "Modulation" | "Space";
+
+export interface FxParamOption {
+  value: string;
+  label: string;
+}
+
 export interface FxParamSpec {
   key: string;
   label: string;
+  kind?: "range" | "select";
   min: number;
   max: number;
   step: number;
-  defaultValue: number;
+  defaultValue: number | string;
   unit?: string;
+  options?: FxParamOption[];
 }
 
 export interface FxCatalogEntry {
   type: MixerEffectType;
   label: string;
+  category: FxCategory;
   defaultWet: number;
   defaultParams: Record<string, number | string>;
   paramSpecs: FxParamSpec[];
 }
 
+export const FX_CATEGORY_ORDER: FxCategory[] = [
+  "Tone & Filter",
+  "Dynamics",
+  "Drive & Lo-Fi",
+  "Modulation",
+  "Space",
+];
+
 export const FX_CATALOG: FxCatalogEntry[] = [
   {
     type: "eq3",
     label: "3-Band EQ",
+    category: "Tone & Filter",
     defaultWet: 1,
     defaultParams: { low: 0, mid: 0, high: 0 },
     paramSpecs: [
@@ -38,9 +57,24 @@ export const FX_CATALOG: FxCatalogEntry[] = [
   {
     type: "filter",
     label: "Filter",
+    category: "Tone & Filter",
     defaultWet: 1,
-    defaultParams: { frequency: 2400, Q: 1.2, filterType: "lowpass" },
+    defaultParams: { filterType: "lowpass", frequency: 2400, Q: 1.2 },
     paramSpecs: [
+      {
+        key: "filterType",
+        label: "Mode",
+        kind: "select",
+        min: 0,
+        max: 2,
+        step: 1,
+        defaultValue: "lowpass",
+        options: [
+          { value: "lowpass", label: "Lowpass" },
+          { value: "highpass", label: "Highpass" },
+          { value: "bandpass", label: "Bandpass" },
+        ],
+      },
       {
         key: "frequency",
         label: "Cutoff",
@@ -54,8 +88,46 @@ export const FX_CATALOG: FxCatalogEntry[] = [
     ],
   },
   {
+    type: "autofilter",
+    label: "Filter Sweep",
+    category: "Tone & Filter",
+    defaultWet: 0.75,
+    defaultParams: { frequency: 0.6, baseFrequency: 240, octaves: 3.2, depth: 0.85 },
+    paramSpecs: [
+      {
+        key: "frequency",
+        label: "Rate",
+        min: 0.08,
+        max: 8,
+        step: 0.05,
+        defaultValue: 0.6,
+        unit: "Hz",
+      },
+      {
+        key: "baseFrequency",
+        label: "Base",
+        min: 80,
+        max: 2400,
+        step: 20,
+        defaultValue: 240,
+        unit: "Hz",
+      },
+      {
+        key: "octaves",
+        label: "Range",
+        min: 0.5,
+        max: 5,
+        step: 0.2,
+        defaultValue: 3.2,
+        unit: "oct",
+      },
+      { key: "depth", label: "Depth", min: 0, max: 1, step: 0.05, defaultValue: 0.85 },
+    ],
+  },
+  {
     type: "compressor",
     label: "Compressor",
+    category: "Dynamics",
     defaultWet: 1,
     defaultParams: { threshold: -18, ratio: 4, attack: 0.01, release: 0.18 },
     paramSpecs: [
@@ -92,6 +164,7 @@ export const FX_CATALOG: FxCatalogEntry[] = [
   {
     type: "limiter",
     label: "Limiter",
+    category: "Dynamics",
     defaultWet: 1,
     defaultParams: { threshold: -1 },
     paramSpecs: [
@@ -107,44 +180,38 @@ export const FX_CATALOG: FxCatalogEntry[] = [
     ],
   },
   {
-    type: "reverb",
-    label: "Reverb",
+    type: "distortion",
+    label: "Saturation",
+    category: "Drive & Lo-Fi",
     defaultWet: 0.35,
-    defaultParams: { roomSize: 0.72, dampening: 3200 },
+    defaultParams: { distortion: 0.35 },
     paramSpecs: [
-      { key: "roomSize", label: "Size", min: 0.05, max: 0.98, step: 0.02, defaultValue: 0.72 },
+      { key: "distortion", label: "Drive", min: 0, max: 1, step: 0.02, defaultValue: 0.35 },
+    ],
+  },
+  {
+    type: "bitcrusher",
+    label: "Bitcrusher / Lo-Fi",
+    category: "Drive & Lo-Fi",
+    defaultWet: 0.55,
+    defaultParams: { bits: 6, tone: 4200 },
+    paramSpecs: [
+      { key: "bits", label: "Bits", min: 2, max: 12, step: 1, defaultValue: 6, unit: "b" },
       {
-        key: "dampening",
-        label: "Damp",
-        min: 400,
-        max: 10000,
+        key: "tone",
+        label: "Tone",
+        min: 600,
+        max: 14000,
         step: 100,
-        defaultValue: 3200,
+        defaultValue: 4200,
         unit: "Hz",
       },
     ],
   },
   {
-    type: "delay",
-    label: "Stereo Delay",
-    defaultWet: 0.3,
-    defaultParams: { delayTime: 0.25, feedback: 0.35 },
-    paramSpecs: [
-      {
-        key: "delayTime",
-        label: "Time",
-        min: 0.04,
-        max: 1.0,
-        step: 0.01,
-        defaultValue: 0.25,
-        unit: "s",
-      },
-      { key: "feedback", label: "Fdbk", min: 0, max: 0.85, step: 0.02, defaultValue: 0.35 },
-    ],
-  },
-  {
     type: "chorus",
     label: "Chorus",
+    category: "Modulation",
     defaultWet: 0.4,
     defaultParams: { frequency: 2.2, depth: 0.65, delayTime: 3.5 },
     paramSpecs: [
@@ -170,12 +237,90 @@ export const FX_CATALOG: FxCatalogEntry[] = [
     ],
   },
   {
-    type: "distortion",
-    label: "Saturation",
-    defaultWet: 0.35,
-    defaultParams: { distortion: 0.35 },
+    type: "phaser",
+    label: "Phaser",
+    category: "Modulation",
+    defaultWet: 0.5,
+    defaultParams: { frequency: 0.6, octaves: 3, baseFrequency: 420, Q: 6 },
     paramSpecs: [
-      { key: "distortion", label: "Drive", min: 0, max: 1, step: 0.02, defaultValue: 0.35 },
+      {
+        key: "frequency",
+        label: "Rate",
+        min: 0.1,
+        max: 6,
+        step: 0.1,
+        defaultValue: 0.6,
+        unit: "Hz",
+      },
+      { key: "octaves", label: "Sweep", min: 1, max: 5, step: 0.5, defaultValue: 3, unit: "oct" },
+      {
+        key: "baseFrequency",
+        label: "Base",
+        min: 120,
+        max: 1800,
+        step: 20,
+        defaultValue: 420,
+        unit: "Hz",
+      },
+      { key: "Q", label: "Res", min: 1, max: 14, step: 0.5, defaultValue: 6 },
+    ],
+  },
+  {
+    type: "tremolo",
+    label: "Stereo Tremolo",
+    category: "Modulation",
+    defaultWet: 0.7,
+    defaultParams: { frequency: 4.5, depth: 0.65, spread: 160 },
+    paramSpecs: [
+      {
+        key: "frequency",
+        label: "Rate",
+        min: 0.4,
+        max: 16,
+        step: 0.2,
+        defaultValue: 4.5,
+        unit: "Hz",
+      },
+      { key: "depth", label: "Depth", min: 0, max: 1, step: 0.05, defaultValue: 0.65 },
+      { key: "spread", label: "Spread", min: 0, max: 180, step: 10, defaultValue: 160, unit: "°" },
+    ],
+  },
+  {
+    type: "reverb",
+    label: "Lush Reverb",
+    category: "Space",
+    defaultWet: 0.35,
+    defaultParams: { roomSize: 0.72, dampening: 3200 },
+    paramSpecs: [
+      { key: "roomSize", label: "Size", min: 0.05, max: 0.98, step: 0.02, defaultValue: 0.72 },
+      {
+        key: "dampening",
+        label: "Damp",
+        min: 400,
+        max: 10000,
+        step: 100,
+        defaultValue: 3200,
+        unit: "Hz",
+      },
+    ],
+  },
+  {
+    type: "delay",
+    label: "Stereo Delay",
+    category: "Space",
+    defaultWet: 0.3,
+    defaultParams: { delayTime: 0.25, feedback: 0.35 },
+    paramSpecs: [
+      {
+        key: "delayTime",
+        label: "Time",
+        min: 0.04,
+        max: 1.0,
+        step: 0.01,
+        defaultValue: 0.25,
+        unit: "s",
+      },
+      { key: "feedback", label: "Fdbk", min: 0, max: 0.85, step: 0.02, defaultValue: 0.35 },
     ],
   },
 ];
@@ -278,9 +423,17 @@ export function wouldCreateSendCycle(
   return validateSendGraph(simulated);
 }
 
+interface FxNodeHandle {
+  input: Tone.ToneAudioNode;
+  output: Tone.ToneAudioNode;
+  primaryNode: Record<string, unknown>;
+  update: (slot: MixerEffectSlot) => void;
+  dispose: () => void;
+}
+
 interface InsertBusNodes {
   input: Tone.Gain;
-  fxChain: Tone.ToneAudioNode[];
+  fxChain: FxNodeHandle[];
   fxSlotIds: string[];
   fxSignature: string;
   widener: Tone.StereoWidener;
@@ -294,41 +447,190 @@ function buildFxSignature(slots: MixerEffectSlot[]): string {
   return slots.map((s) => `${s.id}:${s.type}:${s.enabled ? 1 : 0}`).join("|");
 }
 
-function createToneEffectNode(slot: MixerEffectSlot): Tone.ToneAudioNode {
+function buildQuantizerCurve(bits: number): Float32Array {
+  const clampedBits = Math.max(2, Math.min(12, Math.round(bits)));
+  const steps = Math.pow(2, clampedBits - 1);
+  const length = 1025;
+  const curve = new Float32Array(length);
+  for (let i = 0; i < length; i++) {
+    const x = (i / (length - 1)) * 2 - 1;
+    curve[i] = Math.round(x * steps) / steps;
+  }
+  return curve;
+}
+
+function wrapSingleNode(
+  node: Tone.ToneAudioNode,
+  update: (slot: MixerEffectSlot) => void,
+): FxNodeHandle {
+  return {
+    input: node,
+    output: node,
+    primaryNode: node as unknown as Record<string, unknown>,
+    update,
+    dispose: () => {
+      try {
+        node.disconnect();
+        node.dispose();
+      } catch {
+        // ignore
+      }
+    },
+  };
+}
+
+function createBitcrusherHandle(slot: MixerEffectSlot): FxNodeHandle {
+  const p = slot.params ?? {};
+  let currentBits = Math.max(2, Math.min(12, Math.round(Number(p.bits ?? 6))));
+  const input = new Tone.Gain(1);
+  const shaper = new Tone.WaveShaper(buildQuantizerCurve(currentBits));
+  const toneFilter = new Tone.Filter({
+    type: "lowpass",
+    frequency: Math.max(400, Math.min(16000, Number(p.tone ?? 4200))),
+    Q: 0.9,
+  });
+  const crossfade = new Tone.CrossFade(Math.max(0, Math.min(1, slot.wet)));
+
+  input.connect(crossfade.a);
+  input.connect(shaper);
+  shaper.connect(toneFilter);
+  toneFilter.connect(crossfade.b);
+
+  return {
+    input,
+    output: crossfade,
+    primaryNode: {
+      wet: crossfade.fade,
+      tone: toneFilter.frequency,
+    },
+    update: (nextSlot) => {
+      const np = nextSlot.params ?? {};
+      const nextBits = Math.max(2, Math.min(12, Math.round(Number(np.bits ?? 6))));
+      if (nextBits !== currentBits) {
+        currentBits = nextBits;
+        shaper.setMap((val) => {
+          const steps = Math.pow(2, nextBits - 1);
+          return Math.round(val * steps) / steps;
+        });
+      }
+      toneFilter.frequency.value = Math.max(400, Math.min(16000, Number(np.tone ?? 4200)));
+      crossfade.fade.value = Math.max(0, Math.min(1, nextSlot.wet));
+    },
+    dispose: () => {
+      for (const n of [input, shaper, toneFilter, crossfade]) {
+        try {
+          n.disconnect();
+          n.dispose();
+        } catch {
+          // ignore
+        }
+      }
+    },
+  };
+}
+
+function createToneEffectHandle(slot: MixerEffectSlot): FxNodeHandle {
   const p = slot.params ?? {};
   switch (slot.type) {
-    case "eq3":
-      return new Tone.EQ3({
+    case "eq3": {
+      const eq = new Tone.EQ3({
         low: Number(p.low ?? 0),
         mid: Number(p.mid ?? 0),
         high: Number(p.high ?? 0),
       });
-    case "filter":
-      return new Tone.Filter({
+      return wrapSingleNode(eq, (s) => {
+        const sp = s.params ?? {};
+        eq.low.value = Number(sp.low ?? 0);
+        eq.mid.value = Number(sp.mid ?? 0);
+        eq.high.value = Number(sp.high ?? 0);
+      });
+    }
+    case "filter": {
+      const flt = new Tone.Filter({
         frequency: Math.max(40, Math.min(18000, Number(p.frequency ?? 2400))),
         Q: Math.max(0.2, Math.min(18, Number(p.Q ?? 1.2))),
         type: (String(p.filterType ?? "lowpass") as BiquadFilterType) || "lowpass",
       });
-    case "compressor":
-      return new Tone.Compressor({
+      return wrapSingleNode(flt, (s) => {
+        const sp = s.params ?? {};
+        flt.frequency.value = Math.max(40, Math.min(18000, Number(sp.frequency ?? 2400)));
+        flt.Q.value = Math.max(0.2, Math.min(18, Number(sp.Q ?? 1.2)));
+        const nextType = String(sp.filterType ?? "lowpass") as BiquadFilterType;
+        if (["lowpass", "highpass", "bandpass"].includes(nextType) && flt.type !== nextType) {
+          flt.type = nextType;
+        }
+      });
+    }
+    case "autofilter": {
+      const af = new Tone.AutoFilter({
+        frequency: Math.max(0.05, Math.min(12, Number(p.frequency ?? 0.6))),
+        baseFrequency: Math.max(60, Math.min(4000, Number(p.baseFrequency ?? 240))),
+        octaves: Math.max(0.5, Math.min(6, Number(p.octaves ?? 3.2))),
+        depth: Math.max(0, Math.min(1, Number(p.depth ?? 0.85))),
+        wet: Math.max(0, Math.min(1, slot.wet)),
+      });
+      try {
+        af.start();
+      } catch {
+        // ignore in restricted contexts
+      }
+      return wrapSingleNode(af, (s) => {
+        const sp = s.params ?? {};
+        af.frequency.value = Math.max(0.05, Math.min(12, Number(sp.frequency ?? 0.6)));
+        af.baseFrequency = Math.max(60, Math.min(4000, Number(sp.baseFrequency ?? 240)));
+        af.octaves = Math.max(0.5, Math.min(6, Number(sp.octaves ?? 3.2)));
+        af.depth.value = Math.max(0, Math.min(1, Number(sp.depth ?? 0.85)));
+        af.wet.value = Math.max(0, Math.min(1, s.wet));
+      });
+    }
+    case "compressor": {
+      const comp = new Tone.Compressor({
         threshold: Math.max(-60, Math.min(0, Number(p.threshold ?? -18))),
         ratio: Math.max(1, Math.min(20, Number(p.ratio ?? 4))),
         attack: Math.max(0.001, Math.min(1, Number(p.attack ?? 0.01))),
         release: Math.max(0.01, Math.min(1, Number(p.release ?? 0.18))),
       });
-    case "limiter":
-      return new Tone.Limiter(Math.max(-24, Math.min(0, Number(p.threshold ?? -1))));
-    case "reverb":
-      return new Tone.JCReverb({
-        roomSize: Math.max(0.05, Math.min(0.95, Number(p.roomSize ?? 0.72))),
+      return wrapSingleNode(comp, (s) => {
+        const sp = s.params ?? {};
+        comp.threshold.value = Math.max(-60, Math.min(0, Number(sp.threshold ?? -18)));
+        comp.ratio.value = Math.max(1, Math.min(20, Number(sp.ratio ?? 4)));
+        comp.attack.value = Math.max(0.001, Math.min(1, Number(sp.attack ?? 0.01)));
+        comp.release.value = Math.max(0.01, Math.min(1, Number(sp.release ?? 0.18)));
+      });
+    }
+    case "limiter": {
+      const lim = new Tone.Limiter(Math.max(-24, Math.min(0, Number(p.threshold ?? -1))));
+      return wrapSingleNode(lim, (s) => {
+        const sp = s.params ?? {};
+        lim.threshold.value = Math.max(-24, Math.min(0, Number(sp.threshold ?? -1)));
+      });
+    }
+    case "reverb": {
+      const verb = new Tone.Freeverb({
+        roomSize: Math.max(0.05, Math.min(0.98, Number(p.roomSize ?? 0.72))),
+        dampening: Math.max(400, Math.min(12000, Number(p.dampening ?? 3200))),
         wet: Math.max(0, Math.min(1, slot.wet)),
       });
-    case "delay":
-      return new Tone.FeedbackDelay({
+      return wrapSingleNode(verb, (s) => {
+        const sp = s.params ?? {};
+        verb.roomSize.value = Math.max(0.05, Math.min(0.98, Number(sp.roomSize ?? 0.72)));
+        verb.dampening = Math.max(400, Math.min(12000, Number(sp.dampening ?? 3200)));
+        verb.wet.value = Math.max(0, Math.min(1, s.wet));
+      });
+    }
+    case "delay": {
+      const del = new Tone.PingPongDelay({
         delayTime: Math.max(0.02, Math.min(1, Number(p.delayTime ?? 0.25))),
         feedback: Math.max(0, Math.min(0.9, Number(p.feedback ?? 0.35))),
         wet: Math.max(0, Math.min(1, slot.wet)),
       });
+      return wrapSingleNode(del, (s) => {
+        const sp = s.params ?? {};
+        del.delayTime.value = Math.max(0.02, Math.min(1, Number(sp.delayTime ?? 0.25)));
+        del.feedback.value = Math.max(0, Math.min(0.9, Number(sp.feedback ?? 0.35)));
+        del.wet.value = Math.max(0, Math.min(1, s.wet));
+      });
+    }
     case "chorus": {
       const chorus = new Tone.Chorus({
         frequency: Math.max(0.1, Math.min(10, Number(p.frequency ?? 2.2))),
@@ -336,48 +638,70 @@ function createToneEffectNode(slot: MixerEffectSlot): Tone.ToneAudioNode {
         delayTime: Math.max(1, Math.min(12, Number(p.delayTime ?? 3.5))),
         wet: Math.max(0, Math.min(1, slot.wet)),
       });
-      chorus.start();
-      return chorus;
+      try {
+        chorus.start();
+      } catch {
+        // ignore
+      }
+      return wrapSingleNode(chorus, (s) => {
+        const sp = s.params ?? {};
+        chorus.frequency.value = Math.max(0.1, Math.min(10, Number(sp.frequency ?? 2.2)));
+        chorus.depth = Math.max(0, Math.min(1, Number(sp.depth ?? 0.65)));
+        chorus.delayTime = Math.max(1, Math.min(12, Number(sp.delayTime ?? 3.5)));
+        chorus.wet.value = Math.max(0, Math.min(1, s.wet));
+      });
     }
-    case "distortion":
-      return new Tone.Distortion({
-        distortion: Math.max(0, Math.min(1, Number(p.distortion ?? 0.35))),
+    case "phaser": {
+      const phaser = new Tone.Phaser({
+        frequency: Math.max(0.1, Math.min(10, Number(p.frequency ?? 0.6))),
+        octaves: Math.max(0.5, Math.min(6, Number(p.octaves ?? 3))),
+        baseFrequency: Math.max(100, Math.min(3000, Number(p.baseFrequency ?? 420))),
+        Q: Math.max(0.5, Math.min(16, Number(p.Q ?? 6))),
         wet: Math.max(0, Math.min(1, slot.wet)),
       });
-  }
-}
-
-function updateToneEffectParams(node: Tone.ToneAudioNode, slot: MixerEffectSlot): void {
-  const p = slot.params ?? {};
-  try {
-    if (slot.type === "eq3" && node instanceof Tone.EQ3) {
-      node.low.value = Number(p.low ?? 0);
-      node.mid.value = Number(p.mid ?? 0);
-      node.high.value = Number(p.high ?? 0);
-    } else if (slot.type === "filter" && node instanceof Tone.Filter) {
-      node.frequency.value = Math.max(40, Math.min(18000, Number(p.frequency ?? 2400)));
-      node.Q.value = Math.max(0.2, Math.min(18, Number(p.Q ?? 1.2)));
-    } else if (slot.type === "compressor" && node instanceof Tone.Compressor) {
-      node.threshold.value = Math.max(-60, Math.min(0, Number(p.threshold ?? -18)));
-      node.ratio.value = Math.max(1, Math.min(20, Number(p.ratio ?? 4)));
-    } else if (slot.type === "limiter" && node instanceof Tone.Limiter) {
-      node.threshold.value = Math.max(-24, Math.min(0, Number(p.threshold ?? -1)));
-    } else if (slot.type === "reverb" && node instanceof Tone.JCReverb) {
-      node.roomSize.value = Math.max(0.05, Math.min(0.95, Number(p.roomSize ?? 0.72)));
-      node.wet.value = Math.max(0, Math.min(1, slot.wet));
-    } else if (slot.type === "delay" && node instanceof Tone.FeedbackDelay) {
-      node.delayTime.value = Math.max(0.02, Math.min(1, Number(p.delayTime ?? 0.25)));
-      node.feedback.value = Math.max(0, Math.min(0.9, Number(p.feedback ?? 0.35)));
-      node.wet.value = Math.max(0, Math.min(1, slot.wet));
-    } else if (slot.type === "chorus" && node instanceof Tone.Chorus) {
-      node.depth = Math.max(0, Math.min(1, Number(p.depth ?? 0.65)));
-      node.wet.value = Math.max(0, Math.min(1, slot.wet));
-    } else if (slot.type === "distortion" && node instanceof Tone.Distortion) {
-      node.distortion = Math.max(0, Math.min(1, Number(p.distortion ?? 0.35)));
-      node.wet.value = Math.max(0, Math.min(1, slot.wet));
+      return wrapSingleNode(phaser, (s) => {
+        const sp = s.params ?? {};
+        phaser.frequency.value = Math.max(0.1, Math.min(10, Number(sp.frequency ?? 0.6)));
+        phaser.octaves = Math.max(0.5, Math.min(6, Number(sp.octaves ?? 3)));
+        phaser.baseFrequency = Math.max(100, Math.min(3000, Number(sp.baseFrequency ?? 420)));
+        phaser.Q.value = Math.max(0.5, Math.min(16, Number(sp.Q ?? 6)));
+        phaser.wet.value = Math.max(0, Math.min(1, s.wet));
+      });
     }
-  } catch {
-    // Ignore transient AudioParam bounds in headless browsers
+    case "tremolo": {
+      const trem = new Tone.Tremolo({
+        frequency: Math.max(0.2, Math.min(20, Number(p.frequency ?? 4.5))),
+        depth: Math.max(0, Math.min(1, Number(p.depth ?? 0.65))),
+        spread: Math.max(0, Math.min(180, Number(p.spread ?? 160))),
+        wet: Math.max(0, Math.min(1, slot.wet)),
+      });
+      try {
+        trem.start();
+      } catch {
+        // ignore
+      }
+      return wrapSingleNode(trem, (s) => {
+        const sp = s.params ?? {};
+        trem.frequency.value = Math.max(0.2, Math.min(20, Number(sp.frequency ?? 4.5)));
+        trem.depth.value = Math.max(0, Math.min(1, Number(sp.depth ?? 0.65)));
+        trem.spread = Math.max(0, Math.min(180, Number(sp.spread ?? 160)));
+        trem.wet.value = Math.max(0, Math.min(1, s.wet));
+      });
+    }
+    case "distortion": {
+      const dist = new Tone.Distortion({
+        distortion: Math.max(0, Math.min(1, Number(p.distortion ?? 0.35))),
+        oversample: "2x",
+        wet: Math.max(0, Math.min(1, slot.wet)),
+      });
+      return wrapSingleNode(dist, (s) => {
+        const sp = s.params ?? {};
+        dist.distortion = Math.max(0, Math.min(1, Number(sp.distortion ?? 0.35)));
+        dist.wet.value = Math.max(0, Math.min(1, s.wet));
+      });
+    }
+    case "bitcrusher":
+      return createBitcrusherHandle(slot);
   }
 }
 
@@ -468,16 +792,20 @@ export class MixerGraph {
       bus.widener.width.value = Math.max(0, Math.min(1, ins.stereo_width * 0.5));
 
       // 2. FX chain rebuild only when slot order/types/enabled changed
-      const enabledSlots = ins.effects_json.filter((s) => s.enabled).slice(0, 6);
+      const enabledSlots = ins.effects_json.filter((s) => s.enabled).slice(0, MAX_FX_SLOTS);
       const nextSig = buildFxSignature(enabledSlots);
       if (nextSig !== bus.fxSignature) {
         this.rebuildFxChain(bus, enabledSlots, nextSig);
       } else {
         for (let i = 0; i < enabledSlots.length; i++) {
-          const node = bus.fxChain[i];
+          const handle = bus.fxChain[i];
           const slot = enabledSlots[i];
-          if (node && slot) {
-            updateToneEffectParams(node, slot);
+          if (handle && slot) {
+            try {
+              handle.update(slot);
+            } catch {
+              // Ignore transient AudioParam bounds in headless browsers
+            }
           }
         }
       }
@@ -497,13 +825,8 @@ export class MixerGraph {
     } catch {
       // ignore
     }
-    for (const oldNode of bus.fxChain) {
-      try {
-        oldNode.disconnect();
-        oldNode.dispose();
-      } catch {
-        // ignore
-      }
+    for (const oldHandle of bus.fxChain) {
+      oldHandle.dispose();
     }
     bus.fxChain = [];
     bus.fxSlotIds = [];
@@ -512,10 +835,10 @@ export class MixerGraph {
     let cursor: Tone.ToneAudioNode = bus.input;
     for (const slot of enabledSlots) {
       try {
-        const fxNode = createToneEffectNode(slot);
-        cursor.connect(fxNode);
-        cursor = fxNode;
-        bus.fxChain.push(fxNode);
+        const fxHandle = createToneEffectHandle(slot);
+        cursor.connect(fxHandle.input);
+        cursor = fxHandle.output;
+        bus.fxChain.push(fxHandle);
         bus.fxSlotIds.push(slot.id);
       } catch {
         // Skip effect if WebAudio node fails in headless environment
@@ -648,9 +971,9 @@ export class MixerGraph {
       if (!bus || !slotId) return;
       const slotPos = bus.fxSlotIds.indexOf(slotId);
       if (slotPos < 0) return;
-      const node = bus.fxChain[slotPos];
-      if (!node) return;
-      const paramObj = (node as unknown as Record<string, unknown>)[paramPath];
+      const handle = bus.fxChain[slotPos];
+      if (!handle) return;
+      const paramObj = handle.primaryNode[paramPath];
       if (paramObj && typeof paramObj === "object" && "value" in paramObj) {
         applyParam(
           paramObj as {

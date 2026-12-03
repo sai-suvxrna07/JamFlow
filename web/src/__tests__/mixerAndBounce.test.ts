@@ -55,7 +55,40 @@ describe("Mixer DAG sends & FX rack helpers", () => {
     const moved = reorderEffects(original, 2, 0);
     expect(moved.map((s) => s.type)).toEqual(["compressor", "eq3", "delay"]);
     expect(original.map((s) => s.type)).toEqual(["eq3", "delay", "compressor"]);
-    expect(FX_CATALOG.length).toBe(8);
+    expect(FX_CATALOG.length).toBe(12);
+    expect(FX_CATALOG.map((e) => e.type)).toEqual(
+      expect.arrayContaining([
+        "eq3",
+        "filter",
+        "autofilter",
+        "compressor",
+        "limiter",
+        "distortion",
+        "bitcrusher",
+        "chorus",
+        "phaser",
+        "tremolo",
+        "reverb",
+        "delay",
+      ]),
+    );
+  });
+
+  it("creates musical defaults for all new Mixer FX types", () => {
+    const phaser = createDefaultEffectSlot("phaser");
+    expect(phaser.params).toMatchObject({ frequency: 0.6, octaves: 3, baseFrequency: 420, Q: 6 });
+
+    const crush = createDefaultEffectSlot("bitcrusher");
+    expect(crush.params).toMatchObject({ bits: 6, tone: 4200 });
+
+    const autoFlt = createDefaultEffectSlot("autofilter");
+    expect(autoFlt.params).toMatchObject({ frequency: 0.6, baseFrequency: 240 });
+
+    const trem = createDefaultEffectSlot("tremolo");
+    expect(trem.params).toMatchObject({ frequency: 4.5, depth: 0.65, spread: 160 });
+
+    const flt = createDefaultEffectSlot("filter");
+    expect(flt.params.filterType).toBe("lowpass");
   });
 });
 

@@ -2,6 +2,7 @@ import * as Tone from "tone";
 
 import type { AutomationClip, Channel, MixerInsert, Pattern, PlaylistLane } from "../api";
 import { compileSongAutomationEvents, resolveAutomatedParamAtBeat } from "./automationScheduler";
+import { getChannelPreset } from "./presets";
 import {
   compilePatternSchedule,
   compileSongSchedule,
@@ -199,16 +200,32 @@ export function synthesizeEventsToStereoPcm(
     const durFrames = Math.max(64, Math.round(ev.durationBeats * secPerBeat * sampleRate));
     const endFrame = Math.min(totalFrames, startFrame + durFrames);
     const freq = midiToFreq(ev.pitch);
-    const isPerc = ch?.kind === "sampler" || ch?.kind === "drum_kit";
+    const preset = ch ? getChannelPreset(ch) : null;
+    const isPerc =
+      ch?.kind === "sampler" ||
+      ch?.kind === "drum_kit" ||
+      preset?.category === "drums_perc" ||
+      preset?.category === "fx_textures";
+    const isSub = preset?.category === "bass_808";
+    const isPadOrStrings =
+      preset?.category === "strings_orchestral" || Boolean(preset?.id.includes("pad"));
 
     for (let f = startFrame; f < endFrame; f++) {
       const t = (f - startFrame) / sampleRate;
       const env = isPerc
         ? Math.exp(-t * 14)
-        : Math.min(1, t / 0.01) * Math.min(1, (endFrame - f) / (sampleRate * 0.02 + 1));
+        : isPadOrStrings
+          ? Math.min(1, t / 0.08) * Math.min(1, (endFrame - f) / (sampleRate * 0.04 + 1))
+          : Math.min(1, t / 0.01) * Math.min(1, (endFrame - f) / (sampleRate * 0.02 + 1));
       const sample = isPerc
         ? Math.sin(2 * Math.PI * (freq * 0.35 * Math.exp(-t * 10) + 45) * t) * env
-        : (Math.sin(2 * Math.PI * freq * t) * 0.7 + Math.sin(4 * Math.PI * freq * t) * 0.3) * env;
+        : isSub
+          ? (Math.sin(2 * Math.PI * freq * t) * 0.85 + Math.sin(4 * Math.PI * freq * t) * 0.15) *
+            env
+          : (Math.sin(2 * Math.PI * freq * t) * 0.65 +
+              Math.sin(4 * Math.PI * freq * t) * 0.25 +
+              Math.sin(6 * Math.PI * freq * t) * 0.1) *
+            env;
       left[f] = (left[f] ?? 0) + sample * gainL;
       right[f] = (right[f] ?? 0) + sample * gainR;
     }
@@ -303,13 +320,26 @@ export async function renderDawToWavBytes(options: BounceWavOptions): Promise<Ui
             const chGain = new Tone.Gain(ch.volume).connect(chPan);
             channelPanById.set(ch.id, chPan);
             channelGainById.set(ch.id, chGain);
+            const preset = getChannelPreset(ch);
+            const oscType =
+              preset?.category === "bass_808"
+                ? "sine"
+                : preset?.category === "pianos_keys"
+                  ? "triangle"
+                  : ch.kind === "synth"
+                    ? "sawtooth"
+                    : "triangle";
+            const isPercussive =
+              ch.kind === "sampler" || ch.kind === "drum_kit" || preset?.category === "drums_perc";
+            const isSlow =
+              preset?.category === "strings_orchestral" || Boolean(preset?.id.includes("pad"));
             const synth = new Tone.PolySynth(Tone.Synth, {
-              oscillator: { type: ch.kind === "synth" ? "sawtooth" : "triangle" },
+              oscillator: { type: oscType },
               envelope: {
-                attack: ch.kind === "sampler" || ch.kind === "drum_kit" ? 0.003 : 0.015,
-                decay: ch.kind === "sampler" || ch.kind === "drum_kit" ? 0.14 : 0.2,
-                sustain: ch.kind === "sampler" || ch.kind === "drum_kit" ? 0.05 : 0.45,
-                release: 0.15,
+                attack: isPercussive ? 0.003 : isSlow ? 0.12 : 0.015,
+                decay: isPercussive ? 0.14 : 0.25,
+                sustain: isPercussive ? 0.05 : isSlow ? 0.75 : 0.45,
+                release: isSlow ? 0.5 : 0.18,
               },
             }).connect(chGain);
             synthByCh.set(ch.id, synth);

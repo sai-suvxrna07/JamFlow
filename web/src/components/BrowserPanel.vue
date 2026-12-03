@@ -2,12 +2,22 @@
 import { computed, ref } from "vue";
 
 import type { AssetRecord } from "../lib/api";
+import {
+  filterInstrumentPresets,
+  INSTRUMENT_CATEGORIES,
+  type InstrumentCategory,
+  type InstrumentPreset,
+} from "../lib/audio/presets";
 import { type StarterSample, useDawStore } from "../stores/daw";
 
 const daw = useDawStore();
 
 const searchQuery = ref("");
+const activeCategory = ref<InstrumentCategory | "all">("all");
+const lastAuditionedPresetId = ref<string | null>(null);
+
 const openSections = ref({
+  instruments: true,
   starter: true,
   assets: true,
   patterns: true,
@@ -15,6 +25,26 @@ const openSections = ref({
 });
 
 const normalizedQuery = computed(() => searchQuery.value.trim().toLowerCase());
+
+const filteredPresets = computed(() =>
+  filterInstrumentPresets(searchQuery.value, activeCategory.value),
+);
+
+const groupedPresets = computed(() => {
+  const groups: Array<{
+    id: InstrumentCategory;
+    label: string;
+    color: string;
+    items: InstrumentPreset[];
+  }> = [];
+  for (const cat of INSTRUMENT_CATEGORIES) {
+    const items = filteredPresets.value.filter((p) => p.category === cat.id);
+    if (items.length > 0) {
+      groups.push({ id: cat.id, label: cat.label, color: cat.color, items });
+    }
+  }
+  return groups;
+});
 
 const filteredSamples = computed(() => {
   const q = normalizedQuery.value;
@@ -51,6 +81,13 @@ function formatAssetName(asset: AssetRecord): string {
   return asset.storage_path.split("/").pop() || asset.id.slice(0, 8);
 }
 
+function onPresetDragStart(preset: InstrumentPreset, event: DragEvent): void {
+  event.dataTransfer?.setData("application/x-musico-preset", JSON.stringify({ id: preset.id }));
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = "copy";
+  }
+}
+
 function onSampleDragStart(sample: StarterSample, event: DragEvent): void {
   event.dataTransfer?.setData("application/x-musico-sample", JSON.stringify(sample));
   if (event.dataTransfer) {
@@ -79,6 +116,16 @@ function placePatternInFirstLane(patternId: string): void {
   daw.placePatternOnLane(lane.id, patternId, endBeat);
 }
 
+function auditionPreset(preset: InstrumentPreset): void {
+  lastAuditionedPresetId.value = preset.id;
+  daw.auditionInstrumentPreset(preset);
+}
+
+function swapSelectedChannelWithPreset(preset: InstrumentPreset): void {
+  const targetId = daw.selectedChannel?.id;
+  daw.applyInstrumentPreset(preset, targetId);
+}
+
 function auditionSample(sample: StarterSample): void {
   daw.auditionSample(sample.url);
 }
@@ -97,12 +144,107 @@ function auditionAsset(asset: AssetRecord): void {
         v-model="searchQuery"
         type="search"
         class="search-input"
-        placeholder="Search samples, assets, patterns..."
+        data-testid="browser-search-input"
+        placeholder="Search instruments, 808s, strings, samples..."
         aria-label="Search browser library"
       />
     </div>
 
     <div class="browser-tree">
+      <!-- Built-in Instruments & Synth Sound Library -->
+      <section class="tree-section" data-testid="browser-instruments-section">
+        <button
+          type="button"
+          class="tree-toggle"
+          @click="openSections.instruments = !openSections.instruments"
+        >
+          <span>{{ openSections.instruments ? "▾" : "▸" }} Instruments & Sounds</span>
+          <span class="badge">{{ filteredPresets.length }}</span>
+        </button>
+
+        <div v-if="openSections.instruments" class="tree-body">
+          <div
+            class="category-pills"
+            role="tablist"
+            aria-label="Filter instruments by category"
+            data-testid="browser-category-pills"
+          >
+            <button
+              type="button"
+              class="cat-pill"
+              :class="{ active: activeCategory === 'all' }"
+              data-testid="browser-cat-all"
+              @click="activeCategory = 'all'"
+            >
+              All
+            </button>
+            <button
+              v-for="cat in INSTRUMENT_CATEGORIES"
+              :key="cat.id"
+              type="button"
+              class="cat-pill"
+              :class="{ active: activeCategory === cat.id }"
+              :data-testid="`browser-cat-${cat.id}`"
+              :style="{ '--cat-color': cat.color }"
+              @click="activeCategory = cat.id"
+            >
+              <span class="cat-dot" :style="{ background: cat.color }" />
+              {{ cat.shortLabel }}
+            </button>
+          </div>
+
+          <div v-for="group in groupedPresets" :key="group.id" class="sample-group">
+            <div class="group-label">
+              <span class="group-dot" :style="{ background: group.color }" />
+              {{ group.label }}
+            </div>
+            <ul class="item-list">
+              <li
+                v-for="preset in group.items"
+                :key="preset.id"
+                class="tree-item preset-item"
+                :class="{ playing: lastAuditionedPresetId === preset.id }"
+                :data-testid="`browser-preset-${preset.id}`"
+                draggable="true"
+                @dragstart="onPresetDragStart(preset, $event)"
+              >
+                <button
+                  type="button"
+                  class="item-audition"
+                  :title="`${preset.description} · Click to audition · Drag onto Channel Rack`"
+                  @click="auditionPreset(preset)"
+                >
+                  <span class="play-icon" :style="{ color: preset.color }">▶</span>
+                  <span class="item-name">{{ preset.name }}</span>
+                </button>
+                <button
+                  v-if="daw.selectedChannel"
+                  type="button"
+                  class="item-swap"
+                  :title="`Swap ${daw.selectedChannel.name} to ${preset.name}`"
+                  :aria-label="`Swap selected channel to ${preset.name}`"
+                  @click="swapSelectedChannelWithPreset(preset)"
+                >
+                  ⇄
+                </button>
+                <button
+                  type="button"
+                  class="item-add"
+                  :title="`Add ${preset.name} to Channel Rack`"
+                  :aria-label="`Add ${preset.name} to Channel Rack`"
+                  @click="daw.applyInstrumentPreset(preset)"
+                >
+                  +
+                </button>
+              </li>
+            </ul>
+          </div>
+          <p v-if="filteredPresets.length === 0" class="empty-note">
+            No instruments match your filter.
+          </p>
+        </div>
+      </section>
+
       <!-- Starter Sample Pack (CC0) -->
       <section class="tree-section">
         <button
@@ -356,7 +498,50 @@ function auditionAsset(asset: AssetRecord): void {
   padding-left: 0.2rem;
 }
 
+.category-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem;
+  padding-bottom: 0.15rem;
+}
+
+.cat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.22rem;
+  padding: 0.14rem 0.38rem;
+  border-radius: 999px;
+  border: 1px solid var(--daw-border);
+  background: var(--daw-bg-deep);
+  color: var(--daw-text-muted);
+  font-size: 0.63rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cat-pill:hover {
+  color: var(--daw-text);
+  border-color: var(--daw-border-strong);
+}
+
+.cat-pill.active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: var(--cat-color, var(--daw-sky));
+  color: var(--daw-text);
+}
+
+.cat-dot,
+.group-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
 .group-label {
+  display: flex;
+  align-items: center;
+  gap: 0.28rem;
   font-size: 0.64rem;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -376,7 +561,7 @@ function auditionAsset(asset: AssetRecord): void {
 .tree-item {
   display: flex;
   align-items: center;
-  gap: 0.2rem;
+  gap: 0.18rem;
   border-radius: 4px;
   border: 1px solid transparent;
   background: var(--daw-bg-deep);
@@ -387,7 +572,8 @@ function auditionAsset(asset: AssetRecord): void {
   background: var(--daw-bg-hover);
 }
 
-.tree-item.current {
+.tree-item.current,
+.tree-item.playing {
   border-color: var(--daw-teal);
 }
 
@@ -423,6 +609,23 @@ function auditionAsset(asset: AssetRecord): void {
   font-family: var(--daw-mono);
   font-size: 0.64rem;
   color: var(--daw-text-dim);
+}
+
+.item-swap {
+  width: 20px;
+  height: 22px;
+  border-radius: 3px;
+  border: 1px solid var(--daw-border);
+  background: transparent;
+  color: var(--daw-sky);
+  font-size: 0.7rem;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.item-swap:hover {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: var(--daw-sky);
 }
 
 .item-add {

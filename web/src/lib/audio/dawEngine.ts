@@ -5,6 +5,7 @@ import { compileSongAutomationEvents } from "./automationScheduler";
 import { ChannelVoicePool } from "./instruments";
 import type { StereoMeterReading } from "./meterWorklet";
 import { mixerGraph } from "./mixerGraph";
+import type { InstrumentPreset } from "./presets";
 import {
   compilePatternSchedule,
   compileSongSchedule,
@@ -415,6 +416,11 @@ class DawAudioEngine {
   async auditionChannel(channel: Channel, pitch?: number): Promise<void> {
     this.ensureMasterBus();
     await this.voicePool.auditionChannel(channel, pitch);
+  }
+
+  async auditionPreset(preset: InstrumentPreset): Promise<void> {
+    this.ensureMasterBus();
+    await this.voicePool.auditionPreset(preset);
   }
 
   async auditionSampleUrl(url: string): Promise<void> {
