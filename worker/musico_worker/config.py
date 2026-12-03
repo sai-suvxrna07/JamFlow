@@ -10,9 +10,15 @@ class WorkerSettings(BaseSettings):
         extra="ignore",
     )
 
+    app_env: str = "development"
     database_url: str | None = None
     worker_poll_interval_seconds: float = 2.0
     worker_log_level: str = "INFO"
+    log_format: str = "json"  # json | text
+    sentry_dsn: str | None = None
+    sentry_traces_sample_rate: float = 0.0
+    # Jobs stuck in `running` longer than this (worker crash/restart) are marked failed.
+    stale_job_timeout_minutes: int = 30
 
     # Storage (mirrors API storage settings)
     supabase_url: str | None = None

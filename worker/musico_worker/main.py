@@ -19,6 +19,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from musico_worker.config import WorkerSettings, get_worker_settings
+from musico_worker.observability import configure_logging, init_sentry, public_job_error
 from musico_worker.providers import (
     AudioToMidiProvider,
     StemSeparationProvider,
@@ -52,6 +53,15 @@ WHERE j.id = next_job.id
 RETURNING j.id, j.owner_id, j.project_id, j.type, j.input
 """
 
+REAP_STALE_JOBS_SQL = """
+UPDATE public.jobs
+SET status = 'failed',
+    error = 'Job timed out while running. Please retry.',
+    finished_at = now()
+WHERE status = 'running'
+  AND started_at < now() - make_interval(mins => %s)
+"""
+
 MONTHLY_SPEND_SQL = """
 SELECT COALESCE(SUM(cost_estimate), 0.0) AS total
 FROM public.jobs
@@ -65,6 +75,15 @@ def _normalize_psycopg_url(url: str) -> str:
     if url.startswith("postgres://"):
         return "postgresql://" + url[len("postgres://") :]
     return url
+
+
+def _owned_storage_path(job_input: dict[str, Any], owner_id: Any) -> str:
+    """Only read objects under the job owner's prefix, even if a job row was tampered with."""
+    storage_path = str(job_input["storage_path"])
+    parts = storage_path.split("/")
+    if len(parts) < 2 or parts[0] != str(owner_id) or ".." in parts:
+        raise PermissionError("Job input references storage outside the owner's prefix.")
+    return storage_path
 
 
 def _process_claimed_job(
@@ -91,7 +110,7 @@ def _process_claimed_job(
         month_spend = float(spend_row["total"]) if spend_row else 0.0
 
         if job_type == "stem_separation":
-            storage_path = str(job_input["storage_path"])
+            storage_path = _owned_storage_path(job_input, owner_id)
             duration_s = float(job_input.get("duration_s") or 4.0)
             model = str(job_input.get("model") or "htdemucs")
 
@@ -171,7 +190,7 @@ def _process_claimed_job(
                 "license": "CC-BY-NC-4.0 (non-commercial only)",
             }
         elif job_type == "audio_to_midi":
-            storage_path = str(job_input["storage_path"])
+            storage_path = _owned_storage_path(job_input, owner_id)
             duration_s = float(job_input.get("duration_s") or 4.0)
             bpm = int(job_input.get("bpm") or 120)
 
@@ -235,21 +254,66 @@ def _process_claimed_job(
                 finished_at = now()
             WHERE id = %s
             """,
-            (str(exc), provider_name, cost_estimate, latency_ms, job_id),
+            (public_job_error(exc), provider_name, cost_estimate, latency_ms, job_id),
         )
         conn.commit()
-        logger.warning("Job %s (%s) failed after %dms: %s", job_id, job_type, latency_ms, exc)
+        logger.warning(
+            "Job %s (%s) failed after %dms: %s",
+            job_id,
+            job_type,
+            latency_ms,
+            public_job_error(exc),
+            extra={"job_id": str(job_id), "job_type": job_type, "provider": provider_name},
+        )
+
+
+class _DbProbe:
+    """Cached `SELECT 1` so health-check floods cannot hammer Postgres."""
+
+    ttl_s = 10.0
+
+    def __init__(self, database_url: str | None) -> None:
+        self.database_url = database_url
+        self._lock = threading.Lock()
+        self._checked_at = 0.0
+        self._status = "unknown"
+
+    def status(self) -> str:
+        if not self.database_url:
+            return "not_configured"
+        with self._lock:
+            now = time.monotonic()
+            if now - self._checked_at >= self.ttl_s:
+                try:
+                    dsn = _normalize_psycopg_url(self.database_url)
+                    with psycopg.connect(dsn, connect_timeout=3) as conn:
+                        conn.execute("SELECT 1")
+                    self._status = "ok"
+                except Exception as exc:
+                    logger.warning("Worker DB health check failed: %s", type(exc).__name__)
+                    self._status = "error"
+                self._checked_at = now
+            return self._status
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
     """GET /healthz for Render. This server does not serve files or other routes."""
 
     protocol_version = "HTTP/1.1"
+    db_probe: _DbProbe = _DbProbe(None)
 
     def do_GET(self) -> None:
         path = urlsplit(self.path).path
         if path in {"/healthz", "/healthz/"}:
-            self._send_json(200, {"status": "ok", "service": HEALTH_SERVICE_NAME})
+            db_status = self.db_probe.status()
+            self._send_json(
+                200,
+                {
+                    "status": "ok" if db_status in {"ok", "not_configured"} else "degraded",
+                    "service": HEALTH_SERVICE_NAME,
+                    "db": db_status,
+                },
+            )
             return
         self._send_json(404, {"status": "not_found", "service": HEALTH_SERVICE_NAME})
 
@@ -289,14 +353,17 @@ def parse_listen_args(argv: list[str] | None = None) -> tuple[str, int | None]:
     return str(args.host), args.port
 
 
-def start_health_server(host: str, port: int) -> ThreadingHTTPServer:
+def start_health_server(
+    host: str, port: int, database_url: str | None = None
+) -> ThreadingHTTPServer:
     """Bind host:port and serve GET /healthz on a daemon thread.
 
     Returns only after /healthz has answered, so a later shutdown cannot race
     the accept loop.
     """
+    handler = type("_BoundHealthHandler", (_HealthHandler,), {"db_probe": _DbProbe(database_url)})
     try:
-        server = ThreadingHTTPServer((host, port), _HealthHandler)
+        server = ThreadingHTTPServer((host, port), handler)
     except OSError:
         logger.exception("Failed to bind health server on %s:%s", host, port)
         raise
@@ -357,6 +424,10 @@ def poll_once(
 
     dsn = _normalize_psycopg_url(cfg.database_url)
     with psycopg.connect(dsn, row_factory=dict_row) as conn:
+        reaped = conn.execute(REAP_STALE_JOBS_SQL, (cfg.stale_job_timeout_minutes,)).rowcount
+        if reaped:
+            logger.warning("Marked %d stale running job(s) as failed.", reaped)
+        conn.commit()
         job = conn.execute(CLAIM_JOB_SQL).fetchone()
         if job is None:
             conn.commit()
@@ -398,9 +469,11 @@ def run_worker(
     ``0.0.0.0:$PORT`` (or the given port) while the SKIP LOCKED loop runs.
     """
     cfg = settings or get_worker_settings()
-    logging.basicConfig(
-        level=getattr(logging, cfg.worker_log_level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    configure_logging(cfg.worker_log_level, cfg.log_format)
+    init_sentry(
+        cfg.sentry_dsn,
+        environment=cfg.app_env,
+        traces_sample_rate=cfg.sentry_traces_sample_rate,
     )
 
     stop = stop_event or threading.Event()
@@ -414,7 +487,7 @@ def run_worker(
         signal.signal(signal.SIGINT, _handle_signal)
         signal.signal(signal.SIGTERM, _handle_signal)
 
-    server = start_health_server(host, listen_port)
+    server = start_health_server(host, listen_port, cfg.database_url)
     try:
         bound_port = int(server.server_address[1])
         logger.info(

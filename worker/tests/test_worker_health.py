@@ -47,7 +47,7 @@ def test_healthz_returns_200_while_worker_polls(monkeypatch) -> None:
         assert ready.wait(2), "worker health server did not bind"
         port = heard["port"]
         payload = _get_healthz(port)
-        assert payload == {"status": "ok", "service": "musico-worker"}
+        assert payload == {"status": "ok", "service": "musico-worker", "db": "not_configured"}
         assert worker.is_alive()
 
         seen = calls["n"]
