@@ -31,7 +31,7 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1[REDACTED]",
     ),
-    (re.compile(r"\b(sk|rk|pk)-[A-Za-z0-9_-]{16,}"), "[REDACTED_KEY]"),
+    (re.compile(r"\b(sk|rk|pk)[-_][A-Za-z0-9_-]{16,}"), "[REDACTED_KEY]"),
     (re.compile(r"\br8_[A-Za-z0-9]{20,}"), "[REDACTED_KEY]"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"), "[REDACTED_KEY]"),
     (re.compile(r"\bsb_(?:secret|publishable)_[A-Za-z0-9_-]{10,}"), "[REDACTED_KEY]"),
@@ -125,7 +125,14 @@ def _scrub_sentry_event(event: dict[str, Any], _hint: dict[str, Any]) -> dict[st
     headers = req.get("headers")
     if isinstance(headers, dict):
         for name in list(headers):
-            if name.lower() in {"authorization", "cookie", "apikey", "x-api-key"}:
+            if name.lower() in {
+                "authorization",
+                "cookie",
+                "apikey",
+                "x-api-key",
+                "x-goog-api-key",
+                "xi-api-key",
+            }:
                 headers[name] = "[REDACTED]"
     if "data" in req:
         req["data"] = "[REDACTED]"

@@ -200,4 +200,85 @@ describe("Phase 3 AI melody and chords client flow", () => {
     expect(testRes.results[0]?.ok).toBe(true);
     expect(testRes.results[1]?.error).toContain("HTTP 403");
   });
+
+  it("handles Lyria and ElevenLabs status and stereo generated_audio beat responses", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            llm_provider: "auto",
+            music_provider: "auto",
+            openai_configured: false,
+            gemini_configured: false,
+            lyria_configured: true,
+            elevenlabs_configured: true,
+            providers: [
+              {
+                provider: "lyria",
+                configured: true,
+                model: "lyria-3.5",
+                last_ok: true,
+                last_latency_ms: 180,
+                last_error: null,
+                last_checked_at: null,
+              },
+              {
+                provider: "elevenlabs",
+                configured: true,
+                model: "music_v2_5",
+                last_ok: null,
+                last_latency_ms: null,
+                last_error: null,
+                last_checked_at: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            pattern_name: "Late Night Loop",
+            step_count: 16,
+            length_beats: 16,
+            swing: 0.1,
+            parts: [],
+            generated_audio: {
+              audio_base64: "SUQzAw==",
+              mime_type: "audio/mpeg",
+              sample_rate_hz: 44100,
+              channels: 2,
+              duration_s: 96,
+              provider: "lyria:lyria-3.5",
+              model: "lyria-3.5",
+              structure_notes: "[Intro] stereo groove",
+            },
+            provider: "lyria:lyria-3.5",
+            model: "lyria-3.5",
+            used_fallback: false,
+            attempts: 1,
+            latency_ms: 320,
+            cost_estimate: 0.08,
+            quota: { date: "2026-12-03", used: 1, limit: 20, remaining: 19 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const status = await getAiStatus("test-token");
+    expect(status.lyria_configured).toBe(true);
+    expect(status.elevenlabs_configured).toBe(true);
+
+    const beat = await generateBeat("test-token", {
+      prompt: "late night stereo R&B instrumental",
+      genre: "rnb",
+      song_bars: 48,
+    });
+    expect(beat.provider).toBe("lyria:lyria-3.5");
+    expect(beat.generated_audio?.channels).toBe(2);
+    expect(beat.generated_audio?.mime_type).toBe("audio/mpeg");
+  });
 });

@@ -17,6 +17,7 @@ from musico_api.auth import AuthenticatedUser, get_authed_db, get_current_user
 from musico_api.config import Settings
 from musico_api.db import open_rls_session
 from musico_api.models import AiGeneration, Channel, Pattern, PlaylistLane, Project
+from musico_api.providers.arrangement import default_arrangement_plan
 from musico_api.providers.base import ChordRequest, MelodyRequest, MelodyResult, TokenUsage
 from musico_api.providers.beat_fill import (
     FALLBACK_PROVIDER_NAME,
@@ -35,6 +36,13 @@ from musico_api.providers.melody import (
     RuleBasedMockMelodyProvider,
     select_melody_providers,
 )
+from musico_api.providers.music_audio import (
+    MusicAudioProvider,
+    MusicAudioRequest,
+    MusicAudioResult,
+    MusicSectionCue,
+    select_music_audio_providers,
+)
 from musico_api.providers.provider_status import (
     ProviderHealthStore,
     ProviderKey,
@@ -47,6 +55,7 @@ from musico_api.providers.style_engine import parse_prompt_music_plan
 from musico_api.quota import QuotaStatus, consume_generation_quota, get_quota_status
 from musico_api.schemas import (
     AiArrangementSectionRead,
+    AiGeneratedAudioRead,
     AiGeneratedPartRead,
     AiProviderStatusItem,
     AiProviderTestItem,
@@ -299,6 +308,52 @@ def _run_beat_fill_with_failover(
     raise RuntimeError(f"All AI {kind_label} providers exhausted.")
 
 
+def _run_music_audio_with_failover(
+    *,
+    music_req: MusicAudioRequest,
+    cfg: Settings,
+    override_provider: MusicAudioProvider | None,
+    health: ProviderHealthStore,
+) -> tuple[MusicAudioResult | None, list[str], list[str]]:
+    """Try configured Lyria / ElevenLabs audio providers in order; return failures for fallback."""
+    chain: list[MusicAudioProvider] = (
+        [override_provider] if override_provider is not None else select_music_audio_providers(cfg)
+    )
+    if not chain:
+        return None, [], []
+
+    music_mode = cfg.music_provider.strip().lower()
+    failure_reasons: list[str] = []
+    failed_providers: list[str] = []
+
+    for provider in chain:
+        attempt_start_ns = time.monotonic_ns()
+        try:
+            res = provider.generate(music_req)
+            elapsed_ms = int((time.monotonic_ns() - attempt_start_ns) / 1_000_000)
+            health.record(res.provider, ok=True, latency_ms=elapsed_ms, error=None)
+            if failure_reasons:
+                res.warnings.append(
+                    f"Primary music provider failed ({'; '.join(failure_reasons)}); "
+                    f"failed over to {res.provider}."
+                )
+            return res, failure_reasons, failed_providers
+        except (RuntimeError, ValueError, httpx.HTTPError) as exc:
+            elapsed_ms = int((time.monotonic_ns() - attempt_start_ns) / 1_000_000)
+            reason = summarize_provider_error(provider.name, exc)
+            health.record(provider.name, ok=False, latency_ms=elapsed_ms, error=reason)
+            logger.warning(
+                "AI music audio provider '%s' failed (mode=%s): %s",
+                provider.name,
+                music_mode,
+                sanitize_error_text(str(exc)),
+            )
+            failure_reasons.append(reason)
+            failed_providers.append(provider.name)
+
+    return None, failure_reasons, failed_providers
+
+
 @router.get("/quota", response_model=QuotaRead)
 def read_quota(
     request: Request,
@@ -320,13 +375,20 @@ def read_ai_status(
     health = _get_health_store(request)
     openai_obs = health.get("openai")
     gemini_obs = health.get("gemini")
+    lyria_obs = health.get("lyria")
+    elevenlabs_obs = health.get("elevenlabs")
     openai_configured = bool(cfg.openai_api_key)
     gemini_configured = bool(cfg.gemini_api_key)
+    lyria_configured = bool(cfg.lyria_api_key)
+    elevenlabs_configured = bool(cfg.elevenlabs_api_key)
 
     return AiStatusResponse(
         llm_provider=cfg.llm_provider.strip().lower(),
+        music_provider=cfg.music_provider.strip().lower(),
         openai_configured=openai_configured,
         gemini_configured=gemini_configured,
+        lyria_configured=lyria_configured,
+        elevenlabs_configured=elevenlabs_configured,
         providers=[
             AiProviderStatusItem(
                 provider="openai",
@@ -346,6 +408,24 @@ def read_ai_status(
                 last_error=gemini_obs.last_error,
                 last_checked_at=gemini_obs.last_checked_at,
             ),
+            AiProviderStatusItem(
+                provider="lyria",
+                configured=lyria_configured,
+                model=cfg.lyria_model,
+                last_ok=lyria_obs.last_ok,
+                last_latency_ms=lyria_obs.last_latency_ms,
+                last_error=lyria_obs.last_error,
+                last_checked_at=lyria_obs.last_checked_at,
+            ),
+            AiProviderStatusItem(
+                provider="elevenlabs",
+                configured=elevenlabs_configured,
+                model=cfg.elevenlabs_music_model,
+                last_ok=elevenlabs_obs.last_ok,
+                last_latency_ms=elevenlabs_obs.last_latency_ms,
+                last_error=elevenlabs_obs.last_error,
+                last_checked_at=elevenlabs_obs.last_checked_at,
+            ),
         ],
     )
 
@@ -361,7 +441,7 @@ def test_ai_providers(
     cfg = _get_settings(request)
     health = _get_health_store(request)
     targets: list[ProviderKey] = (
-        ["openai", "gemini"]
+        ["openai", "gemini", "lyria", "elevenlabs"]
         if effective_payload.provider == "all"
         else [effective_payload.provider]
     )
@@ -740,6 +820,7 @@ def generate_beat(
             roles.append(req_role)
 
     override_provider = getattr(request.app.state, "beat_fill_provider_override", None)
+    override_music_provider = getattr(request.app.state, "music_audio_provider_override", None)
     beat_req = BeatFillRequest(
         mode="beat",
         prompt=payload.prompt,
@@ -753,6 +834,111 @@ def generate_beat(
         context=ctx,
         song_bars=payload.song_bars,
     )
+
+    # Route loops, instrumentals & song structure to Gemini Lyria 3.5 / ElevenLabs
+    # ONLY when a music-generation API key is configured (or overridden in tests).
+    music_failure_reasons: list[str] = []
+    music_failed_providers: list[str] = []
+    if payload.generate_audio:
+        arrangement_specs = default_arrangement_plan(payload.song_bars, roles, plan)
+        music_req = MusicAudioRequest(
+            prompt=payload.prompt,
+            genre=payload.genre,
+            key=effective_key,
+            bpm=effective_bpm,
+            bars=payload.bars,
+            song_bars=payload.song_bars,
+            time_signature=payload.time_signature,
+            instrumental=True,
+            style_label=plan.style.label,
+            sections=tuple(
+                MusicSectionCue(
+                    name=sec.name,
+                    section_kind=sec.section_kind,
+                    bars=sec.bars,
+                    active_roles=tuple(sec.active_roles),
+                    variation=sec.variation,
+                )
+                for sec in arrangement_specs
+            ),
+        )
+        music_res, music_failure_reasons, music_failed_providers = _run_music_audio_with_failover(
+            music_req=music_req,
+            cfg=cfg,
+            override_provider=override_music_provider,
+            health=health,
+        )
+        if music_res is not None:
+            # Build a lightweight deterministic DAW arrangement scaffold alongside the stereo audio
+            # so Beat Maker remains playable, inspectable, and applyable to DAW channels.
+            scaffold = BeatFillService(RuleBasedMockBeatFillProvider()).generate(beat_req)
+            audio_read = AiGeneratedAudioRead(
+                audio_base64=base64.b64encode(music_res.audio_bytes).decode("ascii"),
+                mime_type=music_res.mime_type,
+                sample_rate_hz=music_res.sample_rate_hz,
+                channels=music_res.channels,
+                duration_s=music_res.duration_s,
+                provider=music_res.provider,
+                model=music_res.model,
+                structure_notes=music_res.structure_notes,
+                external_song_id=music_res.external_song_id,
+            )
+            db.add(
+                AiGeneration(
+                    owner_id=user.id,
+                    project_id=payload.project_id,
+                    kind="beat",
+                    provider=music_res.provider[:64],
+                    prompt=payload.prompt,
+                    attempts=music_res.attempts,
+                    valid=True,
+                    latency_ms=music_res.latency_ms,
+                    cost_estimate=music_res.cost_estimate,
+                    metadata_json={
+                        "genre": payload.genre,
+                        "bars": payload.bars,
+                        "song_bars": payload.song_bars,
+                        "roles": roles,
+                        "parts_count": len(scaffold.parts),
+                        "used_fallback": False,
+                        "audio_generated": True,
+                        "audio_mime_type": music_res.mime_type,
+                        "audio_bytes": len(music_res.audio_bytes),
+                        "audio_channels": music_res.channels,
+                        "audio_sample_rate_hz": music_res.sample_rate_hz,
+                        "audio_duration_s": music_res.duration_s,
+                    },
+                )
+            )
+            db.flush()
+
+            return BeatGenerateResponse(
+                pattern_name=scaffold.pattern_name,
+                step_count=scaffold.step_count,
+                length_beats=scaffold.length_beats,
+                swing=scaffold.swing,
+                parts=[AiGeneratedPartRead.model_validate(p) for p in scaffold.parts],
+                arrangement_sections=[
+                    AiArrangementSectionRead.model_validate(s)
+                    for s in scaffold.arrangement_sections
+                ],
+                total_bars=scaffold.total_bars,
+                suggested_bpm=effective_bpm,
+                suggested_key=effective_key,
+                style_profile=scaffold.style_profile or plan.style.id,
+                generated_audio=audio_read,
+                provider=music_res.provider,
+                model=music_res.model,
+                used_fallback=False,
+                fallback_reason=None,
+                attempts=music_res.attempts,
+                latency_ms=music_res.latency_ms,
+                cost_estimate=music_res.cost_estimate,
+                usage=None,
+                warnings=music_res.warnings,
+                context=_serialize_context(ctx),
+                quota=QuotaRead(date=qs.date, used=qs.used, limit=qs.limit, remaining=qs.remaining),
+            )
 
     start_ns = time.monotonic_ns()
     try:
@@ -812,6 +998,19 @@ def generate_beat(
             detail="AI beat provider returned an invalid response. Please try again.",
         ) from exc
 
+    warnings = list(result.warnings)
+    if music_failure_reasons:
+        music_summary = "; ".join(music_failure_reasons)
+        warnings.insert(
+            0,
+            f"Music audio provider ({', '.join(music_failed_providers)}) unavailable "
+            f"({music_summary}); fell back to {result.provider}.",
+        )
+        if used_fallback:
+            fallback_reason = (
+                f"{music_summary}; {fallback_reason}" if fallback_reason else music_summary
+            )
+
     db.add(
         AiGeneration(
             owner_id=user.id,
@@ -830,6 +1029,7 @@ def generate_beat(
                 "parts_count": len(result.parts),
                 "used_fallback": used_fallback,
                 "fallback_reason": fallback_reason,
+                "audio_generated": False,
                 "usage": _usage_to_dict(result.token_usage),
             },
         )
@@ -849,6 +1049,7 @@ def generate_beat(
         suggested_bpm=effective_bpm,
         suggested_key=effective_key,
         style_profile=result.style_profile or plan.style.id,
+        generated_audio=None,
         provider=result.provider,
         model=extract_model_name(result.provider),
         used_fallback=used_fallback,
@@ -857,7 +1058,7 @@ def generate_beat(
         latency_ms=result.latency_ms,
         cost_estimate=result.cost_estimate,
         usage=_to_usage_read(result.token_usage),
-        warnings=result.warnings,
+        warnings=warnings,
         context=_serialize_context(ctx),
         quota=QuotaRead(date=qs.date, used=qs.used, limit=qs.limit, remaining=qs.remaining),
     )
