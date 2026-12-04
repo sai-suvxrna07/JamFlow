@@ -1,8 +1,54 @@
+import json
 import uuid
 from datetime import date, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+MAX_WORKSPACE_JSON_BYTES = 1_000_000
+MAX_INSTRUMENT_JSON_BYTES = 64_000
+MAX_EFFECT_PARAMS_BYTES = 8_000
+MAX_NOTES_PER_CLIP = 4096
+_ALLOWED_URL_SCHEMES = {"http", "https", "blob", "local"}
+
+
+def _json_size_cap(limit: int):
+    def check(value: Any) -> Any:
+        if value is not None and len(json.dumps(value, default=str)) > limit:
+            raise ValueError(f"JSON payload exceeds {limit} bytes.")
+        return value
+
+    return check
+
+
+def _check_storage_ref(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("storage_path must not contain control characters.")
+    head = cleaned.split("/", 1)[0]
+    if ":" in head:
+        scheme = head.split(":", 1)[0].lower()
+        if scheme not in _ALLOWED_URL_SCHEMES:
+            raise ValueError(
+                "storage_path must be a storage key or an http(s), blob, or local URL."
+            )
+    return cleaned
+
+
+WorkspaceJson = Annotated[
+    dict[str, object] | None, AfterValidator(_json_size_cap(MAX_WORKSPACE_JSON_BYTES))
+]
+InstrumentJson = Annotated[
+    dict[str, object], AfterValidator(_json_size_cap(MAX_INSTRUMENT_JSON_BYTES))
+]
+EffectParams = Annotated[dict[str, Any], AfterValidator(_json_size_cap(MAX_EFFECT_PARAMS_BYTES))]
+StorageRef = Annotated[
+    str | None, Field(default=None, max_length=2048), AfterValidator(_check_storage_ref)
+]
 
 
 class ProfileRead(BaseModel):
@@ -39,7 +85,7 @@ class ProjectUpdate(BaseModel):
     bpm: int | None = Field(default=None, ge=20, le=300)
     key: str | None = Field(default=None, min_length=1, max_length=32)
     time_signature: str | None = Field(default=None, pattern=r"^\d{1,2}/\d{1,2}$")
-    workspace_json: dict[str, object] | None = None
+    workspace_json: WorkspaceJson = None
     swing: float | None = Field(default=None, ge=0.0, le=1.0)
     playback_mode: Literal["pat", "song"] | None = None
 
@@ -86,8 +132,8 @@ class ClipWrite(BaseModel):
     name: str = Field(default="Clip", min_length=1, max_length=120)
     start_beat: float = Field(default=0.0, ge=0.0)
     length_beats: float = Field(default=4.0, gt=0.0, le=1024.0)
-    midi_json: list[MidiNote] | None = None
-    storage_path: str | None = None
+    midi_json: list[MidiNote] | None = Field(default=None, max_length=MAX_NOTES_PER_CLIP)
+    storage_path: StorageRef = None
 
     @field_validator("name")
     @classmethod
@@ -122,7 +168,7 @@ class TrackWrite(BaseModel):
     muted: bool = False
     solo: bool = False
     order: int = Field(default=0, ge=0)
-    clips: list[ClipWrite] = Field(default_factory=list)
+    clips: list[ClipWrite] = Field(default_factory=list, max_length=512)
 
     @field_validator("name")
     @classmethod
@@ -156,10 +202,10 @@ class TimelineSaveRequest(BaseModel):
     bpm: int | None = Field(default=None, ge=20, le=300)
     key: str | None = Field(default=None, min_length=1, max_length=32)
     time_signature: str | None = Field(default=None, pattern=r"^\d{1,2}/\d{1,2}$")
-    workspace_json: dict[str, object] | None = None
+    workspace_json: WorkspaceJson = None
     swing: float | None = Field(default=None, ge=0.0, le=1.0)
     playback_mode: Literal["pat", "song"] | None = None
-    tracks: list[TrackWrite] = Field(default_factory=list)
+    tracks: list[TrackWrite] = Field(default_factory=list, max_length=64)
 
 
 class TimelineRead(BaseModel):
@@ -304,8 +350,8 @@ class PatternStep(BaseModel):
 class PatternChannelData(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    steps: list[PatternStep] = Field(default_factory=list)
-    notes: list[MidiNote] = Field(default_factory=list)
+    steps: list[PatternStep] = Field(default_factory=list, max_length=64)
+    notes: list[MidiNote] = Field(default_factory=list, max_length=MAX_NOTES_PER_CLIP)
 
 
 class ChannelWrite(BaseModel):
@@ -315,7 +361,7 @@ class ChannelWrite(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     kind: ChannelKind = "sampler"
     color: str = Field(default="#38bdf8", min_length=4, max_length=16)
-    instrument_json: dict[str, object] = Field(default_factory=dict)
+    instrument_json: InstrumentJson = Field(default_factory=dict)
     asset_id: uuid.UUID | None = None
     volume: float = Field(default=0.85, ge=0.0, le=2.0)
     pan: float = Field(default=0.0, ge=-1.0, le=1.0)
@@ -362,7 +408,7 @@ class PatternWrite(BaseModel):
     length_beats: float = Field(default=4.0, gt=0.0, le=64.0)
     step_count: Literal[16, 32, 64] = 16
     swing: float = Field(default=0.0, ge=0.0, le=1.0)
-    channel_data: dict[str, PatternChannelData] = Field(default_factory=dict)
+    channel_data: dict[str, PatternChannelData] = Field(default_factory=dict, max_length=128)
     order: int = Field(default=0, ge=0)
 
     @field_validator("name")
@@ -397,12 +443,12 @@ class DawSaveRequest(BaseModel):
     bpm: int | None = Field(default=None, ge=20, le=300)
     key: str | None = Field(default=None, min_length=1, max_length=32)
     time_signature: str | None = Field(default=None, pattern=r"^\d{1,2}/\d{1,2}$")
-    workspace_json: dict[str, object] | None = None
+    workspace_json: WorkspaceJson = None
     swing: float | None = Field(default=None, ge=0.0, le=1.0)
     playback_mode: Literal["pat", "song"] | None = None
-    channels: list[ChannelWrite] = Field(default_factory=list)
-    patterns: list[PatternWrite] = Field(default_factory=list)
-    playlist_lanes: list["PlaylistLaneWrite"] | None = None
+    channels: list[ChannelWrite] = Field(default_factory=list, max_length=128)
+    patterns: list[PatternWrite] = Field(default_factory=list, max_length=256)
+    playlist_lanes: list["PlaylistLaneWrite"] | None = Field(default=None, max_length=128)
     mixer_inserts: list["MixerInsertWrite"] | None = Field(default=None, max_length=17)
     automation_clips: list["AutomationClipWrite"] | None = Field(default=None, max_length=128)
 
@@ -431,7 +477,7 @@ class PlaylistItemWrite(BaseModel):
     pattern_id: uuid.UUID | None = None
     asset_id: uuid.UUID | None = None
     automation_clip_id: uuid.UUID | None = None
-    storage_path: str | None = None
+    storage_path: StorageRef = None
 
     @field_validator("name")
     @classmethod
@@ -477,7 +523,7 @@ class PlaylistLaneWrite(BaseModel):
     solo: bool = False
     height_px: int = Field(default=64, ge=32, le=240)
     order: int = Field(default=0, ge=0)
-    items: list[PlaylistItemWrite] = Field(default_factory=list)
+    items: list[PlaylistItemWrite] = Field(default_factory=list, max_length=2048)
 
     @field_validator("name")
     @classmethod
@@ -527,7 +573,7 @@ class MixerEffectSlot(BaseModel):
     type: MixerEffectType
     enabled: bool = True
     wet: float = Field(default=1.0, ge=0.0, le=1.0)
-    params: dict[str, Any] = Field(default_factory=dict)
+    params: EffectParams = Field(default_factory=dict)
 
 
 class MixerSendRoute(BaseModel):
@@ -781,9 +827,9 @@ class FillGenerateRequest(BaseModel):
     target_roles: list[AiRole] = Field(default_factory=lambda: ["drums", "bass"], min_length=1)
     scale_lock: bool = True
     # Optional serialized project DAW snapshot for instant in-memory context analysis
-    channels: list[dict[str, object]] = Field(default_factory=list)
-    patterns: list[dict[str, object]] = Field(default_factory=list)
-    playlist_lanes: list[dict[str, object]] = Field(default_factory=list)
+    channels: list[dict[str, object]] = Field(default_factory=list, max_length=128)
+    patterns: list[dict[str, object]] = Field(default_factory=list, max_length=256)
+    playlist_lanes: list[dict[str, object]] = Field(default_factory=list, max_length=128)
 
     @model_validator(mode="after")
     def validate_bar_range(self) -> "FillGenerateRequest":

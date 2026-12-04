@@ -15,6 +15,7 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "@sentry/vue": "^10.78.0",
     "@supabase/supabase-js": "^2.120.0",
     "@tonejs/midi": "^2.0.28",
     "pinia": "^3.0.1",

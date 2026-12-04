@@ -264,6 +264,7 @@ def test_ai_generations_rls_isolation_db_level(
 
     with db_engine.connect() as conn:
         conn.execute(text("SET LOCAL ROLE authenticated"))
+        conn.execute(text("SELECT set_config('musico.via_api', 'on', true)"))
         conn.execute(
             text("SELECT set_config('request.jwt.claim.sub', :uid, true)"),
             {"uid": str(user_a)},

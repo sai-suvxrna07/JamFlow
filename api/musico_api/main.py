@@ -1,41 +1,97 @@
 import logging
+import threading
+import time
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from musico_api import __version__
 from musico_api.config import Settings, get_settings
-from musico_api.routers import ai, assets, daw, jobs, me, projects, timeline
+from musico_api.db import check_database
+from musico_api.observability import configure_logging, init_sentry
+from musico_api.routers import admin, ai, assets, daw, jobs, me, projects, timeline
+from musico_api.security import SecurityMiddleware, SecurityState
 
 logger = logging.getLogger(__name__)
+
+_DB_CHECK_TTL_S = 10.0
+
+
+class _DbHealth:
+    """Caches the DB probe so /healthz floods cannot hammer Postgres."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._lock = threading.Lock()
+        self._checked_at = 0.0
+        self._status = "unknown"
+
+    def status(self) -> str:
+        if not self.settings.database_url:
+            return "not_configured"
+        with self._lock:
+            now = time.monotonic()
+            if now - self._checked_at < _DB_CHECK_TTL_S:
+                return self._status
+            try:
+                self._status = "ok" if check_database(self.settings) else "error"
+            except Exception as exc:
+                logger.warning("Database health check failed: %s", type(exc).__name__)
+                self._status = "error"
+            self._checked_at = now
+            return self._status
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
+    configure_logging(cfg.log_level, cfg.log_format)
+    init_sentry(
+        cfg.sentry_dsn,
+        environment=cfg.app_env,
+        release=f"musico-api@{__version__}",
+        traces_sample_rate=cfg.sentry_traces_sample_rate,
+    )
 
+    docs_enabled = cfg.api_docs_enabled
     application = FastAPI(
         title="Musico API",
-        version="0.1.0",
+        version=__version__,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
     )
     application.state.settings = cfg
+    application.state.security = SecurityState(cfg)
+    application.state.db_health = _DbHealth(cfg)
 
+    origins = cfg.cors_origin_list
+    if cfg.is_production and "*" in origins:
+        logger.warning("CORS_ORIGINS contains '*' in production; restrict it to the web origin.")
+
+    # Starlette runs the last-added middleware first: CORS wraps the security layer so even
+    # 413/429 responses carry CORS headers and the browser can surface them.
+    application.add_middleware(SecurityMiddleware, state=application.state.security)
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=cfg.cors_origin_list,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+        expose_headers=["X-Request-ID", "Retry-After"],
+        max_age=600,
     )
 
     @application.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception("Unhandled exception on %s %s: %s", request.method, request.url.path, exc)
+        logger.exception(
+            "Unhandled exception on %s %s: %s", request.method, request.url.path, type(exc).__name__
+        )
         headers: dict[str, str] = {}
         origin = request.headers.get("origin")
         allowed_origins = application.state.settings.cors_origin_list
         if origin and ("*" in allowed_origins or origin in allowed_origins):
             headers["Access-Control-Allow-Origin"] = origin
-            headers["Access-Control-Allow-Credentials"] = "true"
             headers["Vary"] = "Origin"
         return JSONResponse(
             status_code=500,
@@ -44,8 +100,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @application.get("/healthz", tags=["health"])
-    async def healthz() -> dict[str, str]:
-        return {"status": "ok", "service": "musico-api"}
+    def healthz() -> dict[str, str]:
+        """Liveness for Render (always 200) plus DB connectivity for uptime monitors."""
+        db_status = application.state.db_health.status()
+        return {
+            "status": "ok" if db_status in {"ok", "not_configured"} else "degraded",
+            "service": "musico-api",
+            "db": db_status,
+        }
+
+    @application.get("/readyz", tags=["health"])
+    def readyz() -> JSONResponse:
+        """503 when the database is unreachable, for keyword-free uptime alerts."""
+        db_status = application.state.db_health.status()
+        ready = db_status == "ok"
+        return JSONResponse(
+            status_code=200 if ready else 503,
+            content={"status": "ready" if ready else "not_ready", "db": db_status},
+        )
 
     application.include_router(me.router, prefix="/api")
     application.include_router(projects.router, prefix="/api")
@@ -54,6 +126,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(ai.router, prefix="/api")
     application.include_router(assets.router, prefix="/api")
     application.include_router(jobs.router, prefix="/api")
+    application.include_router(admin.router, prefix="/api")
 
     return application
 

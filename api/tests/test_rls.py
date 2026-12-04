@@ -18,6 +18,7 @@ def _as_authenticated_user(conn: Connection, user_id: uuid.UUID | None) -> None:
         {"sub": sub, "claims": claims},
     )
     conn.execute(text("SET LOCAL ROLE authenticated"))
+    conn.execute(text("SELECT set_config('musico.via_api', 'on', true)"))
 
 
 def test_rls_isolates_projects_between_users(clean_db: Engine) -> None:

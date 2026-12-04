@@ -24,6 +24,7 @@ def _as_authenticated_user(conn: Connection, user_id: uuid.UUID) -> None:
         {"sub": sub, "claims": claims},
     )
     conn.execute(text("SET LOCAL ROLE authenticated"))
+    conn.execute(text("SELECT set_config('musico.via_api', 'on', true)"))
 
 
 def test_saved_timeline_reloads_identically(

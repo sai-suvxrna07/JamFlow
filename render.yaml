@@ -12,7 +12,7 @@ services:
     branch: main
     rootDir: api
     buildCommand: pip install --upgrade pip && pip install .
-    startCommand: alembic -c alembic.ini upgrade head && uvicorn musico_api.main:app --host 0.0.0.0 --port $PORT
+    startCommand: alembic -c alembic.ini upgrade head && uvicorn musico_api.main:app --host 0.0.0.0 --port $PORT --no-access-log --no-server-header
     healthCheckPath: /healthz
     envVars:
       - key: APP_ENV
@@ -37,7 +37,23 @@ services:
         value: "false"
       - key: MONTHLY_GPU_BUDGET_USD
         value: "0.0"
+      - key: LOG_FORMAT
+        value: json
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
+      - key: AUDIT_DB_ENABLED
+        value: "true"
+      - key: AUDIT_IP_SALT
+        generateValue: true
       - key: CORS_ORIGINS
+        sync: false
+      - key: ADMIN_EMAILS
+        sync: false
+      - key: ADMIN_USER_IDS
+        sync: false
+      - key: SENTRY_DSN
+        sync: false
+      - key: SUPABASE_JWT_ISSUER
         sync: false
       - key: DATABASE_URL
         sync: false
@@ -68,6 +84,10 @@ services:
         value: "2.0"
       - key: WORKER_LOG_LEVEL
         value: INFO
+      - key: APP_ENV
+        value: production
+      - key: LOG_FORMAT
+        value: json
       - key: SUPABASE_STORAGE_BUCKET
         value: musico-audio
       - key: STEM_PROVIDER
@@ -85,4 +105,6 @@ services:
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
       - key: REPLICATE_API_TOKEN
+        sync: false
+      - key: SENTRY_DSN
         sync: false

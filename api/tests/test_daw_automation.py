@@ -290,6 +290,7 @@ def test_automation_clips_cascade_delete_and_db_rls_isolation(
     # DB-level authenticated RLS isolation: User A only sees clip_a
     with db_engine.connect() as conn:
         conn.execute(text("SET LOCAL ROLE authenticated"))
+        conn.execute(text("SELECT set_config('musico.via_api', 'on', true)"))
         conn.execute(
             text("SELECT set_config('request.jwt.claim.sub', :uid, true)"),
             {"uid": str(user_a)},

@@ -82,7 +82,8 @@ def db_engine(test_database_url: str) -> Generator[Engine, None, None]:
             text(
                 "DROP TABLE IF EXISTS automation_clips, ai_generations, mixer_inserts, "
                 "playlist_items, playlist_lanes, patterns, channels, jobs, assets, "
-                "usage_quota, clips, tracks, projects, profiles, alembic_version CASCADE"
+                "usage_quota, clips, tracks, projects, profiles, security_events, "
+                "alembic_version CASCADE"
             )
         )
     command.upgrade(build_alembic_config(test_database_url), "head")
@@ -98,7 +99,8 @@ def clean_db(db_engine: Engine) -> Generator[Engine, None, None]:
             text(
                 "TRUNCATE TABLE automation_clips, ai_generations, mixer_inserts, "
                 "playlist_items, playlist_lanes, patterns, channels, jobs, assets, "
-                "usage_quota, clips, tracks, projects, profiles RESTART IDENTITY CASCADE"
+                "usage_quota, clips, tracks, projects, profiles, security_events "
+                "RESTART IDENTITY CASCADE"
             )
         )
     yield db_engine
@@ -107,7 +109,8 @@ def clean_db(db_engine: Engine) -> Generator[Engine, None, None]:
             text(
                 "TRUNCATE TABLE automation_clips, ai_generations, mixer_inserts, "
                 "playlist_items, playlist_lanes, patterns, channels, jobs, assets, "
-                "usage_quota, clips, tracks, projects, profiles RESTART IDENTITY CASCADE"
+                "usage_quota, clips, tracks, projects, profiles, security_events "
+                "RESTART IDENTITY CASCADE"
             )
         )
 
@@ -126,6 +129,7 @@ def api_client(
         supabase_jwt_secret=TEST_JWT_SECRET,
         supabase_jwt_audience="authenticated",
         cors_origins="http://localhost:5173",
+        audit_db_enabled=False,
     )
     app = create_app(settings=settings)
     with TestClient(app) as client:

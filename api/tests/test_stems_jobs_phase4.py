@@ -196,6 +196,7 @@ def test_30s_clip_separates_into_4_stems_and_handles_failure_retry_and_rls(
     # Verify DB-level RLS isolates assets and jobs for User B (sees 0 rows).
     with clean_db.begin() as conn:
         conn.execute(text("SET LOCAL ROLE authenticated"))
+        conn.execute(text("SELECT set_config('musico.via_api', 'on', true)"))
         conn.execute(
             text("SELECT set_config('request.jwt.claim.sub', :uid, true)"),
             {"uid": str(user_b)},

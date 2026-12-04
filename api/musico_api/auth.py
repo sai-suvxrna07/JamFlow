@@ -9,8 +9,10 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from musico_api import audit as audit_events
 from musico_api.config import Settings, get_settings
 from musico_api.db import open_rls_session
+from musico_api.security import SecurityState, enforce_user_rate_limits
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 _ASYMMETRIC_ALGS = {"ES256", "RS256"}
@@ -49,6 +51,8 @@ def verify_supabase_jwt(token: str, settings: Settings) -> AuthenticatedUser:
         decode_kwargs["audience"] = settings.supabase_jwt_audience
     else:
         decode_kwargs["options"] = {"require": ["exp", "sub"], "verify_aud": False}
+    if settings.supabase_jwt_issuer:
+        decode_kwargs["issuer"] = settings.supabase_jwt_issuer.strip()
 
     try:
         if alg == "HS256":
@@ -89,12 +93,15 @@ def verify_supabase_jwt(token: str, settings: Settings) -> AuthenticatedUser:
     except ValueError as exc:
         raise _unauthorized("Token subject must be a valid UUID.") from exc
 
+    role = payload.get("role", "authenticated")
+    if role != "authenticated":
+        raise _unauthorized("Token role is not allowed.")
+
     email = payload.get("email")
-    role = payload.get("role")
     return AuthenticatedUser(
         id=user_id,
         email=email if isinstance(email, str) else None,
-        role=role if isinstance(role, str) else "authenticated",
+        role="authenticated",
     )
 
 
@@ -106,12 +113,41 @@ def get_app_settings(request: Request) -> Settings:
 
 
 def get_current_user(
+    request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)],
     settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> AuthenticatedUser:
-    if credentials is None or credentials.scheme.lower() != "bearer":
-        raise _unauthorized("Missing bearer token.")
-    return verify_supabase_jwt(credentials.credentials, settings)
+    try:
+        if credentials is None or credentials.scheme.lower() != "bearer":
+            raise _unauthorized("Missing bearer token.")
+        user = verify_supabase_jwt(credentials.credentials, settings)
+    except HTTPException as exc:
+        audit_events.audit(
+            audit_events.AUTH_FAILURE, status_code=exc.status_code, detail={"reason": exc.detail}
+        )
+        raise
+
+    request.state.user_id = str(user.id)
+    security_state: SecurityState | None = getattr(request.app.state, "security", None)
+    if security_state is not None:
+        security_state.audit.record_user_seen(user.id, user.email)
+        enforce_user_rate_limits(security_state, str(user.id), request.method, request.url.path)
+    return user
+
+
+def require_admin(
+    user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> AuthenticatedUser:
+    """Allow only ADMIN_EMAILS (and ADMIN_USER_IDS, when set). Fails closed when unset."""
+    emails = settings.admin_email_set
+    ids = settings.admin_user_id_set
+    email_ok = bool(emails) and (user.email or "").strip().lower() in emails
+    id_ok = not ids or str(user.id).lower() in ids
+    if not (email_ok and id_ok):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required.")
+    audit_events.audit(audit_events.ADMIN_ACCESS, user_id=user.id)
+    return user
 
 
 def get_authed_db(

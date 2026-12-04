@@ -293,6 +293,7 @@ def test_daw_channels_and_patterns_rls_isolation_api_and_db(
     # DB-level RLS isolation under role `authenticated`
     with db_engine.begin() as conn:
         conn.execute(text("SET LOCAL ROLE authenticated;"))
+        conn.execute(text("SELECT set_config('musico.via_api', 'on', true)"))
         conn.execute(
             text("SELECT set_config('request.jwt.claim.sub', :uid, true);"),
             {"uid": str(user_b)},
@@ -317,6 +318,7 @@ def test_daw_channels_and_patterns_rls_isolation_api_and_db(
     # Confirm User A still sees intact rows under role `authenticated`
     with db_engine.begin() as conn:
         conn.execute(text("SET LOCAL ROLE authenticated;"))
+        conn.execute(text("SELECT set_config('musico.via_api', 'on', true)"))
         conn.execute(
             text("SELECT set_config('request.jwt.claim.sub', :uid, true);"),
             {"uid": str(user_a)},
@@ -351,11 +353,18 @@ def test_list_assets_scoped_to_owner(
                     id, owner_id, storage_path, type, size_bytes, duration_s, source
                 )
                 VALUES
-                  (:id_a, :ua, 'a/kick.wav', 'audio/wav', 2048, 0.5, 'upload'),
-                  (:id_b, :ub, 'b/snare.wav', 'audio/wav', 2048, 0.5, 'stem')
+                  (:id_a, :ua, :path_a, 'audio/wav', 2048, 0.5, 'upload'),
+                  (:id_b, :ub, :path_b, 'audio/wav', 2048, 0.5, 'stem')
                 """
             ),
-            {"id_a": str(asset_a), "ua": str(user_a), "id_b": str(asset_b), "ub": str(user_b)},
+            {
+                "id_a": str(asset_a),
+                "ua": str(user_a),
+                "path_a": f"{user_a}/kick.wav",
+                "id_b": str(asset_b),
+                "ub": str(user_b),
+                "path_b": f"{user_b}/snare.wav",
+            },
         )
 
     resp_a = api_client.get("/api/assets", headers=headers_a)

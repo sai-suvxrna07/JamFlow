@@ -11,9 +11,15 @@ from sqlalchemy.orm import Session
 from musico_api.auth import AuthenticatedUser, get_authed_db, get_current_user
 from musico_api.models import Asset, Project
 from musico_api.schemas import AssetRead
-from musico_api.storage import StorageService, validate_uploaded_audio
+from musico_api.storage import (
+    StorageService,
+    storage_path_belongs_to,
+    validate_uploaded_audio,
+)
 
 router = APIRouter(prefix="/assets", tags=["assets"])
+
+MAX_LISTED_ASSETS = 200
 
 
 @router.get("", response_model=list[AssetRead])
@@ -23,7 +29,12 @@ def list_assets(
     db: Annotated[Session, Depends(get_authed_db)],
     project_id: uuid.UUID | None = None,
 ) -> list[AssetRead]:
-    stmt = select(Asset).where(Asset.owner_id == user.id).order_by(Asset.created_at.desc())
+    stmt = (
+        select(Asset)
+        .where(Asset.owner_id == user.id)
+        .order_by(Asset.created_at.desc())
+        .limit(MAX_LISTED_ASSETS)
+    )
     if project_id is not None:
         stmt = stmt.where((Asset.project_id == project_id) | (Asset.project_id.is_(None)))
     assets = db.scalars(stmt).all()
@@ -31,7 +42,8 @@ def list_assets(
     results: list[AssetRead] = []
     for asset in assets:
         item = AssetRead.model_validate(asset)
-        item.download_url = storage.create_signed_url(asset.storage_path, asset.id)
+        if storage_path_belongs_to(asset.storage_path, user.id):
+            item.download_url = storage.create_signed_url(asset.storage_path, asset.id)
         results.append(item)
     return results
 
@@ -90,16 +102,20 @@ def download_asset(
     db: Annotated[Session, Depends(get_authed_db)],
 ) -> Response:
     asset = db.scalar(select(Asset).where(Asset.id == asset_id, Asset.owner_id == user.id))
-    if asset is None:
+    if asset is None or not storage_path_belongs_to(asset.storage_path, user.id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found.")
 
     storage = StorageService(request.app.state.settings)
     try:
         content = storage.get_bytes(asset.storage_path)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Stored audio file not found.",
         ) from exc
 
-    return Response(content=content, media_type=asset.type)
+    return Response(
+        content=content,
+        media_type=asset.type,
+        headers={"Content-Disposition": "attachment", "Cache-Control": "private, no-store"},
+    )
