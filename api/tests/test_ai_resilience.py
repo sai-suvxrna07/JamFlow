@@ -76,7 +76,8 @@ def _sample_melody_req() -> MelodyRequest:
 
 def test_default_ai_settings_updated() -> None:
     cfg = Settings(_env_file=None)
-    assert cfg.gemini_model == "gemini-2.5-flash"
+    assert cfg.openai_model == "gpt-6-luna"
+    assert cfg.gemini_model == "gemini-3.5-flash-lite"
     assert cfg.external_request_timeout_s == 15.0
 
 

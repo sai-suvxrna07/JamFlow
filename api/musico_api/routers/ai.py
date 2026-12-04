@@ -459,6 +459,11 @@ def test_ai_providers(
                 model=res.model,
                 latency_ms=res.latency_ms,
                 error=res.error,
+                http_status=res.http_status,
+                error_type=res.error_type,
+                error_code=res.error_code,
+                error_message=res.error_message,
+                hint=res.hint,
             )
         )
 

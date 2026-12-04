@@ -70,8 +70,8 @@ def _make_client(
     llm_provider: str = "auto",
     openai_api_key: str | None = None,
     gemini_api_key: str | None = None,
-    openai_model: str = "gpt-4o-mini",
-    gemini_model: str = "gemini-2.5-flash",
+    openai_model: str = "gpt-6-luna",
+    gemini_model: str = "gemini-3.5-flash-lite",
 ) -> tuple[TestClient, _FakeDbSession]:
     cfg = Settings(
         _env_file=None,
@@ -156,8 +156,8 @@ def test_auto_provider_chain_order_openai_then_gemini_then_fallback() -> None:
     )
     chain = select_beat_fill_providers(cfg)
     assert [p.name for p in chain] == [
-        "openai:gpt-4o-mini",
-        "gemini:gemini-2.5-flash",
+        "openai:gpt-6-luna",
+        "gemini:gemini-3.5-flash-lite",
         FALLBACK_PROVIDER_NAME,
     ]
 
@@ -205,8 +205,8 @@ def test_beat_openai_success_compact_params_and_token_usage(
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert data["provider"] == "openai:gpt-4o-mini"
-    assert data["model"] == "gpt-4o-mini"
+    assert data["provider"] == "openai:gpt-6-luna"
+    assert data["model"] == "gpt-6-luna"
     assert data["used_fallback"] is False
     assert data["fallback_reason"] is None
     assert data["usage"] == {
@@ -224,8 +224,10 @@ def test_beat_openai_success_compact_params_and_token_usage(
     assert "api.openai.com" in url
     body = req_kwargs["json"]
     assert body["response_format"] == {"type": "json_object"}
-    assert body["max_tokens"] == 1200
-    assert body["temperature"] == pytest.approx(0.7)
+    assert body["max_completion_tokens"] == 1200
+    assert body["reasoning_effort"] == "none"
+    assert "max_tokens" not in body
+    assert "temperature" not in body
     assert len(body["messages"][1]["content"]) < 2200
 
 
@@ -272,8 +274,8 @@ def test_beat_cross_provider_failover_openai_to_gemini_on_rate_limit(
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert data["provider"] == "gemini:gemini-2.5-flash"
-    assert data["model"] == "gemini-2.5-flash"
+    assert data["provider"] == "gemini:gemini-3.5-flash-lite"
+    assert data["model"] == "gemini-3.5-flash-lite"
     assert data["used_fallback"] is False
     assert data["fallback_reason"] is None
     assert data["usage"] == {
@@ -281,14 +283,14 @@ def test_beat_cross_provider_failover_openai_to_gemini_on_rate_limit(
         "completion_tokens": 190,
         "total_tokens": 470,
     }
-    assert any("failed over to gemini:gemini-2.5-flash" in w for w in data["warnings"])
+    assert any("failed over to gemini:gemini-3.5-flash-lite" in w for w in data["warnings"])
 
     assert len(gemini_payloads) == 1
     gbody = gemini_payloads[0]
     assert "systemInstruction" in gbody
     assert gbody["generationConfig"]["responseMimeType"] == "application/json"
     assert gbody["generationConfig"]["maxOutputTokens"] == 1200
-    assert gbody["generationConfig"]["temperature"] == pytest.approx(0.7)
+    assert "temperature" not in gbody["generationConfig"]
 
 
 def test_beat_failover_chain_openai_invalid_json_then_gemini_403_to_fallback_no_key_leak(
@@ -404,8 +406,8 @@ def test_melody_cross_provider_failover_and_usage(monkeypatch: pytest.MonkeyPatc
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert data["provider"] == "gemini:gemini-2.5-flash"
-    assert data["model"] == "gemini-2.5-flash"
+    assert data["provider"] == "gemini:gemini-3.5-flash-lite"
+    assert data["model"] == "gemini-3.5-flash-lite"
     assert data["used_fallback"] is False
     assert data["usage"]["total_tokens"] == 150
     assert len(data["notes"]) == 3
@@ -454,11 +456,12 @@ def test_ai_status_and_test_endpoints_minimal_tokens_and_redaction(
     assert test_resp.status_code == 200
     results = {r["provider"]: r for r in test_resp.json()["results"]}
     assert results["openai"]["ok"] is True
-    assert results["openai"]["model"] == "gpt-4o-mini"
+    assert results["openai"]["model"] == "gpt-6-luna"
     assert results["openai"]["error"] is None
     assert results["gemini"]["ok"] is False
-    assert results["gemini"]["model"] == "gemini-2.5-flash"
+    assert results["gemini"]["model"] == "gemini-3.5-flash-lite"
     assert "HTTP 403" in (results["gemini"]["error"] or "")
+    assert results["gemini"]["http_status"] == 403
     assert fake_gemini not in test_resp.text
     assert fake_openai not in test_resp.text
 
@@ -466,7 +469,7 @@ def test_ai_status_and_test_endpoints_minimal_tokens_and_redaction(
     assert len(ping_payloads) == 2
     openai_body = next(b for u, b in ping_payloads if "api.openai.com" in u)
     gemini_body = next(b for u, b in ping_payloads if "googleapis.com" in u)
-    assert openai_body["max_tokens"] == 8
+    assert openai_body["max_completion_tokens"] == 8
     assert gemini_body["generationConfig"]["maxOutputTokens"] == 8
 
     # /api/ai/status now reflects the test outcomes

@@ -31,6 +31,10 @@ services:
         value: "20"
       - key: LLM_PROVIDER
         value: auto
+      - key: OPENAI_MODEL
+        value: gpt-6-luna
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
       - key: MUSIC_PROVIDER
         value: auto
       - key: LYRIA_MODEL
