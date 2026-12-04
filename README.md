@@ -94,7 +94,7 @@ See [`docs/models.md`](docs/models.md) for the complete table. Key points:
    - Copy `Project URL`, `anon` key, `service_role` key (backend/worker ONLY — never expose to `web/`), `JWT Secret`, and the Postgres `DATABASE_URL` (Direct or Session pooler URI).
 2. **Render (`api/` + `worker/`)**:
    - In Render Dashboard, choose **New -> Blueprint** and connect `sai-suvxrna07/JamFlow`. Render reads `render.yaml` and creates two free **web** services: `musico-api` (`/healthz`) and `musico-worker` (`/healthz` plus the Postgres poll loop). Free plans reject background workers, so `musico-worker` is not a worker service.
-   - Fill in the `sync: false` secrets on both services (`DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`, `CORS_ORIGINS=https://<your-vercel-url>`, and optional `OPENAI_API_KEY` or `GEMINI_API_KEY`).
+   - Fill in the `sync: false` secrets on both services (`DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`, `CORS_ORIGINS=https://<your-vercel-url>`, optional `OPENAI_API_KEY` / `GEMINI_API_KEY` for MIDI & text AI, and optional `LYRIA_API_KEY` / `ELEVENLABS_API_KEY` for stereo loops, instrumentals & song-structure audio generation on `POST /api/ai/beat`).
    - Migrations (`alembic upgrade head`) run automatically on `musico-api` boot.
 3. **Vercel (`web/`)**:
    - Create a **new Vercel project** (e.g. `musico-web`) linked to `sai-suvxrna07/JamFlow` with **Root Directory = `web`** (this keeps the legacy `jam-flow` Vercel deployment intact during cutover).

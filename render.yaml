@@ -31,6 +31,14 @@ services:
         value: "20"
       - key: LLM_PROVIDER
         value: auto
+      - key: MUSIC_PROVIDER
+        value: auto
+      - key: LYRIA_MODEL
+        value: lyria-3.5
+      - key: LYRIA_CLIP_MODEL
+        value: lyria-3-clip-preview
+      - key: ELEVENLABS_MUSIC_MODEL
+        value: music_v2_5
       - key: ENABLE_PAID_GPU
         value: "false"
       - key: ENABLE_MUSICGEN
@@ -66,6 +74,10 @@ services:
       - key: OPENAI_API_KEY
         sync: false
       - key: GEMINI_API_KEY
+        sync: false
+      - key: LYRIA_API_KEY
+        sync: false
+      - key: ELEVENLABS_API_KEY
         sync: false
 
   - type: web

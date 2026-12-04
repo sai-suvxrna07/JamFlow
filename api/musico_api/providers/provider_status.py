@@ -12,16 +12,20 @@ import httpx
 from musico_api.config import Settings
 from musico_api.observability import redact
 
-ProviderKey = Literal["openai", "gemini"]
+ProviderKey = Literal["openai", "gemini", "lyria", "elevenlabs"]
 
 MAX_PROVIDER_RESPONSE_BYTES = 512 * 1024  # 512 KiB cap on outbound LLM JSON responses
+MAX_MUSIC_RESPONSE_BYTES = 12 * 1024 * 1024  # 12 MiB cap on outbound stereo audio payloads
 
 _SENSITIVE_KEY_PARAM_RE = re.compile(r"([?&]key=)[^&\s'\"]+", re.IGNORECASE)
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?)(?:(?:bearer|basic|token)\s+)?[^\s\"',;]+"
 )
+_PROVIDER_KEY_HEADER_RE = re.compile(
+    r"(?i)((?:x-goog-api-key|xi-api-key)[\"']?\s*[:=]\s*[\"']?)[^\s\"',;]+"
+)
 _BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"',;]+", re.IGNORECASE)
-_SK_KEY_RE = re.compile(r"\b(sk-[A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{12,})\b")
+_SK_KEY_RE = re.compile(r"\b(sk[-_][A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{12,})\b")
 
 _STATUS_HINTS: dict[int, str] = {
     400: "bad request",
@@ -36,8 +40,9 @@ _STATUS_HINTS: dict[int, str] = {
 
 
 def sanitize_error_text(text: str) -> str:
-    """Scrub API keys, Bearer tokens, Authorization headers, and JWTs using shared redact()."""
+    """Scrub API keys, Bearer tokens, provider key headers, and JWTs using shared redact()."""
     cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", text)
+    cleaned = _PROVIDER_KEY_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = redact(cleaned)
     cleaned = _SENSITIVE_KEY_PARAM_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _BEARER_RE.sub(r"\1[REDACTED]", cleaned)
@@ -86,8 +91,8 @@ class _BoundedHTTPTransport(httpx.HTTPTransport):
         )
 
 
-def build_provider_timeout(timeout_s: float) -> httpx.Timeout:
-    bounded = max(1.0, min(float(timeout_s), 30.0))
+def build_provider_timeout(timeout_s: float, *, max_timeout_s: float = 30.0) -> httpx.Timeout:
+    bounded = max(1.0, min(float(timeout_s), float(max_timeout_s)))
     return httpx.Timeout(bounded, connect=min(bounded, 5.0))
 
 
@@ -95,13 +100,34 @@ def build_provider_client(
     timeout_s: float,
     *,
     max_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
+    max_timeout_s: float = 30.0,
 ) -> httpx.Client:
     """Create a hardened httpx.Client with strict timeouts, no redirects, and body size cap."""
     return httpx.Client(
-        timeout=build_provider_timeout(timeout_s),
+        timeout=build_provider_timeout(timeout_s, max_timeout_s=max_timeout_s),
         follow_redirects=False,
         transport=_BoundedHTTPTransport(max_bytes=max_bytes),
     )
+
+
+def read_bounded_bytes(
+    resp: httpx.Response,
+    *,
+    max_bytes: int = MAX_MUSIC_RESPONSE_BYTES,
+) -> bytes:
+    """Validate upstream binary response size before returning raw bytes (covers mocks too)."""
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        raw_cl = headers.get("content-length")
+        if isinstance(raw_cl, str) and raw_cl.isdigit() and int(raw_cl) > max_bytes:
+            raise RuntimeError("Upstream AI provider response exceeded size limit.")
+
+    content = getattr(resp, "content", None)
+    if not isinstance(content, (bytes, bytearray)):
+        raise RuntimeError("Upstream AI provider returned non-binary audio payload.")
+    if len(content) > max_bytes:
+        raise RuntimeError("Upstream AI provider response exceeded size limit.")
+    return bytes(content)
 
 
 def read_bounded_json(
@@ -190,13 +216,15 @@ class ProviderPingResult:
     error: str | None = None
 
 
+_PROVIDER_KEYS: tuple[ProviderKey, ...] = ("openai", "gemini", "lyria", "elevenlabs")
+
+
 class ProviderHealthStore:
-    """In-memory per-app store of the last observed OpenAI / Gemini status."""
+    """In-memory per-app store of the last observed AI provider status."""
 
     def __init__(self) -> None:
         self._observed: dict[ProviderKey, ProviderObservedStatus] = {
-            "openai": ProviderObservedStatus(),
-            "gemini": ProviderObservedStatus(),
+            k: ProviderObservedStatus() for k in _PROVIDER_KEYS
         }
 
     def record(
@@ -208,9 +236,9 @@ class ProviderHealthStore:
         error: str | None = None,
     ) -> None:
         key = short_provider_name(provider_name)
-        if key not in ("openai", "gemini"):
+        if key not in self._observed:
             return
-        typed_key: ProviderKey = "openai" if key == "openai" else "gemini"
+        typed_key: ProviderKey = key  # type: ignore[assignment]
         self._observed[typed_key] = ProviderObservedStatus(
             last_ok=ok,
             last_latency_ms=latency_ms,
@@ -223,7 +251,7 @@ class ProviderHealthStore:
 
 
 def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
-    """Send a minimal-token live check to OpenAI or Gemini (on-demand only)."""
+    """Send a minimal-token or zero-cost metadata check to an AI provider (on-demand only)."""
     timeout_s = min(cfg.external_request_timeout_s, 10.0)
     if key == "openai":
         model = cfg.openai_model
@@ -270,6 +298,92 @@ def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
                 model=model,
                 latency_ms=elapsed_ms,
                 error=summarize_provider_error("openai", exc),
+            )
+
+    if key == "lyria":
+        model = cfg.lyria_model
+        if not cfg.lyria_api_key:
+            return ProviderPingResult(
+                provider="lyria",
+                configured=False,
+                ok=False,
+                model=model,
+                latency_ms=0,
+                error="LYRIA_API_KEY is not configured.",
+            )
+        # Zero-cost model metadata lookup (never calls paid Lyria audio generation).
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}"
+        start_ns = time.monotonic_ns()
+        try:
+            with build_provider_client(timeout_s) as client:
+                resp = client.get(
+                    url,
+                    headers={"x-goog-api-key": cfg.lyria_api_key},
+                )
+                resp.raise_for_status()
+                data = read_bounded_json(resp)
+                if not data.get("name"):
+                    raise ValueError("Missing model name in Lyria metadata response.")
+            elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+            return ProviderPingResult(
+                provider="lyria",
+                configured=True,
+                ok=True,
+                model=model,
+                latency_ms=elapsed_ms,
+                error=None,
+            )
+        except Exception as exc:
+            elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+            return ProviderPingResult(
+                provider="lyria",
+                configured=True,
+                ok=False,
+                model=model,
+                latency_ms=elapsed_ms,
+                error=summarize_provider_error("lyria", exc),
+            )
+
+    if key == "elevenlabs":
+        model = cfg.elevenlabs_music_model
+        if not cfg.elevenlabs_api_key:
+            return ProviderPingResult(
+                provider="elevenlabs",
+                configured=False,
+                ok=False,
+                model=model,
+                latency_ms=0,
+                error="ELEVENLABS_API_KEY is not configured.",
+            )
+        # Zero-cost account auth check (never calls paid /v1/music compose).
+        url = "https://api.elevenlabs.io/v1/user"
+        start_ns = time.monotonic_ns()
+        try:
+            with build_provider_client(timeout_s) as client:
+                resp = client.get(
+                    url,
+                    headers={"xi-api-key": cfg.elevenlabs_api_key},
+                )
+                resp.raise_for_status()
+                _ = read_bounded_json(resp)
+            elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+            return ProviderPingResult(
+                provider="elevenlabs",
+                configured=True,
+                ok=True,
+                model=model,
+                latency_ms=elapsed_ms,
+                error=None,
+            )
+        except Exception as exc:
+            elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+            return ProviderPingResult(
+                provider="elevenlabs",
+                configured=True,
+                ok=False,
+                model=model,
+                latency_ms=elapsed_ms,
+                error=summarize_provider_error("elevenlabs", exc),
             )
 
     # key == "gemini"

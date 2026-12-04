@@ -36,6 +36,16 @@ class Settings(BaseSettings):
     llm_max_output_tokens_beat: int = 1200
     llm_max_output_tokens_melody: int = 512
 
+    # Stereo music / loops & song-structure audio generation (Lyria 3.5 / ElevenLabs)
+    music_provider: str = "auto"  # auto | lyria | elevenlabs | disabled
+    lyria_api_key: str | None = None
+    lyria_model: str = "lyria-3.5"
+    lyria_clip_model: str = "lyria-3-clip-preview"
+    elevenlabs_api_key: str | None = None
+    elevenlabs_music_model: str = "music_v2_5"
+    music_request_timeout_s: float = 60.0
+    max_music_response_bytes: int = 12 * 1024 * 1024
+
     # GPU job guardrails — disabled until owner provides key & explicit budget cap
     enable_paid_gpu: bool = False
     enable_musicgen: bool = False
