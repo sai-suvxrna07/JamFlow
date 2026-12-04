@@ -26,13 +26,36 @@ def extract_json_payload(raw_text: str) -> Any:
     return json.loads(cleaned)
 
 
+def _expand_compact_notes(raw_items: list[Any]) -> list[Any]:
+    """Expand compact [pitch, start, duration, velocity?] tuples into MidiNote dicts."""
+    expanded: list[Any] = []
+    for item in raw_items:
+        if isinstance(item, list | tuple) and len(item) >= 3:
+            vel = float(item[3]) if len(item) >= 4 else 0.82
+            expanded.append(
+                {
+                    "pitch": int(item[0]),
+                    "start": float(item[1]),
+                    "duration": float(item[2]),
+                    "velocity": max(0.05, min(1.0, vel)),
+                }
+            )
+        else:
+            expanded.append(item)
+    return expanded
+
+
 def validate_note_list_json(raw_text: str, *, max_beats: float) -> list[MidiNote]:
-    """Parse and validate strict JSON note list via Pydantic."""
+    """Parse and validate strict JSON note list (compact or verbose) via Pydantic."""
     parsed = extract_json_payload(raw_text)
     if isinstance(parsed, list):
-        parsed = {"notes": parsed}
+        parsed = {"notes": _expand_compact_notes(parsed)}
     if not isinstance(parsed, dict):
-        raise ValueError("Expected a JSON object with a 'notes' array.")
+        raise ValueError("Expected a JSON object with a 'notes' or 'nt' array.")
+
+    raw_notes = parsed.get("notes") if "notes" in parsed else parsed.get("nt")
+    if isinstance(raw_notes, list):
+        parsed = {"notes": _expand_compact_notes(raw_notes)}
 
     try:
         validated = RawNoteListPayload.model_validate(parsed)

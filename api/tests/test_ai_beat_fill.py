@@ -160,11 +160,12 @@ def test_beat_and_fill_endpoints_log_telemetry_and_enforce_quota(
     )
     assert beat_resp.status_code == 200
     beat_data = beat_resp.json()
-    assert beat_data["provider"] == "mock"
+    assert beat_data["provider"] == "rule-based-fallback"
+    assert beat_data["used_fallback"] is True
     assert beat_data["step_count"] == 32
     assert len(beat_data["parts"]) >= 4
     roles = {p["role"] for p in beat_data["parts"]}
-    assert {"drums", "bass", "lead"}.issubset(roles)
+    assert {"drums", "bass", "chords", "lead"}.issubset(roles)
     assert beat_data["quota"]["used"] == 1
 
     # 2. Context Fill endpoint (vertical)
@@ -217,7 +218,10 @@ def test_beat_and_fill_endpoints_log_telemetry_and_enforce_quota(
         rows = conn.execute(
             text("SELECT kind, provider, valid FROM ai_generations ORDER BY created_at ASC")
         ).all()
-    assert rows == [("beat", "mock", True), ("fill", "mock", True)]
+    assert rows == [
+        ("beat", "rule-based-fallback", True),
+        ("fill", "rule-based-fallback", True),
+    ]
 
     # 3. Quota enforcement (exhaust daily_generation_limit -> 429)
     api_client.app.state.settings.daily_generation_limit = 2

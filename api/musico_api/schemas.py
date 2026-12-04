@@ -238,12 +238,58 @@ class MelodyGenerateRequest(BaseModel):
         return cleaned
 
 
+class TokenUsageRead(BaseModel):
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+
+class AiProviderStatusItem(BaseModel):
+    provider: Literal["openai", "gemini"]
+    configured: bool
+    model: str
+    last_ok: bool | None = None
+    last_latency_ms: int | None = None
+    last_error: str | None = None
+    last_checked_at: str | None = None
+
+
+class AiStatusResponse(BaseModel):
+    llm_provider: str
+    openai_configured: bool
+    gemini_configured: bool
+    providers: list[AiProviderStatusItem]
+
+
+class AiProviderTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["openai", "gemini", "all"] = "all"
+
+
+class AiProviderTestItem(BaseModel):
+    provider: Literal["openai", "gemini"]
+    configured: bool
+    ok: bool
+    model: str
+    latency_ms: int
+    error: str | None = None
+
+
+class AiProviderTestResponse(BaseModel):
+    results: list[AiProviderTestItem]
+
+
 class MelodyGenerateResponse(BaseModel):
     notes: list[MidiNote]
     midi_base64: str
     provider: str
+    model: str | None = None
+    used_fallback: bool = False
+    fallback_reason: str | None = None
     attempts: int
     warnings: list[str]
+    usage: TokenUsageRead | None = None
     quota: QuotaRead
 
 
@@ -778,8 +824,34 @@ class AiGeneratedPartRead(BaseModel):
     color: str
     instrument_json: dict[str, object]
     mixer_insert_index: int
+    volume: float = 0.85
+    pan: float = 0.0
+    effects: list[dict[str, object]] = Field(default_factory=list)
+    sends: list[dict[str, object]] = Field(default_factory=list)
     steps: list[PatternStep]
     notes: list[MidiNote]
+
+
+class AiSectionPartDataRead(BaseModel):
+    part_index: int
+    part_name: str
+    role: AiRole
+    steps: list[PatternStep] = Field(default_factory=list)
+    notes: list[MidiNote] = Field(default_factory=list)
+
+
+class AiArrangementSectionRead(BaseModel):
+    name: str
+    section_kind: str
+    bar_start: int
+    bars: int
+    pattern_bars: int
+    step_count: int
+    length_beats: float
+    swing: float
+    variation: str
+    active_roles: list[str] = Field(default_factory=list)
+    parts_data: list[AiSectionPartDataRead] = Field(default_factory=list)
 
 
 class BeatGenerateRequest(BaseModel):
@@ -790,10 +862,12 @@ class BeatGenerateRequest(BaseModel):
     genre: str = Field(default="hiphop", min_length=2, max_length=40)
     key: str = Field(default="A minor", min_length=1, max_length=32)
     bpm: int = Field(default=120, ge=20, le=300)
-    bars: int = Field(default=2, ge=1, le=4)
+    bars: int = Field(default=4, ge=1, le=8)
+    song_bars: int = Field(default=48, ge=4, le=64)
+    auto_style_tempo_key: bool = True
     time_signature: str = Field(default="4/4", min_length=3, max_length=16)
     include_bass: bool = True
-    include_melody: bool = False
+    include_melody: bool = True
     scale_lock: bool = True
 
 
@@ -803,10 +877,19 @@ class BeatGenerateResponse(BaseModel):
     length_beats: float
     swing: float
     parts: list[AiGeneratedPartRead]
+    arrangement_sections: list[AiArrangementSectionRead] = Field(default_factory=list)
+    total_bars: int = 4
+    suggested_bpm: int | None = None
+    suggested_key: str | None = None
+    style_profile: str | None = None
     provider: str
+    model: str | None = None
+    used_fallback: bool = False
+    fallback_reason: str | None = None
     attempts: int
     latency_ms: int
     cost_estimate: float
+    usage: TokenUsageRead | None = None
     warnings: list[str] = Field(default_factory=list)
     context: AnalyzedContextRead
     quota: QuotaRead
@@ -850,9 +933,13 @@ class FillGenerateResponse(BaseModel):
     fill_mode: AiFillMode
     parts: list[AiGeneratedPartRead]
     provider: str
+    model: str | None = None
+    used_fallback: bool = False
+    fallback_reason: str | None = None
     attempts: int
     latency_ms: int
     cost_estimate: float
+    usage: TokenUsageRead | None = None
     warnings: list[str] = Field(default_factory=list)
     context: AnalyzedContextRead
     quota: QuotaRead

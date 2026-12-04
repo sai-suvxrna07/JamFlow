@@ -250,12 +250,52 @@ export interface MelodyGenerateInput {
   time_signature: string;
 }
 
+export interface TokenUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+}
+
+export interface AiProviderStatusItem {
+  provider: "openai" | "gemini";
+  configured: boolean;
+  model: string;
+  last_ok: boolean | null;
+  last_latency_ms: number | null;
+  last_error: string | null;
+  last_checked_at: string | null;
+}
+
+export interface AiStatusResponse {
+  llm_provider: string;
+  openai_configured: boolean;
+  gemini_configured: boolean;
+  providers: AiProviderStatusItem[];
+}
+
+export interface AiProviderTestItem {
+  provider: "openai" | "gemini";
+  configured: boolean;
+  ok: boolean;
+  model: string;
+  latency_ms: number;
+  error: string | null;
+}
+
+export interface AiProviderTestResponse {
+  results: AiProviderTestItem[];
+}
+
 export interface MelodyGenerateResponse {
   notes: MidiNote[];
   midi_base64: string;
   provider: string;
+  model?: string | null;
+  used_fallback?: boolean;
+  fallback_reason?: string | null;
   attempts: number;
   warnings: string[];
+  usage?: TokenUsage | null;
   quota: QuotaInfo;
 }
 
@@ -289,6 +329,20 @@ export interface ChordSuggestResponse {
 
 export function getAiQuota(accessToken: string): Promise<QuotaInfo> {
   return apiRequest<QuotaInfo>("/api/ai/quota", accessToken);
+}
+
+export function getAiStatus(accessToken: string): Promise<AiStatusResponse> {
+  return apiRequest<AiStatusResponse>("/api/ai/status", accessToken);
+}
+
+export function testAiProviders(
+  accessToken: string,
+  provider: "openai" | "gemini" | "all" = "all",
+): Promise<AiProviderTestResponse> {
+  return apiRequest<AiProviderTestResponse>("/api/ai/test", accessToken, {
+    method: "POST",
+    body: JSON.stringify({ provider }),
+  });
 }
 
 export function generateMelody(
@@ -682,8 +736,34 @@ export interface AiGeneratedPart {
   color: string;
   instrument_json: Record<string, unknown>;
   mixer_insert_index: number;
+  volume?: number;
+  pan?: number;
+  effects?: MixerEffectSlot[];
+  sends?: Array<{ target_insert_index: number; amount: number; pre_fader?: boolean }>;
   steps: PatternStep[];
   notes: MidiNote[];
+}
+
+export interface AiSectionPartData {
+  part_index: number;
+  part_name: string;
+  role: AiRole;
+  steps: PatternStep[];
+  notes: MidiNote[];
+}
+
+export interface AiArrangementSection {
+  name: string;
+  section_kind: string;
+  bar_start: number;
+  bars: number;
+  pattern_bars: number;
+  step_count: 16 | 32 | 64;
+  length_beats: number;
+  swing: number;
+  variation: string;
+  active_roles: string[];
+  parts_data: AiSectionPartData[];
 }
 
 export interface BeatGenerateInput {
@@ -693,6 +773,8 @@ export interface BeatGenerateInput {
   key?: string;
   bpm?: number;
   bars?: number;
+  song_bars?: number;
+  auto_style_tempo_key?: boolean;
   time_signature?: string;
   include_bass?: boolean;
   include_melody?: boolean;
@@ -705,10 +787,20 @@ export interface BeatGenerateResponse {
   length_beats: number;
   swing: number;
   parts: AiGeneratedPart[];
+  arrangement_sections?: AiArrangementSection[];
+  total_bars?: number;
+  suggested_bpm?: number | null;
+  suggested_key?: string | null;
+  style_profile?: string | null;
   provider: string;
+  model?: string | null;
+  used_fallback?: boolean;
+  fallback_reason?: string | null;
   attempts: number;
   latency_ms: number;
   cost_estimate: number;
+  usage?: TokenUsage | null;
+  warnings?: string[];
   quota: QuotaInfo;
 }
 
@@ -740,9 +832,14 @@ export interface FillGenerateResponse {
   parts: AiGeneratedPart[];
   context: AnalyzedContext;
   provider: string;
+  model?: string | null;
+  used_fallback?: boolean;
+  fallback_reason?: string | null;
   attempts: number;
   latency_ms: number;
   cost_estimate: number;
+  usage?: TokenUsage | null;
+  warnings?: string[];
   quota: QuotaInfo;
 }
 

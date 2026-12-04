@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
@@ -10,12 +11,47 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from musico_api.config import Settings
+from musico_api.providers.arrangement import (
+    default_arrangement_plan,
+    expand_song_arrangement,
+    parse_llm_arrangement_plan,
+)
+from musico_api.providers.base import TokenUsage
+from musico_api.providers.chords import parse_music21_key
 from musico_api.providers.context import AnalyzedProjectContext, beats_per_bar_for_sig
+from musico_api.providers.presets_catalog import (
+    PRESET_CATALOG,
+    VALID_STARTER_SAMPLE_URLS,
+    build_preset_instrument_json,
+    format_full_preset_catalog_compact,
+    infer_mixer_insert,
+    normalize_genre,
+    pick_preset_for_role,
+)
+from musico_api.providers.provider_status import (
+    build_provider_client,
+    read_bounded_json,
+    sanitize_error_text,
+)
+from musico_api.providers.style_engine import (
+    PromptMusicPlan,
+    build_part_mix_spec,
+    parse_prompt_music_plan,
+)
+
+logger = logging.getLogger(__name__)
 
 BeatRole = Literal["drums", "bass", "chords", "lead", "arp", "pad"]
 FillMode = Literal["vertical", "horizontal"]
 
-ESTIMATED_LLM_BEAT_FILL_COST_USD = 0.0012
+FALLBACK_PROVIDER_NAME = "rule-based-fallback"
+ESTIMATED_LLM_BEAT_FILL_COST_USD = 0.0006
+
+# Approximate blended $/token for gpt-4o-mini and gemini-2.5-flash
+_INPUT_USD_PER_TOKEN = 0.15 / 1_000_000
+_OUTPUT_USD_PER_TOKEN = 0.60 / 1_000_000
+
+_NOTE_NAMES_SHARP = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 
 ROLE_MIXER_INSERT: dict[str, int] = {
     "drums": 1,
@@ -34,6 +70,16 @@ ROLE_COLOR: dict[str, str] = {
     "arp": "#facc15",
     "pad": "#fb7185",
 }
+
+_VALID_ROLES = frozenset({"drums", "bass", "chords", "lead", "arp", "pad"})
+_VALID_KINDS = frozenset({"synth", "fm_synth", "drum_kit", "sampler"})
+
+_BEAT_FILL_SYSTEM_PROMPT = (
+    "You are a hit music producer generating editable DAW tracks. "
+    "Return strict compact JSON only with zero prose. "
+    "Craft genre-authentic grooves: dynamic velocities, ghost notes, hi-hat accents/rolls, "
+    "kick-locked 808/bass on chord roots/5ths, voice-led chords, and phrased melodies with rests."
+)
 
 
 class GeneratedStepModel(BaseModel):
@@ -59,6 +105,10 @@ class GeneratedChannelPartModel(BaseModel):
     color: str = Field(default="#38bdf8", min_length=4, max_length=24)
     instrument_json: dict[str, Any] = Field(default_factory=dict)
     mixer_insert_index: int = Field(default=1, ge=0, le=16)
+    volume: float = Field(default=0.85, ge=0.0, le=1.25)
+    pan: float = Field(default=0.0, ge=-1.0, le=1.0)
+    effects: list[dict[str, Any]] = Field(default_factory=list)
+    sends: list[dict[str, Any]] = Field(default_factory=list)
     steps: list[GeneratedStepModel] = Field(default_factory=list)
     notes: list[GeneratedNoteModel] = Field(default_factory=list)
 
@@ -67,7 +117,7 @@ class RawBeatFillPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
     pattern_name: str = Field(default="AI Pattern", min_length=1, max_length=120)
     swing: float = Field(default=0.0, ge=0.0, le=0.75)
-    parts: list[GeneratedChannelPartModel] = Field(min_length=1, max_length=10)
+    parts: list[GeneratedChannelPartModel] = Field(min_length=1, max_length=14)
 
 
 @dataclass(frozen=True)
@@ -83,6 +133,7 @@ class BeatFillRequest:
     target_roles: list[str]
     fill_mode: FillMode = "vertical"
     context: AnalyzedProjectContext | None = None
+    song_bars: int = 4
 
 
 @dataclass(frozen=True)
@@ -97,12 +148,30 @@ class BeatFillResult:
     latency_ms: int
     cost_estimate: float
     warnings: list[str] = field(default_factory=list)
+    token_usage: TokenUsage | None = None
+    arrangement_sections: list[dict[str, Any]] = field(default_factory=list)
+    total_bars: int = 4
+    style_profile: str | None = None
 
 
 class BeatFillProvider(Protocol):
     name: str
 
     def generate_raw_json(self, req: BeatFillRequest, retry_feedback: str | None = None) -> str: ...
+
+
+def _scale_pcs_for_request(req: BeatFillRequest) -> list[int]:
+    if req.context is not None and req.context.scale_pitch_classes:
+        return list(req.context.scale_pitch_classes)
+    try:
+        parsed = parse_music21_key(req.key)
+        pitches = parsed.getScale().getPitches("C4", "B4")
+        pcs = sorted({int(p.pitchClass) for p in pitches})
+        if pcs:
+            return pcs
+    except Exception:
+        pass
+    return [0, 2, 4, 5, 7, 9, 11]
 
 
 def _snap_pitch_to_scale(pitch: int, scale_pcs: list[int]) -> int:
@@ -121,6 +190,283 @@ def _snap_pitch_to_scale(pitch: int, scale_pcs: list[int]) -> int:
     return max(24, min(108, best_pitch))
 
 
+def _clamp_vel(val: Any, default: float = 0.85) -> float:
+    try:
+        return round(max(0.05, min(1.0, float(val))), 3)
+    except (TypeError, ValueError):
+        return default
+
+
+def _expand_compact_steps(raw_steps: Any, step_count: int) -> list[dict[str, Any]]:
+    """Decode either verbose step dicts or compact sparse [idx, vel?, pitch_offset?] tuples."""
+    if not isinstance(raw_steps, list) or not raw_steps:
+        return []
+    # Verbose format: list of {"active": ..., "velocity": ..., "pitch_offset": ...}
+    if isinstance(raw_steps[0], dict):
+        return [s for s in raw_steps if isinstance(s, dict)]
+
+    # Compact sparse format: [0, 4, 8] or [[0, 0.95], [7, 0.55, -2], ...]
+    grid = [{"active": False, "velocity": 0.85, "pitch_offset": 0} for _ in range(step_count)]
+    for item in raw_steps:
+        if isinstance(item, int | float):
+            idx = int(item)
+            vel = 0.86
+            poff = 0
+        elif isinstance(item, list | tuple) and len(item) >= 1:
+            try:
+                idx = int(item[0])
+            except (TypeError, ValueError):
+                continue
+            vel = _clamp_vel(item[1], 0.86) if len(item) >= 2 else 0.86
+            try:
+                poff = max(-24, min(24, int(item[2]))) if len(item) >= 3 else 0
+            except (TypeError, ValueError):
+                poff = 0
+        else:
+            continue
+        if 0 <= idx < step_count:
+            grid[idx] = {"active": True, "velocity": vel, "pitch_offset": poff}
+    return grid
+
+
+def _expand_compact_notes(raw_notes: Any) -> list[dict[str, Any]]:
+    """Decode either verbose note dicts or compact [pitch, start, duration, vel?] tuples."""
+    if not isinstance(raw_notes, list) or not raw_notes:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_notes:
+        if isinstance(item, dict):
+            out.append(item)
+        elif isinstance(item, list | tuple) and len(item) >= 3:
+            try:
+                pitch = max(24, min(108, int(round(float(item[0])))))
+                start = max(0.0, float(item[1]))
+                dur = max(0.0625, min(16.0, float(item[2])))
+                vel = _clamp_vel(item[3], 0.82) if len(item) >= 4 else 0.82
+            except (TypeError, ValueError):
+                continue
+            out.append({"pitch": pitch, "start": start, "duration": dur, "velocity": vel})
+    return out
+
+
+_HEAVY_808_IDS = frozenset({"saturated-808", "glide-808", "trap-808", "sub-808-pure"})
+
+
+def _resolve_preset_with_plan(
+    *,
+    role: str,
+    part_name: str,
+    preset_id_raw: Any,
+    inst_json: dict[str, Any],
+    genre: str,
+    prompt: str,
+    plan: PromptMusicPlan,
+) -> tuple[Any, dict[str, Any]]:
+    """Resolve and enforce preset + style/named-instrument locks & anti-chiptune policy."""
+    preset_meta = (
+        PRESET_CATALOG.get(str(preset_id_raw).strip())
+        if isinstance(preset_id_raw, str) and preset_id_raw.strip()
+        else None
+    )
+
+    # 1. Explicitly named instruments ALWAYS win (e.g. "violin solo" -> solo-violin)
+    locked_id = plan.named_instruments.get(role)
+    if locked_id and locked_id in PRESET_CATALOG:
+        preset_meta = PRESET_CATALOG[locked_id]
+        # Strip any conflicting raw oscillator keys when enforcing a locked preset
+        cleaned_inst = {
+            k: v
+            for k, v in inst_json.items()
+            if k not in ("waveform", "sampleUrl", "presetId", "presetName", "presetCategory")
+        }
+        return preset_meta, build_preset_instrument_json(preset_meta.id, cleaned_inst)
+
+    # 2. Block chiptune-square / harsh square wave unless explicitly requested
+    raw_wave = str(inst_json.get("waveform") or "").lower()
+    if not plan.allow_chiptune and (
+        (preset_meta is not None and preset_meta.id == "chiptune-square") or raw_wave == "square"
+    ):
+        fallback_id = (
+            plan.style.default_lead_preset
+            if role in ("lead", "arp")
+            else plan.style.default_chords_preset
+            if role == "chords"
+            else plan.style.default_pad_preset
+            if role == "pad"
+            else plan.style.preferred_808_preset
+        )
+        preset_meta = PRESET_CATALOG.get(fallback_id) or pick_preset_for_role(
+            genre, role, prompt, part_name
+        )
+        cleaned_inst = {k: v for k, v in inst_json.items() if k != "waveform"}
+        return preset_meta, build_preset_instrument_json(preset_meta.id, cleaned_inst)
+
+    # 3. Heavy 808 enforcement for bass role
+    if role == "bass" and plan.heavy_808:
+        if preset_meta is None or preset_meta.id not in _HEAVY_808_IDS:
+            target_808 = plan.style.preferred_808_preset
+            if target_808 not in _HEAVY_808_IDS:
+                target_808 = "glide-808" if plan.glide_808 else "saturated-808"
+            preset_meta = PRESET_CATALOG[target_808]
+            return preset_meta, build_preset_instrument_json(preset_meta.id)
+
+    # 4. Sanitize hallucinated sampleUrl or missing preset
+    raw_sample_url = inst_json.get("sampleUrl")
+    has_bad_sample = (
+        isinstance(raw_sample_url, str) and raw_sample_url not in VALID_STARTER_SAMPLE_URLS
+    )
+    has_legacy_config = (
+        any(k in inst_json for k in ("sampleUrl", "waveform", "harmonicity", "modulationIndex"))
+        and not has_bad_sample
+    )
+    if preset_meta is None and (preset_id_raw is not None or not has_legacy_config):
+        if role == "chords":
+            preset_meta = PRESET_CATALOG.get(plan.style.default_chords_preset)
+        elif role == "lead":
+            preset_meta = PRESET_CATALOG.get(plan.style.default_lead_preset)
+        elif role == "pad":
+            preset_meta = PRESET_CATALOG.get(plan.style.default_pad_preset)
+        elif role == "bass":
+            preset_meta = PRESET_CATALOG.get(plan.style.preferred_808_preset)
+        if preset_meta is None:
+            preset_meta = pick_preset_for_role(genre, role, prompt, part_name)
+
+    if preset_meta is not None:
+        return preset_meta, build_preset_instrument_json(preset_meta.id, inst_json)
+    return None, inst_json
+
+
+def _normalize_raw_payload_dict(
+    parsed_obj: Any,
+    *,
+    step_count: int,
+    genre: str,
+    prompt: str,
+    plan: PromptMusicPlan | None = None,
+) -> tuple[dict[str, Any], Any]:
+    """Translate compact LLM wire JSON (or legacy verbose JSON) into RawBeatFillPayload shape."""
+    if not isinstance(parsed_obj, dict):
+        raise ValueError("Expected top-level JSON object.")
+
+    effective_plan = plan or parse_prompt_music_plan(prompt, genre)
+    pattern_name = parsed_obj.get("pattern_name") or parsed_obj.get("name") or "AI Pattern"
+    swing = parsed_obj.get("swing", parsed_obj.get("sw", effective_plan.style.swing))
+    raw_parts = parsed_obj.get("parts") or parsed_obj.get("p")
+    if not isinstance(raw_parts, list) or not raw_parts:
+        raise ValueError("Missing non-empty 'parts' array.")
+
+    raw_arr = parsed_obj.get("arr") or parsed_obj.get("arrangement")
+
+    normalized_parts: list[dict[str, Any]] = []
+    for raw_part in raw_parts:
+        if not isinstance(raw_part, dict):
+            continue
+        role_raw = str(raw_part.get("role") or raw_part.get("r") or "lead").strip().lower()
+        role = role_raw if role_raw in _VALID_ROLES else "lead"
+        part_name = str(raw_part.get("name") or raw_part.get("n") or role.title()).strip()[:80]
+        if not part_name:
+            part_name = role.title()
+
+        raw_inst = raw_part.get("instrument_json")
+        inst_json: dict[str, Any] = dict(raw_inst) if isinstance(raw_inst, dict) else {}
+
+        preset_id_raw = (
+            raw_part.get("p")
+            or raw_part.get("preset_id")
+            or raw_part.get("presetId")
+            or inst_json.get("presetId")
+        )
+
+        preset_meta, inst_json = _resolve_preset_with_plan(
+            role=role,
+            part_name=part_name,
+            preset_id_raw=preset_id_raw,
+            inst_json=inst_json,
+            genre=genre,
+            prompt=prompt,
+            plan=effective_plan,
+        )
+
+        # Update generic LLM label if a locked named instrument overrode it
+        if preset_meta is not None and role in effective_plan.named_instruments:
+            if (
+                preset_meta.id == "solo-violin"
+                and "violin" not in part_name.lower()
+                and "string" not in part_name.lower()
+            ):
+                part_name = preset_meta.name
+            elif "piano" in preset_meta.id and "piano" not in part_name.lower():
+                part_name = preset_meta.name
+
+        kind_raw = raw_part.get("kind") or raw_part.get("k")
+        if preset_meta is not None:
+            kind = preset_meta.kind
+        elif isinstance(kind_raw, str) and kind_raw in _VALID_KINDS:
+            kind = kind_raw
+        else:
+            kind = "drum_kit" if role == "drums" else "synth"
+
+        color_raw = raw_part.get("color") or raw_part.get("c")
+        if isinstance(color_raw, str) and 4 <= len(color_raw) <= 24:
+            color = color_raw
+        elif preset_meta is not None:
+            color = preset_meta.color
+        else:
+            color = ROLE_COLOR.get(role, "#38bdf8")
+
+        insert_raw = raw_part.get("mixer_insert_index", raw_part.get("ins"))
+        if isinstance(insert_raw, int) and 1 <= insert_raw <= 14:
+            mixer_insert = insert_raw
+        else:
+            mixer_insert = infer_mixer_insert(
+                role, part_name, preset_meta.id if preset_meta else None
+            )
+
+        vol, pan, fx_list, send_list = build_part_mix_spec(
+            role=role,
+            part_name=part_name,
+            preset_id=preset_meta.id if preset_meta else None,
+            plan=effective_plan,
+        )
+        if isinstance(raw_part.get("volume"), int | float):
+            vol = max(0.0, min(1.25, float(raw_part["volume"])))
+        if isinstance(raw_part.get("pan"), int | float):
+            pan = max(-1.0, min(1.0, float(raw_part["pan"])))
+        if isinstance(raw_part.get("effects"), list) and raw_part["effects"]:
+            fx_list = raw_part["effects"]
+        if isinstance(raw_part.get("sends"), list) and raw_part["sends"]:
+            send_list = raw_part["sends"]
+
+        raw_steps = raw_part.get("steps") if "steps" in raw_part else raw_part.get("s")
+        raw_notes = raw_part.get("notes") if "notes" in raw_part else raw_part.get("nt")
+
+        normalized_parts.append(
+            {
+                "role": role,
+                "name": part_name,
+                "kind": kind,
+                "color": color,
+                "instrument_json": inst_json,
+                "mixer_insert_index": mixer_insert,
+                "volume": round(vol, 3),
+                "pan": round(pan, 3),
+                "effects": fx_list,
+                "sends": send_list,
+                "steps": _expand_compact_steps(raw_steps, step_count),
+                "notes": _expand_compact_notes(raw_notes),
+            }
+        )
+
+    return (
+        {
+            "pattern_name": str(pattern_name)[:120],
+            "swing": max(0.0, min(0.75, float(swing))) if isinstance(swing, int | float) else 0.0,
+            "parts": normalized_parts,
+        },
+        raw_arr,
+    )
+
+
 def validate_and_normalize_beat_fill(
     raw_json: str,
     *,
@@ -128,8 +474,11 @@ def validate_and_normalize_beat_fill(
     time_signature: str,
     scale_pcs: list[int],
     scale_lock: bool,
+    genre: str = "trap",
+    prompt: str = "",
+    song_bars: int | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Strictly validate raw JSON into normalized channel parts clamped to bar bounds."""
+    """Strictly validate raw JSON into normalized DAW channel parts + arrangement."""
     text = raw_json.strip()
     if text.startswith("```"):
         lines = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
@@ -140,19 +489,23 @@ def validate_and_normalize_beat_fill(
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON syntax: {exc}") from exc
 
-    try:
-        model = RawBeatFillPayload.model_validate(parsed_obj)
-    except ValidationError as exc:
-        raise ValueError(f"Schema validation failed: {exc.errors()[0]['msg']}") from exc
-
     bpb = beats_per_bar_for_sig(time_signature)
     max_beats = round(bars * bpb, 4)
     step_count = max(16, min(64, int(round(max_beats * 4))))
-    warnings: list[str] = []
+    plan = parse_prompt_music_plan(prompt, genre)
 
+    translated, raw_arr = _normalize_raw_payload_dict(
+        parsed_obj, step_count=step_count, genre=genre, prompt=prompt, plan=plan
+    )
+
+    try:
+        model = RawBeatFillPayload.model_validate(translated)
+    except ValidationError as exc:
+        raise ValueError(f"Schema validation failed: {exc.errors()[0]['msg']}") from exc
+
+    warnings: list[str] = []
     normalized_parts: list[dict[str, Any]] = []
     for part in model.parts:
-        # Normalize step array to exact step_count
         steps = [s.model_dump() for s in part.steps[:step_count]]
         if len(steps) < step_count:
             steps.extend(
@@ -160,7 +513,6 @@ def validate_and_normalize_beat_fill(
                 for _ in range(step_count - len(steps))
             )
 
-        # Clamp notes to [0, max_beats] and apply optional scale lock for melodic/harmonic parts
         norm_notes: list[dict[str, Any]] = []
         for n in part.notes:
             if n.start >= max_beats:
@@ -169,9 +521,7 @@ def validate_and_normalize_beat_fill(
             dur = min(n.duration, max(0.0625, max_beats - n.start))
             pitch = n.pitch
             if scale_lock and part.role != "drums":
-                snapped = _snap_pitch_to_scale(pitch, scale_pcs)
-                if snapped != pitch:
-                    pitch = snapped
+                pitch = _snap_pitch_to_scale(pitch, scale_pcs)
             norm_notes.append(
                 {
                     "pitch": int(pitch),
@@ -180,6 +530,7 @@ def validate_and_normalize_beat_fill(
                     "velocity": round(float(n.velocity), 3),
                 }
             )
+        norm_notes.sort(key=lambda item: (item["start"], item["pitch"]))
 
         has_activity = any(s["active"] for s in steps) or len(norm_notes) > 0
         if not has_activity:
@@ -193,9 +544,34 @@ def validate_and_normalize_beat_fill(
                 "color": part.color or ROLE_COLOR.get(part.role, "#38bdf8"),
                 "instrument_json": part.instrument_json,
                 "mixer_insert_index": part.mixer_insert_index,
+                "volume": part.volume,
+                "pan": part.pan,
+                "effects": part.effects,
+                "sends": part.sends,
                 "steps": steps,
                 "notes": norm_notes,
             }
+        )
+
+    effective_song_bars = song_bars if song_bars is not None else bars
+    arrangement_sections: list[dict[str, Any]] = []
+    total_bars = bars
+    if effective_song_bars >= 16:
+        available_roles = list(dict.fromkeys(str(p["role"]) for p in normalized_parts))
+        section_specs = parse_llm_arrangement_plan(
+            raw_arr,
+            total_bars=effective_song_bars,
+            available_roles=available_roles,
+            plan=plan,
+        )
+        arrangement_sections, total_bars = expand_song_arrangement(
+            base_parts=normalized_parts,
+            step_count=step_count,
+            length_beats=max_beats,
+            swing=round(float(model.swing), 3),
+            section_specs=section_specs,
+            scale_pcs=scale_pcs,
+            plan=plan,
         )
 
     return (
@@ -205,6 +581,9 @@ def validate_and_normalize_beat_fill(
             "length_beats": max_beats,
             "swing": round(float(model.swing), 3),
             "parts": normalized_parts,
+            "arrangement_sections": arrangement_sections,
+            "total_bars": total_bars,
+            "style_profile": plan.style.id,
         },
         warnings,
     )
@@ -214,27 +593,104 @@ def _build_beat_fill_prompt(req: BeatFillRequest, retry_feedback: str | None = N
     bpb = beats_per_bar_for_sig(req.time_signature)
     max_beats = req.bars * bpb
     step_count = max(16, min(64, int(round(max_beats * 4))))
-    ctx_line = req.context.summary_text if req.context else f"Key: {req.key}, BPM: {req.bpm}"
-    roles_line = ", ".join(req.target_roles)
-    prompt = (
-        f"You are Musico AI Studio generating editable DAW tracks ({req.mode}, "
-        f"fill_mode={req.fill_mode}).\n"
-        f"Musical Context: {ctx_line}\n"
-        f"Genre/Style: {req.genre}. User Prompt: {req.prompt!r}.\n"
-        f"Generate {req.bars} bars ({max_beats:g} beats, {step_count} 16th steps) "
-        f"covering roles: [{roles_line}].\n"
-        "Return ONLY valid JSON with shape:\n"
-        '{"pattern_name": "...", "swing": 0.0, "parts": [{'
-        '"role": "drums|bass|chords|lead|arp|pad", "name": "...", '
-        '"kind": "sampler|synth|fm_synth|drum_kit", "color": "#f97316", '
-        '"instrument_json": {}, "mixer_insert_index": 1, '
-        '"steps": [{"active": true, "velocity": 0.9, "pitch_offset": 0}], '
-        '"notes": [{"pitch": 60, "start": 0.0, "duration": 0.5, "velocity": 0.85}]}]}\n'
-        f"Every part must have active steps or notes within 0 <= start < {max_beats:g}."
+    plan = parse_prompt_music_plan(req.prompt, req.genre)
+    scale_pcs = _scale_pcs_for_request(req)
+    scale_names = ",".join(_NOTE_NAMES_SHARP[pc % 12] for pc in scale_pcs)
+    roles = req.target_roles or ["drums", "bass"]
+
+    lines = [
+        f"{req.mode}({req.fill_mode})|{plan.style.label}|{req.key}({scale_names})"
+        f"|{req.bpm}BPM {req.time_signature}|{req.bars}b({max_beats:g}bt,{step_count}st)",
+        f"Prompt:{req.prompt[:180]}",
+        f"Roles:{','.join(roles)}",
+    ]
+    if plan.named_instruments:
+        locks = ",".join(f"{r}={pid}" for r, pid in plan.named_instruments.items())
+        lines.append(f"LOCKED:{locks}")
+    if plan.heavy_808:
+        lines.append("808:saturated-808/glide-808,MIDI 32-48,sustain 1.5-3.2b,vel 0.90-0.98.")
+
+    if req.context and req.context.bar_chords:
+        chords_str = " ".join(
+            f"B{c.bar + 1}:{c.symbol}({c.root_midi})" for c in req.context.bar_chords[: req.bars]
+        )
+        lines.append(f"Chords:{chords_str}")
+        if req.mode == "fill":
+            existing = ",".join(req.context.existing_roles) or "none"
+            fill_hint = "complement" if req.fill_mode == "vertical" else "extend+turnaround"
+            lines.append(f"Existing:{existing} density:{req.context.rhythmic_density}({fill_hint})")
+
+    lines.append(format_full_preset_catalog_compact(allow_chiptune=plan.allow_chiptune))
+    lines.append(f"Groove:{plan.style.groove_hint}")
+    if req.mode == "beat" and req.song_bars >= 16:
+        lines.append(
+            'JSON:{"name":"str","swing":0..0.3,'
+            '"arr":[["Intro",4,["chords","pad"],"filtered"],'
+            '["Beat Switch",8,[...],"beat_switch"],'
+            '["Outro",4,["chords","pad"],"fade"]],'
+            '"parts":[{"r":"drums|bass|chords|lead|arp|pad","n":"str","p":"preset_id",'
+            '"s":[[step,vel,poff?]],"nt":[[midi,st,dur,vel]]}]}'
+        )
+        lines.append(
+            f"Arr:{req.song_bars}b total (Intro,Verse 1,Hook,Verse 2,Beat Switch,Final Hook,Outro)."
+        )
+    else:
+        lines.append(
+            'JSON:{"name":"str","swing":0..0.3,'
+            '"parts":[{"r":"drums|bass|chords|lead|arp|pad","n":"str","p":"preset_id",'
+            '"s":[[step,vel,poff?]],"nt":[[midi,st,dur,vel]]}]}'
+        )
+    lines.append(
+        f"Rules:p from Catalog only.Drums:3-5 parts,s(0..{step_count - 1})."
+        f"Melodic:nt(0<=st<{max_beats:g}),in key,rests,varied vel."
     )
     if retry_feedback:
-        prompt += f"\nPrevious output failed validation: {retry_feedback}. Fix strictly."
-    return prompt
+        lines.append(f"Fix:{retry_feedback[:140]}")
+    return "\n".join(lines)
+
+
+def _extract_openai_usage(data: dict[str, Any]) -> TokenUsage | None:
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+    if prompt_tokens == 0 and completion_tokens == 0 and total_tokens == 0:
+        return None
+    return TokenUsage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+    )
+
+
+def _extract_gemini_usage(data: dict[str, Any]) -> TokenUsage | None:
+    usage = data.get("usageMetadata")
+    if not isinstance(usage, dict):
+        return None
+    prompt_tokens = int(usage.get("promptTokenCount") or 0)
+    completion_tokens = int(usage.get("candidatesTokenCount") or 0)
+    total_tokens = int(usage.get("totalTokenCount") or (prompt_tokens + completion_tokens))
+    if prompt_tokens == 0 and completion_tokens == 0 and total_tokens == 0:
+        return None
+    return TokenUsage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+    )
+
+
+def _estimate_cost(provider_name: str, attempts: int, usage: TokenUsage | None) -> float:
+    if provider_name == FALLBACK_PROVIDER_NAME:
+        return 0.0
+    if usage is not None and usage.total_tokens > 0:
+        est = (
+            usage.prompt_tokens * _INPUT_USD_PER_TOKEN
+            + usage.completion_tokens * _OUTPUT_USD_PER_TOKEN
+        )
+        return round(max(0.00001, est), 6)
+    return round(ESTIMATED_LLM_BEAT_FILL_COST_USD * attempts, 6)
 
 
 _NON_RETRYABLE_STATUS_CODES = frozenset({400, 401, 403, 404})
@@ -242,17 +698,18 @@ _MAX_PROVIDER_ATTEMPTS = 2
 
 
 class OpenAIBeatFillProvider:
-    name = "openai"
-
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.name = f"openai:{settings.openai_model}"
+        self.last_token_usage: TokenUsage | None = None
 
     def generate_raw_json(self, req: BeatFillRequest, retry_feedback: str | None = None) -> str:
         prompt = _build_beat_fill_prompt(req, retry_feedback)
+        self.last_token_usage = None
         last_err: Exception | None = None
         for attempt in range(_MAX_PROVIDER_ATTEMPTS):
             try:
-                with httpx.Client(timeout=self.settings.external_request_timeout_s) as client:
+                with build_provider_client(self.settings.external_request_timeout_s) as client:
                     resp = client.post(
                         "https://api.openai.com/v1/chat/completions",
                         headers={"Authorization": f"Bearer {self.settings.openai_api_key}"},
@@ -260,19 +717,25 @@ class OpenAIBeatFillProvider:
                             "model": self.settings.openai_model,
                             "response_format": {"type": "json_object"},
                             "messages": [
-                                {
-                                    "role": "system",
-                                    "content": (
-                                        "You are a DAW producer outputting strict JSON only."
-                                    ),
-                                },
+                                {"role": "system", "content": _BEAT_FILL_SYSTEM_PROMPT},
                                 {"role": "user", "content": prompt},
                             ],
-                            "temperature": 0.7,
+                            "temperature": self.settings.llm_temperature,
+                            "max_tokens": self.settings.llm_max_output_tokens_beat,
                         },
                     )
                     resp.raise_for_status()
-                    data: dict[str, Any] = resp.json()
+                    data = read_bounded_json(resp)
+                    self.last_token_usage = _extract_openai_usage(data)
+                    if self.last_token_usage is not None:
+                        logger.info(
+                            "OpenAI %s (%s) tokens: prompt=%d completion=%d total=%d",
+                            req.mode,
+                            self.settings.openai_model,
+                            self.last_token_usage.prompt_tokens,
+                            self.last_token_usage.completion_tokens,
+                            self.last_token_usage.total_tokens,
+                        )
                     return str(data["choices"][0]["message"]["content"])
             except httpx.HTTPStatusError as exc:
                 last_err = exc
@@ -284,17 +747,20 @@ class OpenAIBeatFillProvider:
                 last_err = exc
                 if attempt < _MAX_PROVIDER_ATTEMPTS - 1:
                     time.sleep(0.4 * (2**attempt))
-        raise RuntimeError(f"OpenAI beat/fill request failed: {last_err}") from last_err
+        raise RuntimeError(
+            f"OpenAI beat/fill request failed: {sanitize_error_text(str(last_err))}"
+        ) from last_err
 
 
 class GeminiBeatFillProvider:
-    name = "gemini"
-
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.name = f"gemini:{settings.gemini_model}"
+        self.last_token_usage: TokenUsage | None = None
 
     def generate_raw_json(self, req: BeatFillRequest, retry_feedback: str | None = None) -> str:
         prompt = _build_beat_fill_prompt(req, retry_feedback)
+        self.last_token_usage = None
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{self.settings.gemini_model}:generateContent"
@@ -302,17 +768,32 @@ class GeminiBeatFillProvider:
         last_err: Exception | None = None
         for attempt in range(_MAX_PROVIDER_ATTEMPTS):
             try:
-                with httpx.Client(timeout=self.settings.external_request_timeout_s) as client:
+                with build_provider_client(self.settings.external_request_timeout_s) as client:
                     resp = client.post(
                         url,
                         params={"key": self.settings.gemini_api_key},
                         json={
+                            "systemInstruction": {"parts": [{"text": _BEAT_FILL_SYSTEM_PROMPT}]},
                             "contents": [{"parts": [{"text": prompt}]}],
-                            "generationConfig": {"responseMimeType": "application/json"},
+                            "generationConfig": {
+                                "responseMimeType": "application/json",
+                                "temperature": self.settings.llm_temperature,
+                                "maxOutputTokens": self.settings.llm_max_output_tokens_beat,
+                            },
                         },
                     )
                     resp.raise_for_status()
-                    data: dict[str, Any] = resp.json()
+                    data = read_bounded_json(resp)
+                    self.last_token_usage = _extract_gemini_usage(data)
+                    if self.last_token_usage is not None:
+                        logger.info(
+                            "Gemini %s (%s) tokens: prompt=%d completion=%d total=%d",
+                            req.mode,
+                            self.settings.gemini_model,
+                            self.last_token_usage.prompt_tokens,
+                            self.last_token_usage.completion_tokens,
+                            self.last_token_usage.total_tokens,
+                        )
                     return str(data["candidates"][0]["content"]["parts"][0]["text"])
             except httpx.HTTPStatusError as exc:
                 last_err = exc
@@ -324,23 +805,500 @@ class GeminiBeatFillProvider:
                 last_err = exc
                 if attempt < _MAX_PROVIDER_ATTEMPTS - 1:
                     time.sleep(0.4 * (2**attempt))
-        raise RuntimeError(f"Gemini beat/fill request failed: {last_err}") from last_err
+        raise RuntimeError(
+            f"Gemini beat/fill request failed: {sanitize_error_text(str(last_err))}"
+        ) from last_err
 
 
-def _steps_from_hits(step_count: int, hits: set[int], base_vel: float = 0.88) -> list[dict]:
-    out = []
+# ── Producer-Grade Built-In Musical Engine (Fallback / Zero-Key Mode) ────────
+
+StepSpec = dict[int, tuple[float, int]]  # step_index -> (velocity, pitch_offset)
+
+
+def _steps_from_spec(step_count: int, spec: StepSpec) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
     for i in range(step_count):
-        local = i % 16
-        active = local in hits or i in hits
-        vel = base_vel if local % 4 == 0 else max(0.55, base_vel - 0.12)
-        out.append({"active": active, "velocity": round(vel, 2), "pitch_offset": 0})
+        if i in spec:
+            vel, poff = spec[i]
+            out.append(
+                {
+                    "active": True,
+                    "velocity": round(max(0.05, min(1.0, vel)), 2),
+                    "pitch_offset": max(-24, min(24, poff)),
+                }
+            )
+        else:
+            out.append({"active": False, "velocity": 0.85, "pitch_offset": 0})
     return out
 
 
-class RuleBasedMockBeatFillProvider:
-    """Deterministic genre- & context-aware Beat Maker and Fill provider (zero-key fallback)."""
+def _tile_bar_pattern(
+    step_count: int,
+    bar1: StepSpec,
+    bar2: StepSpec | None = None,
+    turnaround: StepSpec | None = None,
+) -> StepSpec:
+    """Repeat bar1/bar2 across step_count with optional final-bar turnaround fill."""
+    out: StepSpec = {}
+    num_bars = max(1, (step_count + 15) // 16)
+    for bar_idx in range(num_bars):
+        base = bar_idx * 16
+        src = bar2 if (bar2 is not None and bar_idx % 2 == 1) else bar1
+        for s, val in src.items():
+            idx = base + s
+            if idx < step_count:
+                out[idx] = val
+        if turnaround and bar_idx == num_bars - 1:
+            for s, val in turnaround.items():
+                idx = base + s
+                if idx < step_count:
+                    out[idx] = val
+    return out
 
-    name = "mock"
+
+def _scale_degree_pitch(root_midi: int, scale_pcs: list[int], degree_offset: int) -> int:
+    """Step diatonically by `degree_offset` scale steps from `root_midi`."""
+    pcs = sorted(set(scale_pcs)) or [0, 2, 4, 5, 7, 9, 11]
+    root_snapped = _snap_pitch_to_scale(root_midi, pcs)
+    root_pc = root_snapped % 12
+    idx = pcs.index(root_pc) if root_pc in pcs else 0
+    total = idx + degree_offset
+    octave_shift, new_idx = divmod(total, len(pcs))
+    base_oct = (root_snapped // 12) * 12
+    pitch = base_oct + pcs[new_idx] + octave_shift * 12
+    # Keep octave alignment exact relative to root_snapped
+    if degree_offset > 0 and pitch < root_snapped:
+        pitch += 12
+    elif degree_offset < 0 and pitch > root_snapped:
+        pitch -= 12
+    return max(24, min(108, pitch))
+
+
+def _voice_lead_chord(
+    root_midi: int,
+    scale_pcs: list[int],
+    *,
+    seventh: bool = True,
+    center: int = 60,
+) -> list[int]:
+    """Build a diatonic triad or 7th chord inverted smoothly near `center` (MIDI 48..69)."""
+    degrees = (0, 2, 4, 6) if seventh else (0, 2, 4)
+    tones: list[int] = []
+    for d in degrees:
+        p = _scale_degree_pitch(root_midi + 12, scale_pcs, d)
+        while p < center - 7:
+            p += 12
+        while p > center + 9:
+            p -= 12
+        tones.append(max(48, min(72, p)))
+    return sorted(set(tones))
+
+
+def _build_genre_drums(
+    genre: str,
+    step_count: int,
+    seed: bytes,
+    *,
+    is_horizontal_fill: bool,
+    prompt: str,
+    plan: PromptMusicPlan | None = None,
+) -> tuple[list[dict[str, Any]], float, list[int]]:
+    """Build genre- & style-authentic multi-layer drum parts + return (parts, swing, kick_steps)."""
+    v = seed[0] % 2
+    style_id = plan.style.id if plan is not None else genre
+
+    if style_id == "ovo_late_night":
+        # Authentic Drake / 40 / OVO nocturnal half-time pocket: deep spaced kick,
+        # filtered rim/snare on beat 3 (step 8), sparse atmospheric hi-hats with tasteful roll
+        swing = 0.14
+        kick_b1 = {0: (0.94, 0), 10: (0.86, 0)} if v == 0 else {0: (0.94, 0), 11: (0.82, 0)}
+        kick_b2 = {0: (0.95, 0), 6: (0.70, 0), 10: (0.88, 0)}
+        snare_b1 = {8: (0.88, 0)}
+        snare_b2 = {8: (0.90, 0), 15: (0.34, 0)}
+        rim_b1 = {8: (0.64, 0)}
+        rim_b2 = {8: (0.66, 0), 14: (0.36, 0)}
+        # Sparse nocturnal hi-hats (NOT dense machine-gun 16ths)
+        hat_b1: StepSpec = {
+            0: (0.64, 0),
+            4: (0.58, 0),
+            6: (0.44, 0),
+            8: (0.62, 0),
+            12: (0.56, 0),
+            14: (0.48, -1),
+        }
+        hat_b2: StepSpec = {
+            0: (0.64, 0),
+            4: (0.56, 0),
+            8: (0.62, 0),
+            10: (0.46, 0),
+            12: (0.58, 0),
+            14: (0.52, -2),
+            15: (0.44, -4),
+        }
+        ohat_b1: StepSpec = {}
+        ohat_b2: StepSpec = {6: (0.54, 0)}
+        specs = [
+            ("OVO Deep Kick", "kick-trap", 1, _tile_bar_pattern(step_count, kick_b1, kick_b2)),
+            (
+                "Nocturnal Snare",
+                "snare-lofi",
+                2,
+                _tile_bar_pattern(
+                    step_count,
+                    snare_b1,
+                    snare_b2,
+                    {13: (0.46, 0), 14: (0.60, 0), 15: (0.74, 0)} if is_horizontal_fill else None,
+                ),
+            ),
+            ("Late-Night Rim", "perc-rim-wood", 3, _tile_bar_pattern(step_count, rim_b1, rim_b2)),
+            (
+                "Sparse Hi-Hat",
+                "hat-trap-closed",
+                4,
+                _tile_bar_pattern(step_count, hat_b1, hat_b2),
+            ),
+            ("Airy Open Hat", "hat-drill-open", 4, _tile_bar_pattern(step_count, ohat_b1, ohat_b2)),
+        ]
+    elif style_id == "drill":
+        # UK / NY Drill: skipping 3-3-2 hi-hat bounce, delayed snare on step 8 & bar-2 step 11
+        swing = 0.08
+        kick_b1 = {0: (0.96, 0), 10: (0.90, 0)}
+        kick_b2 = {0: (0.96, 0), 3: (0.78, 0), 10: (0.90, 0), 14: (0.82, 0)}
+        snare_b1 = {8: (0.94, 0)}
+        snare_b2 = {11: (0.94, 0), 15: (0.42, 0)}
+        hat_b1: StepSpec = {
+            0: (0.76, 0),
+            3: (0.62, 0),
+            6: (0.74, 0),
+            8: (0.66, 0),
+            11: (0.60, 0),
+            14: (0.70, -2),
+            15: (0.54, -4),
+        }
+        hat_b2: StepSpec = {
+            0: (0.76, 0),
+            3: (0.60, 0),
+            6: (0.72, 0),
+            9: (0.64, 0),
+            12: (0.68, -1),
+            14: (0.64, -3),
+            15: (0.52, -5),
+        }
+        ohat_b1 = {6: (0.66, 0)}
+        ohat_b2 = {14: (0.70, 0)}
+        specs = [
+            ("Drill Kick", "kick-drill", 1, _tile_bar_pattern(step_count, kick_b1, kick_b2)),
+            (
+                "Drill Snare",
+                "snare-trap",
+                2,
+                _tile_bar_pattern(
+                    step_count,
+                    snare_b1,
+                    snare_b2,
+                    {13: (0.54, 0), 14: (0.70, 0), 15: (0.84, 0)} if is_horizontal_fill else None,
+                ),
+            ),
+            (
+                "Drill Counter Hat",
+                "hat-trap-closed",
+                4,
+                _tile_bar_pattern(step_count, hat_b1, hat_b2),
+            ),
+            (
+                "Drill Open Hat",
+                "hat-drill-open",
+                4,
+                _tile_bar_pattern(step_count, ohat_b1, ohat_b2),
+            ),
+        ]
+    elif genre == "trap":
+        swing = 0.10
+        kick_b1 = (
+            {0: (0.96, 0), 6: (0.84, 0), 10: (0.92, 0)}
+            if v == 0
+            else {
+                0: (0.96, 0),
+                7: (0.82, 0),
+                10: (0.90, 0),
+            }
+        )
+        kick_b2 = {0: (0.96, 0), 3: (0.74, 0), 10: (0.92, 0), 14: (0.78, 0)}
+        snare_b1 = {8: (0.94, 0), 15: (0.36, 0)}
+        snare_b2 = {8: (0.96, 0), 11: (0.34, 0), 15: (0.44, 0)}
+        clap_b1 = {8: (0.86, 0)}
+        hat_b1: StepSpec = {
+            0: (0.78, 0),
+            2: (0.56, 0),
+            4: (0.74, 0),
+            6: (0.58, 0),
+            7: (0.50, -2),
+            8: (0.80, 0),
+            10: (0.60, 0),
+            12: (0.74, 0),
+            14: (0.66, -2),
+            15: (0.54, -4),
+        }
+        hat_b2: StepSpec = {
+            0: (0.78, 0),
+            2: (0.54, 0),
+            3: (0.46, -2),
+            4: (0.74, 0),
+            6: (0.58, 0),
+            8: (0.80, 0),
+            10: (0.62, 0),
+            11: (0.50, -2),
+            12: (0.76, 0),
+            13: (0.56, -2),
+            14: (0.62, -3),
+            15: (0.50, -5),
+        }
+        ohat_b1 = {6: (0.68, 0)}
+        ohat_b2 = {14: (0.72, 0)}
+        specs = [
+            (
+                "Trap Kick",
+                "kick-drill" if "drill" in prompt.lower() else "kick-trap",
+                1,
+                _tile_bar_pattern(step_count, kick_b1, kick_b2),
+            ),
+            (
+                "Trap Snare",
+                "snare-trap",
+                2,
+                _tile_bar_pattern(
+                    step_count,
+                    snare_b1,
+                    snare_b2,
+                    {13: (0.52, 0), 14: (0.68, 0), 15: (0.82, 0)} if is_horizontal_fill else None,
+                ),
+            ),
+            ("Trap Clap", "clap-trap", 3, _tile_bar_pattern(step_count, clap_b1, clap_b1)),
+            ("Closed Hi-Hat", "hat-trap-closed", 4, _tile_bar_pattern(step_count, hat_b1, hat_b2)),
+            ("Open Hi-Hat", "hat-drill-open", 4, _tile_bar_pattern(step_count, ohat_b1, ohat_b2)),
+        ]
+    elif genre == "lofi":
+        swing = 0.24
+        kick_b1 = {0: (0.90, 0), 7: (0.72, 0), 10: (0.84, 0)}
+        kick_b2 = {0: (0.90, 0), 7: (0.70, 0), 10: (0.82, 0), 14: (0.58, 0)}
+        snare_b1 = {4: (0.84, 0), 9: (0.34, 0), 12: (0.86, 0), 15: (0.36, 0)}
+        snare_b2 = {4: (0.84, 0), 7: (0.32, 0), 12: (0.88, 0)}
+        hat_b1 = {
+            0: (0.66, 0),
+            2: (0.42, 0),
+            4: (0.60, 0),
+            6: (0.40, 0),
+            8: (0.64, 0),
+            10: (0.44, 0),
+            12: (0.58, 0),
+            14: (0.42, 0),
+        }
+        hat_b2 = {**hat_b1, 15: (0.36, 0)}
+        rim_b1 = {3: (0.48, 0), 11: (0.52, 0)}
+        specs = [
+            ("Lo-Fi Kick", "kick-lofi", 1, _tile_bar_pattern(step_count, kick_b1, kick_b2)),
+            (
+                "Lo-Fi Snare",
+                "snare-lofi",
+                2,
+                _tile_bar_pattern(
+                    step_count,
+                    snare_b1,
+                    snare_b2,
+                    {14: (0.54, 0), 15: (0.68, 0)} if is_horizontal_fill else None,
+                ),
+            ),
+            ("Dusty Hat", "hat-trap-closed", 4, _tile_bar_pattern(step_count, hat_b1, hat_b2)),
+            (
+                "Wood Rim",
+                "perc-rim-wood",
+                4,
+                _tile_bar_pattern(step_count, rim_b1, {14: (0.46, 0)}),
+            ),
+        ]
+    elif genre == "house":
+        swing = 0.08
+        kick_b1 = {0: (0.96, 0), 4: (0.90, 0), 8: (0.94, 0), 12: (0.90, 0)}
+        clap_b1 = {4: (0.88, 0), 12: (0.90, 0)}
+        clap_b2 = {4: (0.88, 0), 12: (0.90, 0), 15: (0.46, 0)}
+        ohat_b1 = {2: (0.76, 0), 6: (0.74, 0), 10: (0.76, 0), 14: (0.78, 0)}
+        chat_b1 = {
+            0: (0.42, 0),
+            3: (0.38, 0),
+            4: (0.44, 0),
+            7: (0.40, 0),
+            8: (0.42, 0),
+            11: (0.40, 0),
+            12: (0.44, 0),
+            15: (0.46, 0),
+        }
+        perc_b1 = {3: (0.58, 0), 10: (0.64, 2), 14: (0.54, -2)}
+        specs = [
+            ("House Kick", "kick-house", 1, _tile_bar_pattern(step_count, kick_b1)),
+            (
+                "House Clap",
+                "clap-house",
+                3,
+                _tile_bar_pattern(
+                    step_count,
+                    clap_b1,
+                    clap_b2,
+                    {14: (0.64, 0), 15: (0.78, 0)} if is_horizontal_fill else None,
+                ),
+            ),
+            ("Open Hi-Hat", "hat-drill-open", 4, _tile_bar_pattern(step_count, ohat_b1)),
+            ("Shuffle Hat", "hat-trap-closed", 4, _tile_bar_pattern(step_count, chat_b1)),
+            ("House Conga", "perc-conga-latin", 4, _tile_bar_pattern(step_count, perc_b1)),
+        ]
+    elif genre == "boom_bap":
+        swing = 0.21
+        kick_b1 = {0: (0.95, 0), 2: (0.72, 0), 7: (0.82, 0), 10: (0.90, 0)}
+        kick_b2 = {0: (0.95, 0), 7: (0.80, 0), 9: (0.68, 0), 10: (0.92, 0)}
+        snare_b1 = {4: (0.94, 0), 9: (0.36, 0), 12: (0.95, 0), 15: (0.40, 0)}
+        snare_b2 = {4: (0.94, 0), 12: (0.96, 0), 14: (0.46, 0)}
+        hat_b1 = {
+            0: (0.74, 0),
+            2: (0.50, 0),
+            4: (0.70, 0),
+            6: (0.48, 0),
+            8: (0.72, 0),
+            10: (0.52, 0),
+            12: (0.68, 0),
+            14: (0.50, 0),
+        }
+        ohat_b2 = {14: (0.68, 0)}
+        specs = [
+            ("Boom Bap Kick", "kick-boombap", 1, _tile_bar_pattern(step_count, kick_b1, kick_b2)),
+            (
+                "Boom Bap Snare",
+                "snare-boombap",
+                2,
+                _tile_bar_pattern(
+                    step_count,
+                    snare_b1,
+                    snare_b2,
+                    {13: (0.55, 0), 14: (0.72, 0), 15: (0.86, 0)} if is_horizontal_fill else None,
+                ),
+            ),
+            ("Swung Hat", "hat-trap-closed", 4, _tile_bar_pattern(step_count, hat_b1)),
+            ("Open Hat", "hat-drill-open", 4, _tile_bar_pattern(step_count, {}, ohat_b2)),
+        ]
+    elif genre == "pop":
+        swing = 0.05
+        kick_b1 = {0: (0.94, 0), 6: (0.82, 0), 8: (0.90, 0), 14: (0.76, 0)}
+        kick_b2 = {0: (0.94, 0), 6: (0.82, 0), 8: (0.90, 0), 11: (0.70, 0)}
+        snare_b1 = {4: (0.90, 0), 12: (0.92, 0)}
+        clap_b1 = {4: (0.76, 0), 12: (0.80, 0)}
+        hat_b1 = {
+            0: (0.74, 0),
+            2: (0.56, 0),
+            4: (0.70, 0),
+            6: (0.58, 0),
+            8: (0.74, 0),
+            10: (0.56, 0),
+            12: (0.70, 0),
+            14: (0.62, 0),
+            15: (0.48, 0),
+        }
+        specs = [
+            ("Pop Kick", "kick-house", 1, _tile_bar_pattern(step_count, kick_b1, kick_b2)),
+            (
+                "Pop Snare",
+                "snare-trap",
+                2,
+                _tile_bar_pattern(
+                    step_count,
+                    snare_b1,
+                    snare_b1,
+                    {14: (0.64, 0), 15: (0.78, 0)} if is_horizontal_fill else None,
+                ),
+            ),
+            ("Pop Clap", "clap-house", 3, _tile_bar_pattern(step_count, clap_b1)),
+            ("Pop Hi-Hat", "hat-trap-closed", 4, _tile_bar_pattern(step_count, hat_b1)),
+        ]
+    elif genre == "rnb":
+        swing = 0.18
+        kick_b1 = {0: (0.90, 0), 6: (0.76, 0), 10: (0.84, 0)}
+        kick_b2 = {0: (0.90, 0), 11: (0.78, 0)}
+        snare_b1 = {4: (0.82, 0), 12: (0.84, 0), 15: (0.34, 0)}
+        rim_b1 = {4: (0.72, 0), 9: (0.44, 0), 12: (0.74, 0)}
+        hat_b1 = {
+            0: (0.62, 0),
+            2: (0.42, 0),
+            4: (0.58, 0),
+            6: (0.44, 0),
+            8: (0.60, 0),
+            10: (0.42, 0),
+            12: (0.58, 0),
+            14: (0.48, 0),
+        }
+        ohat_b1 = {6: (0.54, 0)}
+        specs = [
+            ("R&B Kick", "kick-lofi", 1, _tile_bar_pattern(step_count, kick_b1, kick_b2)),
+            (
+                "R&B Snare",
+                "snare-lofi",
+                2,
+                _tile_bar_pattern(
+                    step_count,
+                    snare_b1,
+                    snare_b1,
+                    {14: (0.52, 0), 15: (0.66, 0)} if is_horizontal_fill else None,
+                ),
+            ),
+            ("Rim Perc", "perc-rim-wood", 3, _tile_bar_pattern(step_count, rim_b1)),
+            ("Silky Hat", "hat-trap-closed", 4, _tile_bar_pattern(step_count, hat_b1)),
+            (
+                "Airy Open Hat",
+                "hat-drill-open",
+                4,
+                _tile_bar_pattern(step_count, ohat_b1, {14: (0.58, 0)}),
+            ),
+        ]
+    else:  # edm
+        swing = 0.04
+        kick_b1 = {0: (0.98, 0), 4: (0.94, 0), 8: (0.96, 0), 12: (0.94, 0)}
+        clap_b1 = {4: (0.92, 0), 12: (0.94, 0)}
+        snare_turn = {12: (0.86, 0), 13: (0.74, 0), 14: (0.84, 0), 15: (0.94, 0)}
+        ohat_b1 = {2: (0.82, 0), 6: (0.80, 0), 10: (0.82, 0), 14: (0.84, 0)}
+        chat_b1 = {i: (0.48 if i % 2 == 0 else 0.36, 0) for i in range(16)}
+        specs = [
+            ("EDM Kick", "kick-house", 1, _tile_bar_pattern(step_count, kick_b1)),
+            ("EDM Clap", "clap-house", 3, _tile_bar_pattern(step_count, clap_b1)),
+            (
+                "EDM Snare",
+                "snare-trap",
+                2,
+                _tile_bar_pattern(step_count, {4: (0.72, 0), 12: (0.76, 0)}, turnaround=snare_turn),
+            ),
+            ("Open Hi-Hat", "hat-drill-open", 4, _tile_bar_pattern(step_count, ohat_b1)),
+            ("16th Hat", "hat-trap-closed", 4, _tile_bar_pattern(step_count, chat_b1)),
+        ]
+
+    kick_steps = sorted(specs[0][3].keys())
+    parts: list[dict[str, Any]] = []
+    for label, preset_id, insert_idx, step_spec in specs:
+        meta = PRESET_CATALOG[preset_id]
+        parts.append(
+            {
+                "role": "drums",
+                "name": label,
+                "kind": meta.kind,
+                "color": meta.color,
+                "instrument_json": build_preset_instrument_json(preset_id),
+                "mixer_insert_index": insert_idx,
+                "steps": _steps_from_spec(step_count, step_spec),
+                "notes": [],
+            }
+        )
+    return parts, swing, kick_steps
+
+
+class RuleBasedMockBeatFillProvider:
+    """Style-, genre-, & theory-aware producer Beat Maker / Fill engine (zero-key fallback)."""
+
+    name = FALLBACK_PROVIDER_NAME
+    last_token_usage: TokenUsage | None = None
 
     def generate_raw_json(self, req: BeatFillRequest, retry_feedback: str | None = None) -> str:
         del retry_feedback
@@ -351,233 +1309,475 @@ class RuleBasedMockBeatFillProvider:
         seed = hashlib.sha256(
             f"{req.mode}|{req.fill_mode}|{req.genre}|{req.prompt}|{req.key}|{req.bpm}|{req.bars}".encode()
         ).digest()
-        style = f"{req.genre} {req.prompt}".lower()
-
-        if any(w in style for w in ("house", "techno", "edm", "dance", "club")):
-            kick_hits = {0, 4, 8, 12}
-            snare_hits = {4, 12}
-            hat_hits = {2, 6, 10, 14}
-            swing = 0.06
-        elif any(w in style for w in ("trap", "drill", "808", "hip", "boom")):
-            kick_hits = {0, 6, 10} if seed[0] % 2 == 0 else {0, 7, 10}
-            snare_hits = {4, 12}
-            hat_hits = {0, 2, 3, 4, 6, 8, 10, 11, 12, 14, 15}
-            swing = 0.12
-        elif any(w in style for w in ("lofi", "chill", "jazz", "neo", "soul")):
-            kick_hits = {0, 7, 10}
-            snare_hits = {4, 12}
-            hat_hits = {0, 2, 4, 6, 8, 10, 12, 14}
-            swing = 0.22
-        elif any(w in style for w in ("dnb", "drum", "jungle", "break")):
-            kick_hits = {0, 10}
-            snare_hits = {4, 12, 15}
-            hat_hits = set(range(0, 16, 2))
-            swing = 0.04
-        elif any(w in style for w in ("afro", "reggae", "latin")):
-            kick_hits = {0, 3, 6, 10, 12}
-            snare_hits = {4, 11}
-            hat_hits = {2, 6, 10, 14}
-            swing = 0.14
-        else:
-            kick_hits = {0, 8, 10}
-            snare_hits = {4, 12}
-            hat_hits = {0, 2, 4, 6, 8, 10, 12, 14}
-            swing = 0.08
-
-        # Horizontal fill adds a turnaround fill on the last bar
-        if req.mode == "fill" and req.fill_mode == "horizontal" and step_count >= 16:
-            last_bar_start = step_count - 16
-            snare_hits = set(snare_hits) | {last_bar_start + 13, last_bar_start + 14}
-
+        plan = parse_prompt_music_plan(req.prompt, req.genre)
+        genre = normalize_genre(req.genre, req.prompt)
+        scale_pcs = _scale_pcs_for_request(req)
         ctx = req.context
         bar_chords = ctx.bar_chords if ctx and ctx.bar_chords else []
-        scale_pcs = ctx.scale_pitch_classes if ctx else [0, 2, 4, 5, 7, 9, 11]
+        is_minor = "minor" in req.key.lower() or "m" == req.key.strip().lower()[-1:]
+        prog_spec = (
+            plan.style.chord_progression_minor if is_minor else plan.style.chord_progression_major
+        )
 
         def root_for_bar(bar_idx: int) -> int:
             if bar_chords:
-                return bar_chords[bar_idx % len(bar_chords)].root_midi
-            # Default diatonic progression in octave 2 (36..47)
-            deg_offsets = [0, 7, 9, 5]
-            base = 36 + (scale_pcs[0] if scale_pcs else 0)
-            return base + deg_offsets[bar_idx % len(deg_offsets)]
+                r = bar_chords[bar_idx % len(bar_chords)].root_midi
+            else:
+                tonic_pc = scale_pcs[0] if scale_pcs else 0
+                base = 36 + tonic_pc
+                deg = (
+                    prog_spec[bar_idx % len(prog_spec)][0]
+                    if prog_spec
+                    else [0, 5, 2, 6][bar_idx % 4]
+                )
+                r = _scale_degree_pitch(base, scale_pcs, deg)
+            lo_bass = 32 if plan.heavy_808 else 36
+            hi_bass = 46 if plan.heavy_808 else 47
+            while r > hi_bass:
+                r -= 12
+            while r < lo_bass:
+                r += 12
+            return _snap_pitch_to_scale(r, scale_pcs)
+
+        def pick_role_preset(role_name: str):
+            locked = plan.named_instruments.get(role_name)
+            if locked and locked in PRESET_CATALOG:
+                return PRESET_CATALOG[locked]
+            if role_name == "bass":
+                if plan.heavy_808:
+                    pid = "glide-808" if plan.glide_808 else "saturated-808"
+                    return PRESET_CATALOG[pid]
+                return PRESET_CATALOG.get(plan.style.preferred_808_preset) or pick_preset_for_role(
+                    genre, "bass", req.prompt
+                )
+            if role_name == "chords":
+                return PRESET_CATALOG.get(plan.style.default_chords_preset) or pick_preset_for_role(
+                    genre, "chords", req.prompt
+                )
+            if role_name == "lead":
+                return PRESET_CATALOG.get(plan.style.default_lead_preset) or pick_preset_for_role(
+                    genre, "lead", req.prompt
+                )
+            if role_name == "pad":
+                return PRESET_CATALOG.get(plan.style.default_pad_preset) or pick_preset_for_role(
+                    genre, "pad", req.prompt
+                )
+            return pick_preset_for_role(genre, role_name, req.prompt)
+
+        roles = list(dict.fromkeys(req.target_roles or ["drums", "bass"]))
+        is_horizontal_fill = req.mode == "fill" and req.fill_mode == "horizontal"
+        drum_parts, swing, kick_steps = _build_genre_drums(
+            genre,
+            step_count,
+            seed,
+            is_horizontal_fill=is_horizontal_fill,
+            prompt=req.prompt,
+            plan=plan,
+        )
 
         parts: list[dict[str, Any]] = []
-        roles = req.target_roles or ["drums", "bass"]
-
         if "drums" in roles:
-            parts.extend(
-                [
+            parts.extend(drum_parts)
+            # Add transition FX layer for full-song arrangements or atmospheric styles
+            if req.song_bars >= 16 or plan.style.default_fx_preset:
+                fx_pid = plan.style.default_fx_preset or "fx-riser"
+                fx_meta = PRESET_CATALOG.get(fx_pid, PRESET_CATALOG["fx-riser"])
+                fx_steps_spec: StepSpec = (
+                    {0: (0.48, 0), 16: (0.44, 0), 32: (0.48, 0), 48: (0.44, 0)}
+                    if "vinyl" in fx_meta.id
+                    else {max(0, step_count - 8): (0.72, 0)}
+                )
+                parts.append(
                     {
                         "role": "drums",
-                        "name": "AI Kick",
-                        "kind": "sampler",
-                        "color": "#f97316",
-                        "instrument_json": {"sampleUrl": "/samples/kick-punch.wav", "rootNote": 60},
-                        "mixer_insert_index": 1,
-                        "steps": _steps_from_hits(step_count, kick_hits, 0.94),
+                        "name": fx_meta.name,
+                        "kind": fx_meta.kind,
+                        "color": fx_meta.color,
+                        "instrument_json": build_preset_instrument_json(fx_meta.id),
+                        "mixer_insert_index": 10,
+                        "steps": _steps_from_spec(step_count, fx_steps_spec),
                         "notes": [],
-                    },
-                    {
-                        "role": "drums",
-                        "name": "AI Snare",
-                        "kind": "sampler",
-                        "color": "#2dd4bf",
-                        "instrument_json": {
-                            "sampleUrl": "/samples/snare-crisp.wav",
-                            "rootNote": 60,
-                        },
-                        "mixer_insert_index": 2,
-                        "steps": _steps_from_hits(step_count, snare_hits, 0.88),
-                        "notes": [],
-                    },
-                    {
-                        "role": "drums",
-                        "name": "AI Hi-Hat",
-                        "kind": "sampler",
-                        "color": "#facc15",
-                        "instrument_json": {"sampleUrl": "/samples/hat-closed.wav", "rootNote": 60},
-                        "mixer_insert_index": 4,
-                        "steps": _steps_from_hits(step_count, hat_hits, 0.72),
-                        "notes": [],
-                    },
-                ]
-            )
+                    }
+                )
+                # For full songs with vinyl texture, also include Synth Riser for transitions
+                if req.song_bars >= 16 and fx_meta.id != "fx-riser":
+                    riser_meta = PRESET_CATALOG["fx-riser"]
+                    parts.append(
+                        {
+                            "role": "drums",
+                            "name": riser_meta.name,
+                            "kind": riser_meta.kind,
+                            "color": riser_meta.color,
+                            "instrument_json": build_preset_instrument_json(riser_meta.id),
+                            "mixer_insert_index": 10,
+                            "steps": _steps_from_spec(
+                                step_count, {max(0, step_count - 8): (0.72, 0)}
+                            ),
+                            "notes": [],
+                        }
+                    )
 
+        # ── Kick-locked Heavy / Gliding 808 or Bass ──────────────────────────
         if "bass" in roles:
+            bass_preset = pick_role_preset("bass")
             bass_notes: list[dict[str, Any]] = []
+            is_glide = bass_preset.id == "glide-808" or plan.glide_808
             for bar_idx in range(req.bars):
-                r = _snap_pitch_to_scale(root_for_bar(bar_idx), scale_pcs)
                 b0 = bar_idx * bpb
-                bass_notes.append({"pitch": r, "start": b0, "duration": 1.25, "velocity": 0.9})
-                if bpb >= 3.0:
-                    bass_notes.append(
-                        {"pitch": r, "start": b0 + 1.5, "duration": 0.75, "velocity": 0.82}
+                b1 = min(max_beats, (bar_idx + 1) * bpb)
+                r = root_for_bar(bar_idx)
+                fifth = _scale_degree_pitch(r, scale_pcs, 4)
+                if fifth > 52:
+                    fifth -= 12
+                octave_up = min(56, r + 12)
+
+                if genre in ("house", "edm"):
+                    onsets = [
+                        (0.5, r, 0.90),
+                        (1.5, r, 0.84),
+                        (2.5, fifth, 0.88),
+                        (3.5, octave_up if bar_idx % 2 else r, 0.82),
+                    ]
+                    for rel, p, vel in onsets:
+                        st = b0 + rel
+                        if st < b1 - 0.1:
+                            bass_notes.append(
+                                {
+                                    "pitch": _snap_pitch_to_scale(p, scale_pcs),
+                                    "start": round(st, 4),
+                                    "duration": round(min(0.75, b1 - st), 4),
+                                    "velocity": vel,
+                                }
+                            )
+                else:
+                    bar_kicks = sorted(
+                        (s - bar_idx * 16) * 0.25
+                        for s in kick_steps
+                        if bar_idx * 16 <= s < (bar_idx + 1) * 16
                     )
-                    fifth = _snap_pitch_to_scale(r + 7, scale_pcs)
-                    bass_notes.append(
-                        {"pitch": fifth, "start": b0 + 2.5, "duration": 1.0, "velocity": 0.86}
-                    )
+                    if not bar_kicks:
+                        bar_kicks = (
+                            [0.0, 2.5] if plan.style.id == "ovo_late_night" else [0.0, 1.5, 2.5]
+                        )
+                    max_sustain = 3.25 if plan.heavy_808 else 1.85
+                    for k_idx, rel in enumerate(bar_kicks):
+                        st = b0 + rel
+                        if st >= b1 - 0.0625:
+                            continue
+                        next_st = b0 + bar_kicks[k_idx + 1] if k_idx + 1 < len(bar_kicks) else b1
+                        dur = max(0.35, min(max_sustain, (next_st - st) - 0.04))
+                        if k_idx == 0:
+                            p = r
+                            vel = 0.97 if plan.heavy_808 else 0.94
+                        elif k_idx == len(bar_kicks) - 1 and bar_idx % 2 == 1:
+                            p = octave_up if (is_glide or genre == "trap") else fifth
+                            vel = 0.92 if plan.heavy_808 else 0.86
+                        else:
+                            p = fifth if (k_idx % 2 == 1 and genre not in ("trap",)) else r
+                            vel = 0.91 if plan.heavy_808 else 0.85
+                        bass_notes.append(
+                            {
+                                "pitch": _snap_pitch_to_scale(p, scale_pcs),
+                                "start": round(st, 4),
+                                "duration": round(min(dur, max_beats - st), 4),
+                                "velocity": vel,
+                            }
+                        )
+                    # Add expressive octave glide tail on bar 2/4 for glide-808
+                    if is_glide and bar_idx % 2 == 1 and b0 + 3.5 < b1 - 0.05:
+                        bass_notes.append(
+                            {
+                                "pitch": _snap_pitch_to_scale(octave_up, scale_pcs),
+                                "start": round(b0 + 3.5, 4),
+                                "duration": round(min(0.45, b1 - (b0 + 3.5)), 4),
+                                "velocity": 0.88,
+                            }
+                        )
+
             parts.append(
                 {
                     "role": "bass",
-                    "name": "AI Sub Bass",
-                    "kind": "synth",
+                    "name": bass_preset.name,
+                    "kind": bass_preset.kind,
                     "color": ROLE_COLOR["bass"],
-                    "instrument_json": {"waveform": "triangle", "rootNote": 36},
+                    "instrument_json": build_preset_instrument_json(bass_preset.id),
                     "mixer_insert_index": ROLE_MIXER_INSERT["bass"],
                     "steps": [],
                     "notes": bass_notes,
                 }
             )
 
-        if "chords" in roles or "pad" in roles:
-            chord_role = "chords" if "chords" in roles else "pad"
+        # ── Voice-led 7th/9th Chords & Atmospheric Pad ───────────────────────
+        for harmonic_role in ("chords", "pad"):
+            if harmonic_role not in roles:
+                continue
+            preset = pick_role_preset(harmonic_role)
             chord_notes: list[dict[str, Any]] = []
+            use_seventh = plan.style.id in ("ovo_late_night", "lofi", "rnb", "boom_bap", "house")
+            strum_step = (
+                0.018
+                if harmonic_role == "chords" and plan.style.id in ("ovo_late_night", "lofi", "rnb")
+                else 0.0
+            )
             for bar_idx in range(req.bars):
-                r = _snap_pitch_to_scale(root_for_bar(bar_idx) + 12, scale_pcs)
-                third = _snap_pitch_to_scale(r + 3, scale_pcs)
-                fifth = _snap_pitch_to_scale(r + 7, scale_pcs)
                 b0 = bar_idx * bpb
-                for p in (r, third, fifth):
-                    chord_notes.append(
-                        {
-                            "pitch": p,
-                            "start": b0,
-                            "duration": max(1.0, bpb - 0.25),
-                            "velocity": 0.74,
-                        }
+                b1 = min(max_beats, (bar_idx + 1) * bpb)
+                r = root_for_bar(bar_idx)
+                center_pitch = 57 if plan.style.id == "ovo_late_night" else 60
+                voicing = _voice_lead_chord(r, scale_pcs, seventh=use_seventh, center=center_pitch)
+
+                if harmonic_role == "pad":
+                    hits = [(0.0, max(1.0, b1 - b0 - 0.12), 0.64)]
+                elif plan.style.id == "ovo_late_night":
+                    # Warm nocturnal half-time Rhodes/piano chords with bar 2/4 anticipation
+                    hits = (
+                        [(0.0, max(1.0, b1 - b0 - 0.12), 0.72)]
+                        if bar_idx % 2 == 0
+                        else [(0.0, 2.5, 0.70), (2.75, max(0.5, b1 - (b0 + 2.75) - 0.08), 0.62)]
                     )
+                elif genre == "trap":
+                    hits = [(0.0, max(1.0, b1 - b0 - 0.15), 0.68)]
+                elif genre == "house":
+                    hits = [(0.5, 0.75, 0.74), (2.0, 0.75, 0.70), (3.5, 0.45, 0.66)]
+                elif genre in ("lofi", "rnb", "boom_bap"):
+                    hits = [(0.0, 2.25, 0.72), (2.5, max(0.5, b1 - (b0 + 2.5) - 0.1), 0.64)]
+                else:
+                    hits = [(0.0, 1.75, 0.76), (2.0, 1.75, 0.72)]
+
+                for rel, dur, vel in hits:
+                    st_base = b0 + rel
+                    if st_base >= b1 - 0.0625:
+                        continue
+                    for idx_t, pitch in enumerate(voicing):
+                        st = min(b1 - 0.12, st_base + idx_t * strum_step)
+                        clamped_dur = max(0.25, min(dur, b1 - st))
+                        chord_notes.append(
+                            {
+                                "pitch": _snap_pitch_to_scale(pitch, scale_pcs),
+                                "start": round(st, 4),
+                                "duration": round(clamped_dur, 4),
+                                "velocity": round(max(0.42, vel - idx_t * 0.03), 3),
+                            }
+                        )
+
             parts.append(
                 {
-                    "role": chord_role,
-                    "name": "AI Warm Chords" if chord_role == "chords" else "AI Pad",
-                    "kind": "fm_synth",
-                    "color": ROLE_COLOR[chord_role],
-                    "instrument_json": {"harmonicity": 2.0, "modulationIndex": 3.5, "rootNote": 60},
-                    "mixer_insert_index": ROLE_MIXER_INSERT[chord_role],
+                    "role": harmonic_role,
+                    "name": preset.name,
+                    "kind": preset.kind,
+                    "color": ROLE_COLOR[harmonic_role],
+                    "instrument_json": build_preset_instrument_json(preset.id),
+                    "mixer_insert_index": ROLE_MIXER_INSERT[harmonic_role],
                     "steps": [],
                     "notes": chord_notes,
                 }
             )
 
-        if "lead" in roles or "arp" in roles:
-            lead_role = "arp" if "arp" in roles else "lead"
-            lead_notes: list[dict[str, Any]] = []
-            step_dur = 0.5 if lead_role == "arp" else 0.75
-            cursor = 0.0
-            i = 0
-            while cursor < max_beats - 0.01:
-                bar_idx = int(cursor // bpb)
-                r = root_for_bar(bar_idx) + 24
-                offset = [0, 3, 7, 10, 12, 7][(i + seed[i % len(seed)]) % 6]
-                pitch = _snap_pitch_to_scale(r + offset, scale_pcs)
-                dur = min(step_dur * 0.85, max_beats - cursor)
-                if dur > 0.05:
-                    lead_notes.append(
-                        {
-                            "pitch": pitch,
-                            "start": round(cursor, 4),
-                            "duration": round(dur, 4),
-                            "velocity": 0.82,
-                        }
-                    )
-                cursor += step_dur
-                i += 1
+        # ── Expressive Phrased Lead / Solo Violin / Arp ──────────────────────
+        for melodic_role in ("lead", "arp"):
+            if melodic_role not in roles:
+                continue
+            preset = pick_role_preset(melodic_role)
+            mel_notes: list[dict[str, Any]] = []
+
+            if melodic_role == "arp":
+                pattern_degs = (
+                    [0, 2, 4, 6, 4, 2] if genre in ("lofi", "rnb") else [0, 2, 4, 7, 4, 2]
+                )
+                for bar_idx in range(req.bars):
+                    b0 = bar_idx * bpb
+                    r = root_for_bar(bar_idx) + 24
+                    for step_i in range(int(bpb * 2)):
+                        if step_i in (3, 7):
+                            continue
+                        st = b0 + step_i * 0.5
+                        if st >= max_beats - 0.05:
+                            break
+                        deg = pattern_degs[(step_i + seed[bar_idx % len(seed)]) % len(pattern_degs)]
+                        p = _scale_degree_pitch(r, scale_pcs, deg)
+                        while p > 81:
+                            p -= 12
+                        mel_notes.append(
+                            {
+                                "pitch": p,
+                                "start": round(st, 4),
+                                "duration": round(min(0.42, max_beats - st), 4),
+                                "velocity": 0.78 if step_i % 2 == 0 else 0.64,
+                            }
+                        )
+            elif preset.id == "solo-violin":
+                # Lyrical, sustained emotive violin solo phrasing (A - A' - B - B' across 4 bars)
+                violin_bars = [
+                    # Bar 1: yearning ascending minor-6th call + sustained vibrato hold
+                    [(0.0, 4, 1.25, 0.78), (1.25, 5, 0.5, 0.72), (1.75, 4, 1.5, 0.86)],
+                    # Bar 2: tender descending response with breath before bar 3
+                    [
+                        (0.5, 2, 0.75, 0.74),
+                        (1.25, 4, 0.5, 0.80),
+                        (1.75, 2, 0.75, 0.76),
+                        (2.5, 0, 1.15, 0.72),
+                    ],
+                    # Bar 3: emotional peak climbing to octave + 9th
+                    [
+                        (0.0, 7, 1.0, 0.88),
+                        (1.0, 6, 0.5, 0.80),
+                        (1.5, 5, 0.75, 0.82),
+                        (2.5, 4, 1.25, 0.84),
+                    ],
+                    # Bar 4: haunting late-night cadence resolving down to tonic
+                    [(0.25, 2, 0.75, 0.76), (1.0, 1, 0.5, 0.70), (1.5, 0, 1.75, 0.80)],
+                ]
+                for bar_idx in range(req.bars):
+                    b0 = bar_idx * bpb
+                    r = root_for_bar(bar_idx) + 24
+                    motif = violin_bars[bar_idx % len(violin_bars)]
+                    for rel, deg, dur, vel in motif:
+                        st = b0 + rel
+                        if st >= max_beats - 0.05:
+                            continue
+                        p = _scale_degree_pitch(r, scale_pcs, deg)
+                        while p > 84:
+                            p -= 12
+                        while p < 62:
+                            p += 12
+                        mel_notes.append(
+                            {
+                                "pitch": p,
+                                "start": round(st, 4),
+                                "duration": round(min(dur, max_beats - st), 4),
+                                "velocity": vel,
+                            }
+                        )
+            else:
+                # Genre-authentic A-A'-B-B' phrased topline with intentional rests
+                phrase_a = (
+                    [
+                        (0.0, 4, 0.75, 0.84),
+                        (1.0, 2, 0.5, 0.72),
+                        (1.5, 4, 1.0, 0.80),
+                        (3.0, 5, 0.5, 0.76),
+                    ]
+                    if genre in ("trap", "boom_bap")
+                    else [(0.5, 4, 0.75, 0.80), (1.5, 2, 0.75, 0.74), (2.5, 0, 1.0, 0.82)]
+                    if genre in ("lofi", "rnb")
+                    else [
+                        (0.0, 4, 0.5, 0.84),
+                        (0.75, 5, 0.5, 0.78),
+                        (1.5, 4, 0.75, 0.82),
+                        (2.5, 2, 1.0, 0.76),
+                    ]
+                )
+                phrase_b = (
+                    [(0.0, 4, 0.5, 0.82), (0.75, 2, 0.75, 0.76), (2.0, 0, 1.25, 0.86)]
+                    if genre in ("trap", "boom_bap")
+                    else [(0.5, 6, 0.5, 0.78), (1.25, 4, 0.75, 0.76), (2.5, 2, 1.0, 0.80)]
+                    if genre in ("lofi", "rnb")
+                    else [
+                        (0.0, 7, 0.5, 0.86),
+                        (0.5, 5, 0.5, 0.76),
+                        (1.25, 4, 0.75, 0.82),
+                        (2.5, 0, 1.25, 0.84),
+                    ]
+                )
+                shift = 0 if seed[1] % 2 == 0 else 2
+                for bar_idx in range(req.bars):
+                    b0 = bar_idx * bpb
+                    r = root_for_bar(bar_idx) + 24
+                    motif = phrase_a if bar_idx % 2 == 0 else phrase_b
+                    for rel, deg, dur, vel in motif:
+                        st = b0 + rel
+                        if st >= max_beats - 0.05:
+                            continue
+                        p = _scale_degree_pitch(r, scale_pcs, deg + shift)
+                        while p > 82:
+                            p -= 12
+                        while p < 60:
+                            p += 12
+                        mel_notes.append(
+                            {
+                                "pitch": p,
+                                "start": round(st, 4),
+                                "duration": round(min(dur, max_beats - st), 4),
+                                "velocity": vel,
+                            }
+                        )
+
             parts.append(
                 {
-                    "role": lead_role,
-                    "name": "AI Arp" if lead_role == "arp" else "AI Lead",
-                    "kind": "synth",
-                    "color": ROLE_COLOR[lead_role],
-                    "instrument_json": {"waveform": "sawtooth", "rootNote": 60},
-                    "mixer_insert_index": ROLE_MIXER_INSERT[lead_role],
+                    "role": melodic_role,
+                    "name": preset.name,
+                    "kind": preset.kind,
+                    "color": ROLE_COLOR[melodic_role],
+                    "instrument_json": build_preset_instrument_json(preset.id),
+                    "mixer_insert_index": ROLE_MIXER_INSERT[melodic_role],
                     "steps": [],
-                    "notes": lead_notes,
+                    "notes": mel_notes,
                 }
             )
 
-        label_prefix = "AI Fill" if req.mode == "fill" else f"AI {req.genre.title()} Beat"
-        payload = {
+        style_label = (
+            plan.style.label if plan.style_explicitly_matched else genre.replace("_", " ").title()
+        )
+        label_prefix = "AI Fill" if req.mode == "fill" else f"AI {style_label}"
+        payload: dict[str, Any] = {
             "pattern_name": f"{label_prefix} ({req.key})",
             "swing": swing,
             "parts": parts,
         }
+        if req.mode == "beat" and req.song_bars >= 16:
+            avail_roles = list(dict.fromkeys(str(p["role"]) for p in parts))
+            arr_specs = default_arrangement_plan(req.song_bars, avail_roles, plan)
+            payload["arr"] = [[s.name, s.bars, s.active_roles, s.variation] for s in arr_specs]
         return json.dumps(payload)
 
 
-def select_beat_fill_provider(settings: Settings) -> BeatFillProvider:
+def select_beat_fill_providers(settings: Settings) -> list[BeatFillProvider]:
+    """Return the ordered failover chain of providers for the configured LLM_PROVIDER mode."""
     mode = settings.llm_provider.lower().strip()
     if mode == "mock":
-        return RuleBasedMockBeatFillProvider()
-    if mode == "openai" and settings.openai_api_key:
-        return OpenAIBeatFillProvider(settings)
-    if mode == "gemini" and settings.gemini_api_key:
-        return GeminiBeatFillProvider(settings)
-    if mode == "auto":
+        return [RuleBasedMockBeatFillProvider()]
+    if mode == "openai":
         if settings.openai_api_key:
-            return OpenAIBeatFillProvider(settings)
+            return [OpenAIBeatFillProvider(settings)]
+        return [RuleBasedMockBeatFillProvider()]
+    if mode == "gemini":
         if settings.gemini_api_key:
-            return GeminiBeatFillProvider(settings)
-    return RuleBasedMockBeatFillProvider()
+            return [GeminiBeatFillProvider(settings)]
+        return [RuleBasedMockBeatFillProvider()]
+
+    # auto mode: OpenAI -> Gemini -> built-in producer fallback
+    chain: list[BeatFillProvider] = []
+    if settings.openai_api_key:
+        chain.append(OpenAIBeatFillProvider(settings))
+    if settings.gemini_api_key:
+        chain.append(GeminiBeatFillProvider(settings))
+    chain.append(RuleBasedMockBeatFillProvider())
+    return chain
+
+
+def select_beat_fill_provider(settings: Settings) -> BeatFillProvider:
+    return select_beat_fill_providers(settings)[0]
 
 
 class BeatFillService:
     """Runs Beat Maker / Context Fill with strict schema validation and retry-on-invalid."""
 
-    def __init__(self, provider: BeatFillProvider, max_attempts: int = 3) -> None:
+    def __init__(self, provider: BeatFillProvider, max_attempts: int = 2) -> None:
         self.provider = provider
         self.max_attempts = max(1, max_attempts)
 
     def generate(self, req: BeatFillRequest) -> BeatFillResult:
         start_ns = time.monotonic_ns()
-        scale_pcs = (
-            req.context.scale_pitch_classes if req.context is not None else [0, 2, 4, 5, 7, 9, 11]
-        )
+        scale_pcs = _scale_pcs_for_request(req)
         feedback: str | None = None
         last_err: Exception | None = None
+        accum_usage: TokenUsage | None = None
 
         for attempt in range(1, self.max_attempts + 1):
             raw = self.provider.generate_raw_json(req, retry_feedback=feedback)
+            call_usage = getattr(self.provider, "last_token_usage", None)
+            if isinstance(call_usage, TokenUsage):
+                accum_usage = call_usage if accum_usage is None else accum_usage + call_usage
             try:
                 normalized, warnings = validate_and_normalize_beat_fill(
                     raw,
@@ -585,13 +1785,12 @@ class BeatFillService:
                     time_signature=req.time_signature,
                     scale_pcs=scale_pcs,
                     scale_lock=req.scale_lock,
+                    genre=req.genre,
+                    prompt=req.prompt,
+                    song_bars=req.song_bars,
                 )
                 latency_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
-                cost = (
-                    0.0
-                    if self.provider.name == "mock"
-                    else round(ESTIMATED_LLM_BEAT_FILL_COST_USD * attempt, 6)
-                )
+                cost = _estimate_cost(self.provider.name, attempt, accum_usage)
                 return BeatFillResult(
                     pattern_name=normalized["pattern_name"],
                     step_count=normalized["step_count"],
@@ -603,6 +1802,10 @@ class BeatFillService:
                     latency_ms=latency_ms,
                     cost_estimate=cost,
                     warnings=warnings,
+                    token_usage=accum_usage,
+                    arrangement_sections=normalized.get("arrangement_sections", []),
+                    total_bars=int(normalized.get("total_bars", req.bars)),
+                    style_profile=normalized.get("style_profile"),
                 )
             except ValueError as exc:
                 last_err = exc

@@ -72,8 +72,12 @@ async function handleGenerateMelody(): Promise<void> {
       res.notes,
       lengthBeats,
     );
-    const warnNote = res.warnings.length > 0 ? ` — ${res.warnings[0]}` : "";
-    melodyStatus.value = `Added ${res.notes.length} notes (${res.provider}, attempt ${res.attempts})${warnNote}`;
+    const usagePart = res.usage?.total_tokens ? `, ${res.usage.total_tokens} tokens` : "";
+    const fallbackPart =
+      res.used_fallback && res.fallback_reason ? ` — ${res.fallback_reason}` : "";
+    const warnNote = !fallbackPart && res.warnings.length > 0 ? ` — ${res.warnings[0]}` : "";
+    const sourceLabel = res.used_fallback ? "Fallback engine" : `${res.provider}${usagePart}`;
+    melodyStatus.value = `Added ${res.notes.length} notes (${sourceLabel}, attempt ${res.attempts})${fallbackPart}${warnNote}`;
   } catch (err) {
     melodyError.value = err instanceof Error ? err.message : "Failed to generate melody.";
   } finally {

@@ -1,16 +1,22 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 
 import {
   type AiBeatGenre,
   type AiFillMode,
   type AiGeneratedPart,
+  type AiProviderStatusItem,
+  type AiProviderTestItem,
   type AiRole,
+  type AiStatusResponse,
   type BeatGenerateResponse,
   type FillGenerateResponse,
+  type QuotaInfo,
+  type TokenUsage,
   generateBeat,
   generateContextFill,
-  type QuotaInfo,
+  getAiStatus,
+  testAiProviders,
 } from "../lib/api";
 import { useAuthStore } from "../stores/auth";
 import { useDawStore } from "../stores/daw";
@@ -44,10 +50,17 @@ const ROLES: Array<{ id: AiRole; label: string }> = [
   { id: "pad", label: "Pad" },
 ];
 
+// AI provider live status & on-demand key test state
+const aiStatus = ref<AiStatusResponse | null>(null);
+const testingProviders = ref(false);
+const testResults = ref<AiProviderTestItem[] | null>(null);
+const testError = ref<string | null>(null);
+
 // Beat Maker state
 const beatGenre = ref<AiBeatGenre>("trap");
-const beatPrompt = ref("punchy dark beat with bouncy hats and warm sub");
-const beatBars = ref<number>(2);
+const beatPrompt = ref("Drake type late night beat sounding like 4pm in Calabasas, violin solo");
+const beatSongBars = ref<number>(48);
+const beatAutoStyleTempoKey = ref(true);
 const beatIncludeBass = ref(true);
 const beatIncludeMelody = ref(true);
 const beatScaleLock = ref(true);
@@ -77,6 +90,87 @@ const projectKey = computed(() => timeline.project?.key ?? "C major");
 const projectBpm = computed(() => timeline.project?.bpm ?? 120);
 const projectTimeSignature = computed(() => timeline.project?.time_signature ?? "4/4");
 
+async function refreshAiStatus(): Promise<void> {
+  if (!auth.accessToken) return;
+  try {
+    aiStatus.value = await getAiStatus(auth.accessToken);
+  } catch {
+    // Non-blocking diagnostic status fetch.
+  }
+}
+
+async function onTestAiKeys(): Promise<void> {
+  if (!auth.accessToken || testingProviders.value) return;
+  testingProviders.value = true;
+  testError.value = null;
+  try {
+    const res = await testAiProviders(auth.accessToken, "all");
+    testResults.value = res.results;
+    await refreshAiStatus();
+  } catch (err) {
+    testError.value = err instanceof Error ? err.message : "Failed to test AI keys.";
+  } finally {
+    testingProviders.value = false;
+  }
+}
+
+function providerDisplayName(provider: string): string {
+  const head = provider.split(":")[0]?.toLowerCase() ?? provider.toLowerCase();
+  if (head === "openai") return "OpenAI";
+  if (head === "gemini") return "Gemini";
+  return provider;
+}
+
+function formatGenerationBadge(res: {
+  provider: string;
+  model?: string | null;
+  used_fallback?: boolean;
+  usage?: TokenUsage | null;
+}): string {
+  if (res.used_fallback || res.provider === "rule-based-fallback" || res.provider === "mock") {
+    return "Fallback · Built-in Engine";
+  }
+  const label = providerDisplayName(res.provider);
+  const model = res.model ?? (res.provider.includes(":") ? res.provider.split(":")[1] : null);
+  const parts = [label];
+  if (model) parts.push(model);
+  if (res.usage && res.usage.total_tokens > 0) {
+    parts.push(`${res.usage.total_tokens} tokens`);
+  }
+  return parts.join(" · ");
+}
+
+function isFallbackResult(res: { provider: string; used_fallback?: boolean }): boolean {
+  return Boolean(
+    res.used_fallback || res.provider === "rule-based-fallback" || res.provider === "mock",
+  );
+}
+
+function providerChipClass(item: AiProviderStatusItem): string {
+  if (!item.configured) return "provider-unconfigured";
+  if (item.last_ok === true) return "provider-ok";
+  if (item.last_ok === false) return "provider-err";
+  return "provider-ready";
+}
+
+function providerChipLabel(item: AiProviderStatusItem): string {
+  const name = item.provider === "openai" ? "OpenAI" : "Gemini";
+  if (!item.configured) return `${name}: not set`;
+  if (item.last_ok === true) {
+    const ms = item.last_latency_ms !== null ? ` ${item.last_latency_ms}ms` : "";
+    return `${name} · OK${ms}`;
+  }
+  if (item.last_ok === false) {
+    return `${name} · Failed`;
+  }
+  return `${name} · Set (${item.model})`;
+}
+
+function partPresetId(part: AiGeneratedPart): string | null {
+  const pid = part.instrument_json?.presetId;
+  return typeof pid === "string" && pid.length > 0 ? pid : null;
+}
+
 function toggleFillRole(role: AiRole): void {
   if (fillRoles.value.includes(role)) {
     if (fillRoles.value.length > 1) {
@@ -98,6 +192,7 @@ async function onGenerateBeat(): Promise<void> {
   beatAppliedNotice.value = null;
   daw.stopAiPreview();
 
+  const motifBars = beatSongBars.value <= 4 ? Math.max(1, beatSongBars.value) : 4;
   try {
     const res = await generateBeat(auth.accessToken, {
       project_id: daw.projectId,
@@ -105,7 +200,9 @@ async function onGenerateBeat(): Promise<void> {
       genre: beatGenre.value,
       key: projectKey.value,
       bpm: projectBpm.value,
-      bars: beatBars.value,
+      bars: motifBars,
+      song_bars: beatSongBars.value,
+      auto_style_tempo_key: beatAutoStyleTempoKey.value,
       time_signature: projectTimeSignature.value,
       include_bass: beatIncludeBass.value,
       include_melody: beatIncludeMelody.value,
@@ -113,6 +210,7 @@ async function onGenerateBeat(): Promise<void> {
     });
     beatResult.value = res;
     latestQuota.value = res.quota;
+    void refreshAiStatus();
   } catch (err) {
     beatError.value = err instanceof Error ? err.message : "Beat generation failed.";
   } finally {
@@ -132,25 +230,35 @@ async function onPreviewBeat(): Promise<void> {
     lengthBeats: beatResult.value.length_beats,
     swing: beatResult.value.swing,
     parts: beatResult.value.parts,
+    bpm: beatAutoStyleTempoKey.value ? beatResult.value.suggested_bpm : undefined,
     withContext: false,
   });
 }
 
 function onApplyBeat(): void {
   if (!beatResult.value) return;
+  const sections = beatResult.value.arrangement_sections ?? [];
   const applied = daw.applyGeneratedPartsToDaw({
     patternName: beatResult.value.pattern_name,
     stepCount: beatResult.value.step_count,
     lengthBeats: beatResult.value.length_beats,
     swing: beatResult.value.swing,
     parts: beatResult.value.parts,
+    arrangementSections: sections,
+    suggestedBpm: beatResult.value.suggested_bpm,
+    suggestedKey: beatResult.value.suggested_key,
+    applyTempoKey: beatAutoStyleTempoKey.value,
     targetMode: "new_pattern",
     placeOnPlaylist: beatPlaceOnPlaylist.value,
     barStart: 0,
     reuseExistingChannels: false,
   });
   if (applied) {
-    beatAppliedNotice.value = `Applied ${applied.channelIds.length} editable channels to "${beatResult.value.pattern_name}". Press Ctrl/Cmd+Z to undo.`;
+    const arrangementLabel =
+      applied.patternIds.length > 1
+        ? ` across ${applied.patternIds.length} song sections (${beatResult.value.total_bars ?? beatSongBars.value} bars on Playlist)`
+        : ` to "${beatResult.value.pattern_name}"`;
+    beatAppliedNotice.value = `Applied ${applied.channelIds.length} editable channels${arrangementLabel}. Press Ctrl/Cmd+Z to undo.`;
   }
 }
 
@@ -192,6 +300,7 @@ async function onGenerateFill(): Promise<void> {
     });
     fillResult.value = res;
     latestQuota.value = res.quota;
+    void refreshAiStatus();
   } catch (err) {
     fillError.value = err instanceof Error ? err.message : "Context fill failed.";
   } finally {
@@ -238,6 +347,10 @@ function onDiscardFill(): void {
   fillResult.value = null;
   fillAppliedNotice.value = null;
 }
+
+onMounted(() => {
+  void refreshAiStatus();
+});
 
 onUnmounted(() => {
   daw.stopAiPreview();
@@ -302,6 +415,53 @@ onUnmounted(() => {
       </div>
     </header>
 
+    <!-- COMPACT AI PROVIDER STATUS BAR -->
+    <div v-if="aiStatus" class="provider-bar" data-testid="ai-provider-bar">
+      <div class="provider-chips">
+        <span class="provider-mode-label">AI ({{ aiStatus.llm_provider }})</span>
+        <span
+          v-for="item in aiStatus.providers"
+          :key="item.provider"
+          class="provider-chip"
+          :class="providerChipClass(item)"
+          :title="item.last_error ?? item.model"
+          :data-testid="`ai-provider-chip-${item.provider}`"
+        >
+          <span class="status-dot"></span>
+          {{ providerChipLabel(item) }}
+        </span>
+      </div>
+      <button
+        type="button"
+        class="test-keys-btn"
+        :disabled="testingProviders"
+        data-testid="ai-test-keys-btn"
+        @click="onTestAiKeys"
+      >
+        {{ testingProviders ? "Testing..." : "Test AI Keys" }}
+      </button>
+    </div>
+
+    <div v-if="testError" class="provider-test-banner provider-test-err" role="alert">
+      {{ testError }}
+    </div>
+    <div v-else-if="testResults" class="provider-test-results" data-testid="ai-test-results">
+      <div
+        v-for="res in testResults"
+        :key="res.provider"
+        class="test-result-row"
+        :class="res.ok ? 'test-pass' : res.configured ? 'test-fail' : 'test-unset'"
+      >
+        <strong>{{ providerDisplayName(res.provider) }}</strong>
+        <span class="test-model">{{ res.model }}</span>
+        <span v-if="res.ok" class="test-status">PASS · {{ res.latency_ms }}ms</span>
+        <span v-else-if="!res.configured" class="test-status">Not configured</span>
+        <span v-else class="test-status"
+          >FAIL · {{ res.error ?? "error" }} ({{ res.latency_ms }}ms)</span
+        >
+      </div>
+    </div>
+
     <!-- BEAT MAKER -->
     <div v-if="activeSubTab === 'beat'" class="studio-body" data-testid="beat-maker-panel">
       <div class="control-block">
@@ -334,12 +494,17 @@ onUnmounted(() => {
 
       <div class="inline-controls">
         <label class="mini-field">
-          <span>Bars</span>
-          <select v-model.number="beatBars" class="select-input" data-testid="beat-bars-select">
-            <option :value="1">1 bar (16 steps)</option>
-            <option :value="2">2 bars (32 steps)</option>
-            <option :value="4">4 bars (64 steps)</option>
+          <span>Song Length</span>
+          <select v-model.number="beatSongBars" class="select-input" data-testid="beat-bars-select">
+            <option :value="48">Full Song · 48 bars (Default)</option>
+            <option :value="32">Compact Song · 32 bars</option>
+            <option :value="64">Extended Song · 64 bars</option>
+            <option :value="4">Single Loop · 4 bars</option>
           </select>
+        </label>
+        <label class="check-field">
+          <input v-model="beatAutoStyleTempoKey" type="checkbox" />
+          <span>Match Style BPM &amp; Key</span>
         </label>
         <label class="check-field">
           <input v-model="beatIncludeBass" type="checkbox" />
@@ -347,7 +512,7 @@ onUnmounted(() => {
         </label>
         <label class="check-field">
           <input v-model="beatIncludeMelody" type="checkbox" />
-          <span>Lead Melody</span>
+          <span>Chords &amp; Melody</span>
         </label>
         <label class="check-field">
           <input v-model="beatScaleLock" type="checkbox" />
@@ -378,11 +543,31 @@ onUnmounted(() => {
 
       <div v-if="beatResult" class="preview-card" data-testid="beat-preview-card">
         <div class="preview-head">
-          <div>
-            <strong>{{ beatResult.pattern_name }}</strong>
+          <div class="preview-title-col">
+            <div class="preview-title-row">
+              <strong>{{ beatResult.pattern_name }}</strong>
+              <span
+                class="gen-badge"
+                :class="isFallbackResult(beatResult) ? 'badge-fallback' : 'badge-live'"
+                data-testid="beat-provider-badge"
+              >
+                {{ formatGenerationBadge(beatResult) }}
+              </span>
+            </div>
             <span class="sub-meta">
-              {{ beatResult.step_count }} steps · {{ beatResult.parts.length }} channels ·
-              {{ beatResult.provider }} ({{ beatResult.latency_ms }}ms)
+              {{ beatResult.total_bars ?? beatSongBars }} bars
+              <template v-if="beatResult.suggested_bpm">
+                · {{ beatResult.suggested_bpm }} BPM</template
+              >
+              <template v-if="beatResult.suggested_key"> · {{ beatResult.suggested_key }}</template>
+              · {{ beatResult.parts.length }} channels · {{ beatResult.latency_ms }}ms
+            </span>
+            <span
+              v-if="isFallbackResult(beatResult) && beatResult.fallback_reason"
+              class="fallback-reason"
+              data-testid="beat-fallback-reason"
+            >
+              Fallback reason: {{ beatResult.fallback_reason }}
             </span>
           </div>
           <div class="preview-actions">
@@ -408,12 +593,30 @@ onUnmounted(() => {
             </button>
           </div>
         </div>
+        <div
+          v-if="beatResult.arrangement_sections && beatResult.arrangement_sections.length > 1"
+          class="arrangement-strip"
+          data-testid="beat-arrangement-strip"
+        >
+          <span
+            v-for="(sec, sIdx) in beatResult.arrangement_sections"
+            :key="`${sec.name}-${sIdx}`"
+            class="arrangement-chip"
+            :class="`sec-${sec.section_kind}`"
+            :title="`Bars ${sec.bar_start + 1}–${sec.bar_start + sec.bars} · Layers: ${sec.active_roles.join(', ')}`"
+          >
+            {{ sec.name }} <em>{{ sec.bars }}b</em>
+          </span>
+        </div>
         <ul class="parts-list">
           <li v-for="(part, idx) in beatResult.parts" :key="`${part.name}-${idx}`" class="part-row">
             <span class="part-dot" :style="{ backgroundColor: part.color }"></span>
             <span class="part-name">{{ part.name }}</span>
             <span class="part-tag">{{ part.role }}</span>
-            <span class="part-tag">{{ part.kind }}</span>
+            <span v-if="partPresetId(part)" class="part-tag preset-tag">{{
+              partPresetId(part)
+            }}</span>
+            <span v-else class="part-tag">{{ part.kind }}</span>
             <span class="part-stat">
               <template v-if="part.notes.length > 0">{{ part.notes.length }} MIDI notes</template>
               <template v-else>{{ activeStepCount(part) }} steps</template>
@@ -555,13 +758,29 @@ onUnmounted(() => {
         </div>
 
         <div class="preview-head">
-          <div>
-            <strong>{{ fillResult.pattern_name }}</strong>
+          <div class="preview-title-col">
+            <div class="preview-title-row">
+              <strong>{{ fillResult.pattern_name }}</strong>
+              <span
+                class="gen-badge"
+                :class="isFallbackResult(fillResult) ? 'badge-fallback' : 'badge-live'"
+                data-testid="fill-provider-badge"
+              >
+                {{ formatGenerationBadge(fillResult) }}
+              </span>
+            </div>
             <span class="sub-meta">
               {{ fillResult.fill_mode }} · bars {{ fillResult.bar_start + 1 }}–{{
                 fillResult.bar_end
               }}
-              · {{ fillResult.parts.length }} channels
+              · {{ fillResult.parts.length }} channels · {{ fillResult.latency_ms }}ms
+            </span>
+            <span
+              v-if="isFallbackResult(fillResult) && fillResult.fallback_reason"
+              class="fallback-reason"
+              data-testid="fill-fallback-reason"
+            >
+              Fallback reason: {{ fillResult.fallback_reason }}
             </span>
           </div>
           <div class="preview-actions">
@@ -593,7 +812,10 @@ onUnmounted(() => {
             <span class="part-dot" :style="{ backgroundColor: part.color }"></span>
             <span class="part-name">{{ part.name }}</span>
             <span class="part-tag">{{ part.role }}</span>
-            <span class="part-tag">{{ part.kind }}</span>
+            <span v-if="partPresetId(part)" class="part-tag preset-tag">{{
+              partPresetId(part)
+            }}</span>
+            <span v-else class="part-tag">{{ part.kind }}</span>
             <span class="part-stat">
               <template v-if="part.notes.length > 0">{{ part.notes.length }} MIDI notes</template>
               <template v-else>{{ activeStepCount(part) }} steps</template>
@@ -635,6 +857,149 @@ onUnmounted(() => {
   padding: 0.45rem 0.65rem;
   border-bottom: 1px solid var(--daw-border, #262d3a);
   background: #12171f;
+}
+
+.provider-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  padding: 0.32rem 0.65rem;
+  border-bottom: 1px solid var(--daw-border, #262d3a);
+  background: #0e131b;
+  font-size: 0.72rem;
+}
+
+.provider-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.provider-mode-label {
+  color: var(--daw-text-muted, #94a3b8);
+  font-weight: 600;
+  text-transform: uppercase;
+  font-size: 0.66rem;
+  letter-spacing: 0.04em;
+}
+
+.provider-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid var(--daw-border, #262d3a);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.69rem;
+}
+
+.status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.provider-ok {
+  color: #4ade80;
+  border-color: rgba(74, 222, 128, 0.35);
+  background: rgba(34, 197, 94, 0.1);
+}
+
+.provider-err {
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.4);
+  background: rgba(239, 68, 68, 0.12);
+}
+
+.provider-ready {
+  color: #93c5fd;
+  border-color: rgba(59, 130, 246, 0.35);
+  background: rgba(59, 130, 246, 0.1);
+}
+
+.provider-unconfigured {
+  color: #64748b;
+  background: #12171f;
+}
+
+.test-keys-btn {
+  padding: 0.18rem 0.55rem;
+  border-radius: 4px;
+  border: 1px solid var(--daw-border, #262d3a);
+  background: #1b2230;
+  color: var(--daw-text, #f0f4f8);
+  font-size: 0.7rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.test-keys-btn:hover:not(:disabled) {
+  border-color: #2dd4bf;
+  color: #ccfbf1;
+}
+
+.test-keys-btn:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.provider-test-results {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0.32rem 0.65rem;
+  border-bottom: 1px solid var(--daw-border, #262d3a);
+  background: #0b0f16;
+  font-size: 0.72rem;
+}
+
+.test-result-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: 5px;
+  border: 1px solid var(--daw-border, #262d3a);
+}
+
+.test-pass {
+  border-color: rgba(74, 222, 128, 0.4);
+  background: rgba(34, 197, 94, 0.12);
+  color: #bbf7d0;
+}
+
+.test-fail {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fecaca;
+}
+
+.test-unset {
+  color: #94a3b8;
+  background: #12171f;
+}
+
+.test-model {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  opacity: 0.8;
+  font-size: 0.68rem;
+}
+
+.test-status {
+  font-weight: 600;
+}
+
+.provider-test-banner {
+  padding: 0.3rem 0.65rem;
+  font-size: 0.72rem;
+  border-bottom: 1px solid rgba(239, 68, 68, 0.4);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fecaca;
 }
 
 .subtab-bar {
@@ -884,6 +1249,62 @@ onUnmounted(() => {
   font-size: 0.78rem;
 }
 
+.arrangement-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.32rem;
+  padding: 0.35rem 0.45rem;
+  border-radius: 6px;
+  border: 1px solid var(--daw-border, #262d3a);
+  background: #141923;
+}
+
+.arrangement-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.14rem 0.42rem;
+  border-radius: 4px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  background: rgba(148, 163, 184, 0.16);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+}
+
+.arrangement-chip em {
+  font-style: normal;
+  opacity: 0.72;
+  font-weight: 500;
+}
+
+.arrangement-chip.sec-intro {
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
+}
+
+.arrangement-chip.sec-verse {
+  border-color: rgba(45, 212, 191, 0.45);
+  color: #99f6e4;
+}
+
+.arrangement-chip.sec-chorus {
+  border-color: rgba(167, 139, 250, 0.55);
+  color: #ddd6fe;
+  background: rgba(167, 139, 250, 0.14);
+}
+
+.arrangement-chip.sec-beat_switch {
+  border-color: rgba(251, 113, 133, 0.6);
+  color: #fecdd3;
+  background: rgba(251, 113, 133, 0.15);
+}
+
+.arrangement-chip.sec-outro {
+  border-color: rgba(148, 163, 184, 0.4);
+  color: #cbd5e1;
+}
+
 .preview-card {
   display: flex;
   flex-direction: column;
@@ -900,6 +1321,47 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
+}
+
+.preview-title-col {
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+}
+
+.preview-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.gen-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.12rem 0.48rem;
+  border-radius: 999px;
+  font-size: 0.69rem;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.badge-live {
+  background: rgba(34, 197, 94, 0.16);
+  border: 1px solid rgba(74, 222, 128, 0.45);
+  color: #86efac;
+}
+
+.badge-fallback {
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  color: #fde68a;
+}
+
+.fallback-reason {
+  display: block;
+  font-size: 0.71rem;
+  color: #fbbf24;
 }
 
 .sub-meta {
@@ -987,6 +1449,13 @@ onUnmounted(() => {
   color: var(--daw-text-muted, #94a3b8);
   font-size: 0.68rem;
   text-transform: uppercase;
+}
+
+.preset-tag {
+  text-transform: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #c4b5fd;
+  background: rgba(167, 139, 250, 0.12);
 }
 
 .part-stat {

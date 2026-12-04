@@ -2,7 +2,14 @@ import type { Session } from "@supabase/supabase-js";
 import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError, generateBeat, generateMelody, suggestChords } from "../lib/api";
+import {
+  ApiError,
+  generateBeat,
+  generateMelody,
+  getAiStatus,
+  suggestChords,
+  testAiProviders,
+} from "../lib/api";
 import { useAuthStore } from "../stores/auth";
 import { useTimelineStore } from "../stores/timeline";
 
@@ -123,5 +130,74 @@ describe("Phase 3 AI melody and chords client flow", () => {
       message: expect.stringContaining("Could not reach the Musico API server"),
     });
     expect(new ApiError(0, "x").status).toBe(0);
+  });
+
+  it("fetches /api/ai/status and runs /api/ai/test with live provider diagnostics", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            llm_provider: "auto",
+            openai_configured: true,
+            gemini_configured: true,
+            providers: [
+              {
+                provider: "openai",
+                configured: true,
+                model: "gpt-4o-mini",
+                last_ok: null,
+                last_latency_ms: null,
+                last_error: null,
+                last_checked_at: null,
+              },
+              {
+                provider: "gemini",
+                configured: true,
+                model: "gemini-2.5-flash",
+                last_ok: null,
+                last_latency_ms: null,
+                last_error: null,
+                last_checked_at: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                provider: "openai",
+                configured: true,
+                ok: true,
+                model: "gpt-4o-mini",
+                latency_ms: 210,
+                error: null,
+              },
+              {
+                provider: "gemini",
+                configured: true,
+                ok: false,
+                model: "gemini-2.5-flash",
+                latency_ms: 145,
+                error: "gemini: HTTP 403 (forbidden / API disabled)",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const status = await getAiStatus("test-token");
+    expect(status.openai_configured).toBe(true);
+    expect(status.providers).toHaveLength(2);
+
+    const testRes = await testAiProviders("test-token", "all");
+    expect(testRes.results[0]?.ok).toBe(true);
+    expect(testRes.results[1]?.error).toContain("HTTP 403");
   });
 });

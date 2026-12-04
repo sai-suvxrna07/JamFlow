@@ -4,12 +4,12 @@ import json
 import re
 from typing import Any
 
-import httpx
 from music21 import key as m21_key
 from music21 import roman as m21_roman
 
 from musico_api.config import Settings
 from musico_api.providers.base import ChordItemData, ChordRequest, ChordResult
+from musico_api.providers.provider_status import build_provider_client, read_bounded_json
 
 # Diatonic Roman numeral templates by mode and mood.
 MAJOR_PROGRESSIONS: dict[str, tuple[list[str], str]] = {
@@ -246,9 +246,10 @@ class Music21ChordProvider:
         )
 
         raw_text: str | None = None
-        if cfg.openai_api_key and cfg.llm_provider in ("auto", "openai"):
+        mode = cfg.llm_provider.strip().lower()
+        if cfg.openai_api_key and mode in ("auto", "openai"):
             raw_text = _call_openai_json(prompt, cfg)
-        elif cfg.gemini_api_key and cfg.llm_provider in ("auto", "gemini"):
+        if raw_text is None and cfg.gemini_api_key and mode in ("auto", "gemini"):
             raw_text = _call_gemini_json(prompt, cfg)
 
         if not raw_text:
@@ -269,7 +270,7 @@ class Music21ChordProvider:
 
 def _call_openai_json(prompt: str, cfg: Settings) -> str | None:
     try:
-        with httpx.Client(timeout=cfg.external_request_timeout_s) as client:
+        with build_provider_client(cfg.external_request_timeout_s) as client:
             resp = client.post(
                 "https://api.openai.com/v1/chat/completions",
                 headers={"Authorization": f"Bearer {cfg.openai_api_key}"},
@@ -284,10 +285,12 @@ def _call_openai_json(prompt: str, cfg: Settings) -> str | None:
                         {"role": "user", "content": prompt},
                     ],
                     "temperature": 0.6,
+                    "max_tokens": 256,
                 },
             )
             resp.raise_for_status()
-            return str(resp.json()["choices"][0]["message"]["content"])
+            data = read_bounded_json(resp)
+            return str(data["choices"][0]["message"]["content"])
     except Exception:
         return None
 
@@ -298,16 +301,21 @@ def _call_gemini_json(prompt: str, cfg: Settings) -> str | None:
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{cfg.gemini_model}:generateContent"
         )
-        with httpx.Client(timeout=cfg.external_request_timeout_s) as client:
+        with build_provider_client(cfg.external_request_timeout_s) as client:
             resp = client.post(
                 url,
                 params={"key": cfg.gemini_api_key},
                 json={
                     "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"responseMimeType": "application/json"},
+                    "generationConfig": {
+                        "responseMimeType": "application/json",
+                        "temperature": 0.6,
+                        "maxOutputTokens": 256,
+                    },
                 },
             )
             resp.raise_for_status()
-            return str(resp.json()["candidates"][0]["content"]["parts"][0]["text"])
+            data = read_bounded_json(resp)
+            return str(data["candidates"][0]["content"]["parts"][0]["text"])
     except Exception:
         return None
