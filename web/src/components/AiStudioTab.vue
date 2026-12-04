@@ -65,6 +65,7 @@ const beatPlaceOnPlaylist = ref(true);
 const beatLoading = ref(false);
 const beatError = ref<string | null>(null);
 const beatResult = ref<BeatGenerateResponse | null>(null);
+const beatAudioUrl = ref<string | null>(null);
 const beatAppliedNotice = ref<string | null>(null);
 
 // Context Fill state
@@ -115,7 +116,40 @@ function providerDisplayName(provider: string): string {
   const head = provider.split(":")[0]?.toLowerCase() ?? provider.toLowerCase();
   if (head === "openai") return "OpenAI";
   if (head === "gemini") return "Gemini";
+  if (head === "lyria") return "Lyria";
+  if (head === "elevenlabs") return "ElevenLabs";
   return provider;
+}
+
+function revokeBeatAudioUrl(): void {
+  if (
+    beatAudioUrl.value &&
+    typeof URL !== "undefined" &&
+    typeof URL.revokeObjectURL === "function"
+  ) {
+    URL.revokeObjectURL(beatAudioUrl.value);
+  }
+  beatAudioUrl.value = null;
+}
+
+function buildBeatAudioUrl(audioBase64: string, mimeType: string): string | null {
+  try {
+    const raw = atob(audioBase64);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) {
+      bytes[i] = raw.charCodeAt(i);
+    }
+    const blob = new Blob([bytes], { type: mimeType || "audio/mpeg" });
+    return URL.createObjectURL(blob);
+  } catch {
+    return null;
+  }
+}
+
+function audioFileExtension(mimeType: string): string {
+  if (mimeType.includes("wav")) return "wav";
+  if (mimeType.includes("ogg")) return "ogg";
+  return "mp3";
 }
 
 function formatGenerationBadge(res: {
@@ -151,7 +185,7 @@ function providerChipClass(item: AiProviderStatusItem): string {
 }
 
 function providerChipLabel(item: AiProviderStatusItem): string {
-  const name = item.provider === "openai" ? "OpenAI" : "Gemini";
+  const name = providerDisplayName(item.provider);
   if (!item.configured) return `${name}: not set`;
   if (item.last_ok === true) {
     const ms = item.last_latency_ms !== null ? ` ${item.last_latency_ms}ms` : "";
@@ -210,6 +244,13 @@ async function onGenerateBeat(): Promise<void> {
       scale_lock: beatScaleLock.value,
     });
     beatResult.value = res;
+    revokeBeatAudioUrl();
+    if (res.generated_audio?.audio_base64) {
+      beatAudioUrl.value = buildBeatAudioUrl(
+        res.generated_audio.audio_base64,
+        res.generated_audio.mime_type,
+      );
+    }
     latestQuota.value = res.quota;
     void refreshAiStatus();
   } catch (err) {
@@ -265,6 +306,7 @@ function onApplyBeat(): void {
 
 function onDiscardBeat(): void {
   daw.stopAiPreview();
+  revokeBeatAudioUrl();
   beatResult.value = null;
   beatAppliedNotice.value = null;
 }
@@ -359,6 +401,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   daw.stopAiPreview();
+  revokeBeatAudioUrl();
 });
 </script>
 
@@ -602,6 +645,42 @@ onUnmounted(() => {
               Discard
             </button>
           </div>
+        </div>
+        <div
+          v-if="beatResult.generated_audio && beatAudioUrl"
+          class="generated-audio-card"
+          data-testid="beat-generated-audio"
+        >
+          <div class="generated-audio-head">
+            <span class="generated-audio-meta">
+              {{ providerDisplayName(beatResult.generated_audio.provider) }} ·
+              {{ beatResult.generated_audio.model }} ·
+              {{ (beatResult.generated_audio.sample_rate_hz / 1000).toFixed(1) }} kHz
+              {{ beatResult.generated_audio.channels === 2 ? "Stereo" : "Mono" }} ·
+              {{ Math.round(beatResult.generated_audio.duration_s) }}s
+            </span>
+            <a
+              class="ghost-btn audio-download-link"
+              :href="beatAudioUrl"
+              :download="`${beatResult.pattern_name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.${audioFileExtension(beatResult.generated_audio.mime_type)}`"
+              data-testid="beat-audio-download"
+            >
+              Download Audio
+            </a>
+          </div>
+          <audio
+            controls
+            :src="beatAudioUrl"
+            class="generated-audio-player"
+            data-testid="beat-audio-player"
+          />
+          <p
+            v-if="beatResult.generated_audio.structure_notes"
+            class="generated-audio-notes"
+            data-testid="beat-audio-notes"
+          >
+            {{ beatResult.generated_audio.structure_notes }}
+          </p>
         </div>
         <div
           v-if="beatResult.arrangement_sections && beatResult.arrangement_sections.length > 1"
@@ -976,11 +1055,13 @@ onUnmounted(() => {
 
 .test-result-row {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.35rem;
   padding: 0.15rem 0.5rem;
   border-radius: 5px;
   border: 1px solid var(--daw-border, #262d3a);
+  max-width: 100%;
 }
 
 .test-pass {
@@ -1501,5 +1582,46 @@ onUnmounted(() => {
   background: rgba(255, 122, 47, 0.15);
   color: #ffb178;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.generated-audio-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.5rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid rgba(45, 212, 191, 0.35);
+  background: rgba(45, 212, 191, 0.06);
+}
+
+.generated-audio-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.generated-audio-meta {
+  font-size: 0.73rem;
+  font-weight: 600;
+  color: #99f6e4;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.audio-download-link {
+  text-decoration: none;
+}
+
+.generated-audio-player {
+  width: 100%;
+  height: 34px;
+}
+
+.generated-audio-notes {
+  margin: 0;
+  font-size: 0.72rem;
+  color: var(--daw-text-muted, #94a3b8);
+  white-space: pre-line;
 }
 </style>

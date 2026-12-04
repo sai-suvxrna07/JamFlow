@@ -70,8 +70,8 @@ def _make_client(
     llm_provider: str = "auto",
     openai_api_key: str | None = None,
     gemini_api_key: str | None = None,
-    openai_model: str = "gpt-4o-mini",
-    gemini_model: str = "gemini-2.5-flash",
+    openai_model: str = "gpt-6-luna",
+    gemini_model: str = "gemini-3.5-flash-lite",
 ) -> tuple[TestClient, _FakeDbSession]:
     cfg = Settings(
         _env_file=None,
@@ -156,8 +156,8 @@ def test_auto_provider_chain_order_openai_then_gemini_then_fallback() -> None:
     )
     chain = select_beat_fill_providers(cfg)
     assert [p.name for p in chain] == [
-        "openai:gpt-4o-mini",
-        "gemini:gemini-2.5-flash",
+        "openai:gpt-6-luna",
+        "gemini:gemini-3.5-flash-lite",
         FALLBACK_PROVIDER_NAME,
     ]
 
@@ -205,8 +205,8 @@ def test_beat_openai_success_compact_params_and_token_usage(
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert data["provider"] == "openai:gpt-4o-mini"
-    assert data["model"] == "gpt-4o-mini"
+    assert data["provider"] == "openai:gpt-6-luna"
+    assert data["model"] == "gpt-6-luna"
     assert data["used_fallback"] is False
     assert data["fallback_reason"] is None
     assert data["usage"] == {
@@ -224,8 +224,10 @@ def test_beat_openai_success_compact_params_and_token_usage(
     assert "api.openai.com" in url
     body = req_kwargs["json"]
     assert body["response_format"] == {"type": "json_object"}
-    assert body["max_tokens"] == 1200
-    assert body["temperature"] == pytest.approx(0.7)
+    assert body["max_completion_tokens"] == 4096
+    assert body["reasoning_effort"] == "none"
+    assert "max_tokens" not in body
+    assert "temperature" not in body
     assert len(body["messages"][1]["content"]) < 2200
 
 
@@ -272,8 +274,8 @@ def test_beat_cross_provider_failover_openai_to_gemini_on_rate_limit(
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert data["provider"] == "gemini:gemini-2.5-flash"
-    assert data["model"] == "gemini-2.5-flash"
+    assert data["provider"] == "gemini:gemini-3.5-flash-lite"
+    assert data["model"] == "gemini-3.5-flash-lite"
     assert data["used_fallback"] is False
     assert data["fallback_reason"] is None
     assert data["usage"] == {
@@ -281,14 +283,15 @@ def test_beat_cross_provider_failover_openai_to_gemini_on_rate_limit(
         "completion_tokens": 190,
         "total_tokens": 470,
     }
-    assert any("failed over to gemini:gemini-2.5-flash" in w for w in data["warnings"])
+    assert any("failed over to gemini:gemini-3.5-flash-lite" in w for w in data["warnings"])
 
     assert len(gemini_payloads) == 1
     gbody = gemini_payloads[0]
     assert "systemInstruction" in gbody
     assert gbody["generationConfig"]["responseMimeType"] == "application/json"
-    assert gbody["generationConfig"]["maxOutputTokens"] == 1200
-    assert gbody["generationConfig"]["temperature"] == pytest.approx(0.7)
+    assert gbody["generationConfig"]["maxOutputTokens"] == 4096
+    assert gbody["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
+    assert "temperature" not in gbody["generationConfig"]
 
 
 def test_beat_failover_chain_openai_invalid_json_then_gemini_403_to_fallback_no_key_leak(
@@ -404,8 +407,8 @@ def test_melody_cross_provider_failover_and_usage(monkeypatch: pytest.MonkeyPatc
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert data["provider"] == "gemini:gemini-2.5-flash"
-    assert data["model"] == "gemini-2.5-flash"
+    assert data["provider"] == "gemini:gemini-3.5-flash-lite"
+    assert data["model"] == "gemini-3.5-flash-lite"
     assert data["used_fallback"] is False
     assert data["usage"]["total_tokens"] == 150
     assert len(data["notes"]) == 3
@@ -454,11 +457,12 @@ def test_ai_status_and_test_endpoints_minimal_tokens_and_redaction(
     assert test_resp.status_code == 200
     results = {r["provider"]: r for r in test_resp.json()["results"]}
     assert results["openai"]["ok"] is True
-    assert results["openai"]["model"] == "gpt-4o-mini"
+    assert results["openai"]["model"] == "gpt-6-luna"
     assert results["openai"]["error"] is None
     assert results["gemini"]["ok"] is False
-    assert results["gemini"]["model"] == "gemini-2.5-flash"
+    assert results["gemini"]["model"] == "gemini-3.5-flash-lite"
     assert "HTTP 403" in (results["gemini"]["error"] or "")
+    assert results["gemini"]["http_status"] == 403
     assert fake_gemini not in test_resp.text
     assert fake_openai not in test_resp.text
 
@@ -466,7 +470,7 @@ def test_ai_status_and_test_endpoints_minimal_tokens_and_redaction(
     assert len(ping_payloads) == 2
     openai_body = next(b for u, b in ping_payloads if "api.openai.com" in u)
     gemini_body = next(b for u, b in ping_payloads if "googleapis.com" in u)
-    assert openai_body["max_tokens"] == 8
+    assert openai_body["max_completion_tokens"] == 8
     assert gemini_body["generationConfig"]["maxOutputTokens"] == 8
 
     # /api/ai/status now reflects the test outcomes
@@ -1351,3 +1355,259 @@ def test_beat_maker_short_song_bars_and_validation_error_details(
     )
     assert blank.status_code == 422
     assert any("prompt" in err.get("loc", []) for err in blank.json()["detail"])
+
+
+def test_beat_gemini_fenced_json_and_thought_parts_parsed_reliably(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    compact = _compact_ai_beat_json()
+
+    # 1. Direct validator tolerates fenced JSON, prose + fenced JSON, and embedded JSON
+    fenced_variants = [
+        f"```json\n{compact}\n```",
+        f"Here is your Boom Bap / Trap beat:\n```json\n{compact}\n```\nEnjoy!",
+        f"Sure, here is the pattern:\n{compact}\nHope this helps.",
+    ]
+    for variant in fenced_variants:
+        normalized, _warnings = validate_and_normalize_beat_fill(
+            variant,
+            bars=2,
+            time_signature="4/4",
+            scale_pcs=[0, 2, 3, 5, 7, 8, 10],
+            scale_lock=True,
+            genre="trap",
+            prompt="dusty boom bap trap beat",
+        )
+        assert normalized["pattern_name"] == "Midnight Trap"
+        assert len(normalized["parts"]) == 5
+
+    # 2. Full /api/ai/beat Gemini path tolerates thought part + fenced JSON and sums thoughts tokens
+    client, _db = _make_client(
+        monkeypatch,
+        llm_provider="gemini",
+        gemini_api_key=_fake_gemini_key("fenced-ok"),
+    )
+    captured_payloads: list[dict[str, Any]] = []
+
+    def _handler(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        captured_payloads.append(kwargs["json"])
+        request = httpx.Request("POST", url)
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [
+                                {"thought": True, "text": "planning boom bap groove"},
+                                {"text": f"Here is the beat JSON:\n```json\n{compact}\n```"},
+                            ]
+                        },
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 310,
+                    "candidatesTokenCount": 210,
+                    "thoughtsTokenCount": 40,
+                    "totalTokenCount": 560,
+                },
+            },
+        )
+
+    _patch_external_post(monkeypatch, _handler)
+
+    resp = client.post(
+        "/api/ai/beat",
+        json={
+            "prompt": "Boom Bap meets modern Trap with dusty vinyl drums, deep 808s, dark piano",
+            "genre": "trap",
+            "key": "C minor",
+            "bpm": 92,
+            "bars": 2,
+            "include_bass": True,
+            "include_melody": True,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["provider"] == "gemini:gemini-3.5-flash-lite"
+    assert data["used_fallback"] is False
+    assert data["fallback_reason"] is None
+    assert data["usage"] == {
+        "prompt_tokens": 310,
+        "completion_tokens": 250,
+        "total_tokens": 560,
+    }
+    assert len(data["parts"]) == 5
+    assert len(captured_payloads) == 1
+    gen_cfg = captured_payloads[0]["generationConfig"]
+    assert gen_cfg["responseMimeType"] == "application/json"
+    assert gen_cfg["maxOutputTokens"] == 4096
+    assert gen_cfg["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
+
+
+def test_beat_gemini_truncated_max_tokens_falls_back_with_finish_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_gemini = _fake_gemini_key("TruncatedSecret99")
+    raw_prompt = (
+        "UNIQUE_SECRET_PROMPT_MARKER Boom Bap x Trap hybrid with chopped jazz piano, "
+        "crisp hi-hat rolls, crunchy snare, punchy sub-bass, vinyl crackle, and eerie synth lead"
+    )
+    client, _db = _make_client(
+        monkeypatch,
+        llm_provider="auto",
+        openai_api_key=None,
+        gemini_api_key=fake_gemini,
+    )
+    calls = 0
+
+    def _handler(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        del kwargs
+        request = httpx.Request("POST", url)
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "MAX_TOKENS",
+                        "content": {
+                            "parts": [{"text": '{"name":"Boom Bap Cut","p":[{"r":"kick","s":"x...'}]
+                        },
+                    }
+                ]
+            },
+        )
+
+    _patch_external_post(monkeypatch, _handler)
+
+    resp = client.post(
+        "/api/ai/beat",
+        json={
+            "prompt": raw_prompt,
+            "genre": "trap",
+            "key": "C minor",
+            "bpm": 92,
+            "bars": 4,
+            "include_bass": True,
+            "include_melody": True,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert calls == 1  # Does not waste a retry when Gemini already hit MAX_TOKENS
+    assert data["provider"] == "rule-based-fallback"
+    assert data["used_fallback"] is True
+    reason = data["fallback_reason"] or ""
+    assert "gemini:" in reason
+    assert "finishReason=MAX_TOKENS" in reason
+    serialized = json.dumps(data)
+    assert fake_gemini not in serialized
+    assert "UNIQUE_SECRET_PROMPT_MARKER" not in serialized
+
+
+@pytest.mark.parametrize(
+    ("gemini_body", "expected_marker"),
+    [
+        ({"candidates": []}, "EMPTY_CANDIDATES"),
+        ({"candidates": [], "promptFeedback": {"blockReason": "SAFETY"}}, "blockReason=SAFETY"),
+    ],
+)
+def test_beat_gemini_empty_candidates_falls_back_with_reason_no_leaks(
+    monkeypatch: pytest.MonkeyPatch,
+    gemini_body: dict[str, Any],
+    expected_marker: str,
+) -> None:
+    fake_gemini = _fake_gemini_key("EmptyCandSecret77")
+    raw_prompt = "PRIVATE_PROMPT_TOKEN_8821 dark boom bap trap drums with piano"
+    client, _db = _make_client(
+        monkeypatch,
+        llm_provider="auto",
+        openai_api_key=None,
+        gemini_api_key=fake_gemini,
+    )
+
+    def _handler(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        del kwargs
+        request = httpx.Request("POST", url)
+        return httpx.Response(200, request=request, json=gemini_body)
+
+    _patch_external_post(monkeypatch, _handler)
+
+    resp = client.post(
+        "/api/ai/beat",
+        json={
+            "prompt": raw_prompt,
+            "genre": "trap",
+            "key": "C minor",
+            "bpm": 90,
+            "bars": 2,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["provider"] == "rule-based-fallback"
+    assert data["used_fallback"] is True
+    reason = data["fallback_reason"] or ""
+    assert "gemini:" in reason
+    assert expected_marker in reason
+    serialized = json.dumps(data)
+    assert fake_gemini not in serialized
+    assert "PRIVATE_PROMPT_TOKEN_8821" not in serialized
+
+
+def test_beat_gemini_malformed_json_reports_parse_error_type_no_leaks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_gemini = _fake_gemini_key("MalformedSecret55")
+    raw_prompt = "SECRET_PROMPT_MARKER_9914 gritty boom bap beat"
+    client, _db = _make_client(
+        monkeypatch,
+        llm_provider="auto",
+        openai_api_key=None,
+        gemini_api_key=fake_gemini,
+    )
+
+    def _handler(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        del kwargs
+        request = httpx.Request("POST", url)
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": "not valid json {broken"}]},
+                    }
+                ]
+            },
+        )
+
+    _patch_external_post(monkeypatch, _handler)
+
+    resp = client.post(
+        "/api/ai/beat",
+        json={
+            "prompt": raw_prompt,
+            "genre": "trap",
+            "key": "C minor",
+            "bpm": 90,
+            "bars": 2,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["provider"] == "rule-based-fallback"
+    assert data["used_fallback"] is True
+    reason = data["fallback_reason"] or ""
+    assert "gemini:" in reason
+    assert "JSONDecodeError" in reason
+    serialized = json.dumps(data)
+    assert fake_gemini not in serialized
+    assert "SECRET_PROMPT_MARKER_9914" not in serialized

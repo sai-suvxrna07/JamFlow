@@ -146,7 +146,7 @@ describe("Phase 3 AI melody and chords client flow", () => {
               {
                 provider: "openai",
                 configured: true,
-                model: "gpt-4o-mini",
+                model: "gpt-6-luna",
                 last_ok: null,
                 last_latency_ms: null,
                 last_error: null,
@@ -155,7 +155,7 @@ describe("Phase 3 AI melody and chords client flow", () => {
               {
                 provider: "gemini",
                 configured: true,
-                model: "gemini-2.5-flash",
+                model: "gemini-3.5-flash-lite",
                 last_ok: null,
                 last_latency_ms: null,
                 last_error: null,
@@ -174,17 +174,28 @@ describe("Phase 3 AI melody and chords client flow", () => {
                 provider: "openai",
                 configured: true,
                 ok: true,
-                model: "gpt-4o-mini",
+                model: "gpt-6-luna",
                 latency_ms: 210,
                 error: null,
+                http_status: null,
+                error_type: null,
+                error_code: null,
+                error_message: null,
+                hint: null,
               },
               {
                 provider: "gemini",
                 configured: true,
                 ok: false,
-                model: "gemini-2.5-flash",
+                model: "gemini-3.5-flash-lite",
                 latency_ms: 145,
-                error: "gemini: HTTP 403 (forbidden / API disabled)",
+                error:
+                  "gemini: HTTP 403 [PERMISSION_DENIED] API key not valid — API key invalid, lacks access, or API/billing is disabled for this project.",
+                http_status: 403,
+                error_type: "PERMISSION_DENIED",
+                error_code: null,
+                error_message: "API key not valid",
+                hint: "API key invalid, lacks access, or API/billing is disabled for this project.",
               },
             ],
           }),
@@ -244,5 +255,86 @@ describe("Phase 3 AI melody and chords client flow", () => {
     ).toBe("prompt: Must not be blank.; song_bars: Input should be less than or equal to 64");
     expect(formatApiErrorDetail("Custom server error", 422)).toBe("Custom server error");
     expect(formatApiErrorDetail(null, 422)).toBe("HTTP 422");
+  });
+
+  it("handles Lyria and ElevenLabs status and stereo generated_audio beat responses", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            llm_provider: "auto",
+            music_provider: "auto",
+            openai_configured: false,
+            gemini_configured: false,
+            lyria_configured: true,
+            elevenlabs_configured: true,
+            providers: [
+              {
+                provider: "lyria",
+                configured: true,
+                model: "lyria-3.5",
+                last_ok: true,
+                last_latency_ms: 180,
+                last_error: null,
+                last_checked_at: null,
+              },
+              {
+                provider: "elevenlabs",
+                configured: true,
+                model: "music_v2_5",
+                last_ok: null,
+                last_latency_ms: null,
+                last_error: null,
+                last_checked_at: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            pattern_name: "Late Night Loop",
+            step_count: 16,
+            length_beats: 16,
+            swing: 0.1,
+            parts: [],
+            generated_audio: {
+              audio_base64: "SUQzAw==",
+              mime_type: "audio/mpeg",
+              sample_rate_hz: 44100,
+              channels: 2,
+              duration_s: 96,
+              provider: "lyria:lyria-3.5",
+              model: "lyria-3.5",
+              structure_notes: "[Intro] stereo groove",
+            },
+            provider: "lyria:lyria-3.5",
+            model: "lyria-3.5",
+            used_fallback: false,
+            attempts: 1,
+            latency_ms: 320,
+            cost_estimate: 0.08,
+            quota: { date: "2026-12-03", used: 1, limit: 20, remaining: 19 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const status = await getAiStatus("test-token");
+    expect(status.lyria_configured).toBe(true);
+    expect(status.elevenlabs_configured).toBe(true);
+
+    const beat = await generateBeat("test-token", {
+      prompt: "late night stereo R&B instrumental",
+      genre: "rnb",
+      song_bars: 48,
+    });
+    expect(beat.provider).toBe("lyria:lyria-3.5");
+    expect(beat.generated_audio?.channels).toBe(2);
+    expect(beat.generated_audio?.mime_type).toBe("audio/mpeg");
   });
 });

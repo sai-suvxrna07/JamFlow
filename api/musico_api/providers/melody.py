@@ -17,7 +17,11 @@ from musico_api.providers.beat_fill import (
 from musico_api.providers.chords import parse_music21_key
 from musico_api.providers.midi_utils import notes_to_midi_bytes, validate_note_list_json
 from musico_api.providers.provider_status import (
+    ProviderOutputError,
+    build_gemini_generation_config,
+    build_openai_chat_payload,
     build_provider_client,
+    extract_gemini_response_text,
     read_bounded_json,
     sanitize_error_text,
 )
@@ -69,16 +73,16 @@ class OpenAIMelodyProvider:
                     resp = client.post(
                         "https://api.openai.com/v1/chat/completions",
                         headers={"Authorization": f"Bearer {self.settings.openai_api_key}"},
-                        json={
-                            "model": self.settings.openai_model,
-                            "response_format": {"type": "json_object"},
-                            "messages": [
+                        json=build_openai_chat_payload(
+                            self.settings.openai_model,
+                            messages=[
                                 {"role": "system", "content": _MELODY_SYSTEM_PROMPT},
                                 {"role": "user", "content": prompt},
                             ],
-                            "temperature": self.settings.llm_temperature,
-                            "max_tokens": self.settings.llm_max_output_tokens_melody,
-                        },
+                            max_tokens=self.settings.llm_max_output_tokens_melody,
+                            temperature=self.settings.llm_temperature,
+                            response_format={"type": "json_object"},
+                        ),
                     )
                     resp.raise_for_status()
                     data = read_bounded_json(resp)
@@ -130,11 +134,12 @@ class GeminiMelodyProvider:
                         json={
                             "systemInstruction": {"parts": [{"text": _MELODY_SYSTEM_PROMPT}]},
                             "contents": [{"parts": [{"text": prompt}]}],
-                            "generationConfig": {
-                                "responseMimeType": "application/json",
-                                "temperature": self.settings.llm_temperature,
-                                "maxOutputTokens": self.settings.llm_max_output_tokens_melody,
-                            },
+                            "generationConfig": build_gemini_generation_config(
+                                self.settings.gemini_model,
+                                max_output_tokens=self.settings.llm_max_output_tokens_melody,
+                                temperature=self.settings.llm_temperature,
+                                response_mime_type="application/json",
+                            ),
                         },
                     )
                     resp.raise_for_status()
@@ -148,7 +153,9 @@ class GeminiMelodyProvider:
                             self.last_token_usage.completion_tokens,
                             self.last_token_usage.total_tokens,
                         )
-                    return str(data["candidates"][0]["content"]["parts"][0]["text"])
+                    return extract_gemini_response_text(data, require_complete=True)
+            except ProviderOutputError:
+                raise
             except httpx.HTTPStatusError as exc:
                 last_err = exc
                 if exc.response.status_code in _NON_RETRYABLE_STATUS_CODES:
@@ -305,4 +312,4 @@ class MelodyGeneratorService:
 
         raise ValueError(
             f"Melody validation failed after {self.max_retries + 1} attempts: {last_error}"
-        )
+        ) from last_error

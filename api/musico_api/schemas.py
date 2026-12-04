@@ -246,7 +246,7 @@ class TokenUsageRead(BaseModel):
 
 
 class AiProviderStatusItem(BaseModel):
-    provider: Literal["openai", "gemini"]
+    provider: Literal["openai", "gemini", "lyria", "elevenlabs"]
     configured: bool
     model: str
     last_ok: bool | None = None
@@ -257,24 +257,32 @@ class AiProviderStatusItem(BaseModel):
 
 class AiStatusResponse(BaseModel):
     llm_provider: str
+    music_provider: str = "auto"
     openai_configured: bool
     gemini_configured: bool
+    lyria_configured: bool = False
+    elevenlabs_configured: bool = False
     providers: list[AiProviderStatusItem]
 
 
 class AiProviderTestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["openai", "gemini", "all"] = "all"
+    provider: Literal["openai", "gemini", "lyria", "elevenlabs", "all"] = "all"
 
 
 class AiProviderTestItem(BaseModel):
-    provider: Literal["openai", "gemini"]
+    provider: Literal["openai", "gemini", "lyria", "elevenlabs"]
     configured: bool
     ok: bool
     model: str
     latency_ms: int
     error: str | None = None
+    http_status: int | None = None
+    error_type: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    hint: str | None = None
 
 
 class AiProviderTestResponse(BaseModel):
@@ -855,6 +863,18 @@ class AiArrangementSectionRead(BaseModel):
     parts_data: list[AiSectionPartDataRead] = Field(default_factory=list)
 
 
+class AiGeneratedAudioRead(BaseModel):
+    audio_base64: str
+    mime_type: str
+    sample_rate_hz: int
+    channels: int = 2
+    duration_s: float
+    provider: str
+    model: str
+    structure_notes: str | None = None
+    external_song_id: str | None = None
+
+
 class BeatGenerateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -870,6 +890,7 @@ class BeatGenerateRequest(BaseModel):
     include_bass: bool = True
     include_melody: bool = True
     scale_lock: bool = True
+    generate_audio: bool = True
 
     @field_validator("prompt", "key", mode="before")
     @classmethod
@@ -893,6 +914,7 @@ class BeatGenerateResponse(BaseModel):
     suggested_bpm: int | None = None
     suggested_key: str | None = None
     style_profile: str | None = None
+    generated_audio: AiGeneratedAudioRead | None = None
     provider: str
     model: str | None = None
     used_fallback: bool = False

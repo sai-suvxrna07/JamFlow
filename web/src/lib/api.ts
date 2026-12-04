@@ -294,8 +294,10 @@ export interface TokenUsage {
   total_tokens: number;
 }
 
+export type AiProviderKey = "openai" | "gemini" | "lyria" | "elevenlabs";
+
 export interface AiProviderStatusItem {
-  provider: "openai" | "gemini";
+  provider: AiProviderKey;
   configured: boolean;
   model: string;
   last_ok: boolean | null;
@@ -306,18 +308,26 @@ export interface AiProviderStatusItem {
 
 export interface AiStatusResponse {
   llm_provider: string;
+  music_provider?: string;
   openai_configured: boolean;
   gemini_configured: boolean;
+  lyria_configured?: boolean;
+  elevenlabs_configured?: boolean;
   providers: AiProviderStatusItem[];
 }
 
 export interface AiProviderTestItem {
-  provider: "openai" | "gemini";
+  provider: AiProviderKey;
   configured: boolean;
   ok: boolean;
   model: string;
   latency_ms: number;
   error: string | null;
+  http_status?: number | null;
+  error_type?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  hint?: string | null;
 }
 
 export interface AiProviderTestResponse {
@@ -375,7 +385,7 @@ export function getAiStatus(accessToken: string): Promise<AiStatusResponse> {
 
 export function testAiProviders(
   accessToken: string,
-  provider: "openai" | "gemini" | "all" = "all",
+  provider: AiProviderKey | "all" = "all",
 ): Promise<AiProviderTestResponse> {
   return apiRequest<AiProviderTestResponse>("/api/ai/test", accessToken, {
     method: "POST",
@@ -828,6 +838,18 @@ export interface AiArrangementSection {
   parts_data: AiSectionPartData[];
 }
 
+export interface AiGeneratedAudio {
+  audio_base64: string;
+  mime_type: string;
+  sample_rate_hz: number;
+  channels: number;
+  duration_s: number;
+  provider: string;
+  model: string;
+  structure_notes?: string | null;
+  external_song_id?: string | null;
+}
+
 export interface BeatGenerateInput {
   project_id?: string | null;
   prompt: string;
@@ -841,6 +863,7 @@ export interface BeatGenerateInput {
   include_bass?: boolean;
   include_melody?: boolean;
   scale_lock?: boolean;
+  generate_audio?: boolean;
 }
 
 export interface BeatGenerateResponse {
@@ -854,6 +877,7 @@ export interface BeatGenerateResponse {
   suggested_bpm?: number | null;
   suggested_key?: string | null;
   style_profile?: string | null;
+  generated_audio?: AiGeneratedAudio | null;
   provider: string;
   model?: string | null;
   used_fallback?: boolean;

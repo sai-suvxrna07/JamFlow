@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
@@ -29,7 +30,11 @@ from musico_api.providers.presets_catalog import (
     pick_preset_for_role,
 )
 from musico_api.providers.provider_status import (
+    ProviderOutputError,
+    build_gemini_generation_config,
+    build_openai_chat_payload,
     build_provider_client,
+    extract_gemini_response_text,
     read_bounded_json,
     sanitize_error_text,
 )
@@ -47,7 +52,7 @@ FillMode = Literal["vertical", "horizontal"]
 FALLBACK_PROVIDER_NAME = "rule-based-fallback"
 ESTIMATED_LLM_BEAT_FILL_COST_USD = 0.0006
 
-# Approximate blended $/token for gpt-4o-mini and gemini-2.5-flash
+# Approximate blended $/token for gpt-6-luna and gemini-3.5-flash-lite
 _INPUT_USD_PER_TOKEN = 0.15 / 1_000_000
 _OUTPUT_USD_PER_TOKEN = 0.60 / 1_000_000
 
@@ -346,14 +351,22 @@ def _normalize_raw_payload_dict(
 ) -> tuple[dict[str, Any], Any]:
     """Translate compact LLM wire JSON (or legacy verbose JSON) into RawBeatFillPayload shape."""
     if not isinstance(parsed_obj, dict):
-        raise ValueError("Expected top-level JSON object.")
+        raise ProviderOutputError(
+            "Expected top-level JSON object.",
+            error_kind="schema_error",
+            parse_error_type="NonObjectJsonError",
+        )
 
     effective_plan = plan or parse_prompt_music_plan(prompt, genre)
     pattern_name = parsed_obj.get("pattern_name") or parsed_obj.get("name") or "AI Pattern"
     swing = parsed_obj.get("swing", parsed_obj.get("sw", effective_plan.style.swing))
     raw_parts = parsed_obj.get("parts") or parsed_obj.get("p")
     if not isinstance(raw_parts, list) or not raw_parts:
-        raise ValueError("Missing non-empty 'parts' array.")
+        raise ProviderOutputError(
+            "Missing non-empty 'parts' array.",
+            error_kind="schema_error",
+            parse_error_type="MissingPartsError",
+        )
 
     raw_arr = parsed_obj.get("arr") or parsed_obj.get("arrangement")
 
@@ -467,6 +480,64 @@ def _normalize_raw_payload_dict(
     )
 
 
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\r?\n?([\s\S]*?)```", re.IGNORECASE)
+_OPENING_FENCE_RE = re.compile(r"^```(?:json)?\s*\r?\n?", re.IGNORECASE)
+_MAX_EMBEDDED_OBJECT_SCANS = 5
+
+
+def _parse_json_object_tolerant(raw_json: str) -> Any:
+    """Parse JSON tolerating markdown code fences and leading/trailing prose."""
+    text = raw_json.lstrip("\ufeff").strip()
+    if not text:
+        raise ProviderOutputError(
+            "Invalid JSON syntax: empty response.",
+            error_kind="parse_error",
+            parse_error_type="JSONDecodeError",
+        )
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as orig_exc:
+        first_err = orig_exc
+
+    for match in _JSON_FENCE_RE.finditer(text):
+        candidate = match.group(1).strip()
+        if not candidate:
+            continue
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+
+    if text.startswith("```"):
+        unfenced = _OPENING_FENCE_RE.sub("", text).strip()
+        if unfenced:
+            try:
+                return json.loads(unfenced)
+            except json.JSONDecodeError:
+                pass
+
+    decoder = json.JSONDecoder()
+    search_start = 0
+    for _ in range(_MAX_EMBEDDED_OBJECT_SCANS):
+        brace_idx = text.find("{", search_start)
+        if brace_idx < 0:
+            break
+        try:
+            obj, _end = decoder.raw_decode(text, brace_idx)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        search_start = brace_idx + 1
+
+    raise ProviderOutputError(
+        f"Invalid JSON syntax: {first_err.msg}",
+        error_kind="parse_error",
+        parse_error_type="JSONDecodeError",
+    ) from first_err
+
+
 def validate_and_normalize_beat_fill(
     raw_json: str,
     *,
@@ -479,15 +550,7 @@ def validate_and_normalize_beat_fill(
     song_bars: int | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Strictly validate raw JSON into normalized DAW channel parts + arrangement."""
-    text = raw_json.strip()
-    if text.startswith("```"):
-        lines = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
-        text = "\n".join(lines).strip()
-
-    try:
-        parsed_obj = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid JSON syntax: {exc}") from exc
+    parsed_obj = _parse_json_object_tolerant(raw_json)
 
     bpb = beats_per_bar_for_sig(time_signature)
     max_beats = round(bars * bpb, 4)
@@ -501,7 +564,11 @@ def validate_and_normalize_beat_fill(
     try:
         model = RawBeatFillPayload.model_validate(translated)
     except ValidationError as exc:
-        raise ValueError(f"Schema validation failed: {exc.errors()[0]['msg']}") from exc
+        raise ProviderOutputError(
+            f"Schema validation failed: {exc.errors()[0]['msg']}",
+            error_kind="schema_error",
+            parse_error_type="ValidationError",
+        ) from exc
 
     warnings: list[str] = []
     normalized_parts: list[dict[str, Any]] = []
@@ -534,7 +601,11 @@ def validate_and_normalize_beat_fill(
 
         has_activity = any(s["active"] for s in steps) or len(norm_notes) > 0
         if not has_activity:
-            raise ValueError(f"Generated part '{part.name}' has neither active steps nor notes.")
+            raise ProviderOutputError(
+                f"Generated part '{part.name}' has neither active steps nor notes.",
+                error_kind="schema_error",
+                parse_error_type="EmptyPartError",
+            )
 
         normalized_parts.append(
             {
@@ -671,7 +742,9 @@ def _extract_gemini_usage(data: dict[str, Any]) -> TokenUsage | None:
     if not isinstance(usage, dict):
         return None
     prompt_tokens = int(usage.get("promptTokenCount") or 0)
-    completion_tokens = int(usage.get("candidatesTokenCount") or 0)
+    candidates_tokens = int(usage.get("candidatesTokenCount") or 0)
+    thoughts_tokens = int(usage.get("thoughtsTokenCount") or 0)
+    completion_tokens = candidates_tokens + thoughts_tokens
     total_tokens = int(usage.get("totalTokenCount") or (prompt_tokens + completion_tokens))
     if prompt_tokens == 0 and completion_tokens == 0 and total_tokens == 0:
         return None
@@ -714,16 +787,16 @@ class OpenAIBeatFillProvider:
                     resp = client.post(
                         "https://api.openai.com/v1/chat/completions",
                         headers={"Authorization": f"Bearer {self.settings.openai_api_key}"},
-                        json={
-                            "model": self.settings.openai_model,
-                            "response_format": {"type": "json_object"},
-                            "messages": [
+                        json=build_openai_chat_payload(
+                            self.settings.openai_model,
+                            messages=[
                                 {"role": "system", "content": _BEAT_FILL_SYSTEM_PROMPT},
                                 {"role": "user", "content": prompt},
                             ],
-                            "temperature": self.settings.llm_temperature,
-                            "max_tokens": self.settings.llm_max_output_tokens_beat,
-                        },
+                            max_tokens=self.settings.llm_max_output_tokens_beat,
+                            temperature=self.settings.llm_temperature,
+                            response_format={"type": "json_object"},
+                        ),
                     )
                     resp.raise_for_status()
                     data = read_bounded_json(resp)
@@ -776,11 +849,12 @@ class GeminiBeatFillProvider:
                         json={
                             "systemInstruction": {"parts": [{"text": _BEAT_FILL_SYSTEM_PROMPT}]},
                             "contents": [{"parts": [{"text": prompt}]}],
-                            "generationConfig": {
-                                "responseMimeType": "application/json",
-                                "temperature": self.settings.llm_temperature,
-                                "maxOutputTokens": self.settings.llm_max_output_tokens_beat,
-                            },
+                            "generationConfig": build_gemini_generation_config(
+                                self.settings.gemini_model,
+                                max_output_tokens=self.settings.llm_max_output_tokens_beat,
+                                temperature=self.settings.llm_temperature,
+                                response_mime_type="application/json",
+                            ),
                         },
                     )
                     resp.raise_for_status()
@@ -795,7 +869,9 @@ class GeminiBeatFillProvider:
                             self.last_token_usage.completion_tokens,
                             self.last_token_usage.total_tokens,
                         )
-                    return str(data["candidates"][0]["content"]["parts"][0]["text"])
+                    return extract_gemini_response_text(data, require_complete=True)
+            except ProviderOutputError:
+                raise
             except httpx.HTTPStatusError as exc:
                 last_err = exc
                 if exc.response.status_code in _NON_RETRYABLE_STATUS_CODES:
@@ -1814,4 +1890,4 @@ class BeatFillService:
 
         raise ValueError(
             f"AI {req.mode} failed schema validation after {self.max_attempts} attempts: {last_err}"
-        )
+        ) from last_err
