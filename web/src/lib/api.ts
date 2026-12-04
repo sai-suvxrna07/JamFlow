@@ -113,6 +113,46 @@ export function getApiBaseUrl(): string {
   return (import.meta.env.VITE_API_URL || DEFAULT_API_URL).replace(/\/+$/, "");
 }
 
+const VALIDATION_LOC_PREFIXES = new Set(["body", "query", "path", "header", "cookie"]);
+
+export function formatApiErrorDetail(detail: unknown, status: number): string {
+  if (typeof detail === "string") {
+    const trimmed = detail.trim();
+    return trimmed || `HTTP ${status}`;
+  }
+  if (Array.isArray(detail)) {
+    const messages: string[] = [];
+    for (const item of detail) {
+      if (typeof item === "string") {
+        const trimmed = item.trim();
+        if (trimmed) messages.push(trimmed);
+        continue;
+      }
+      if (!item || typeof item !== "object") continue;
+      const entry = item as { loc?: unknown; msg?: unknown };
+      const rawLoc = Array.isArray(entry.loc) ? entry.loc.map((seg) => String(seg)) : [];
+      const fieldParts =
+        rawLoc.length > 1 && VALIDATION_LOC_PREFIXES.has(rawLoc[0] ?? "")
+          ? rawLoc.slice(1)
+          : rawLoc;
+      const field = fieldParts.join(".");
+      const rawMsg = typeof entry.msg === "string" ? entry.msg.trim() : "";
+      const cleanMsg = rawMsg.replace(/^Value error,\s*/i, "");
+      if (field && cleanMsg) {
+        messages.push(`${field}: ${cleanMsg}`);
+      } else if (cleanMsg) {
+        messages.push(cleanMsg);
+      } else if (field) {
+        messages.push(`Invalid ${field}`);
+      }
+    }
+    if (messages.length > 0) {
+      return messages.join("; ");
+    }
+  }
+  return `HTTP ${status}`;
+}
+
 export async function apiRequest<T>(
   path: string,
   accessToken: string,
@@ -170,9 +210,7 @@ export async function apiRequest<T>(
     let detail = `HTTP ${response.status}`;
     try {
       const data = (await response.json()) as { detail?: unknown };
-      if (typeof data.detail === "string") {
-        detail = data.detail;
-      }
+      detail = formatApiErrorDetail(data.detail, response.status);
     } catch {
       // Keep status fallback when response is not JSON.
     }
@@ -708,6 +746,30 @@ export function saveDawProject(
 export type AiBeatGenre = "trap" | "lofi" | "house" | "boom_bap" | "pop" | "rnb" | "edm";
 export type AiFillMode = "vertical" | "horizontal";
 export type AiRole = "drums" | "bass" | "chords" | "lead" | "pad";
+
+export const MAX_AI_PROMPT_CHARS = 4000;
+
+export const BEAT_GENRE_OPTIONS: ReadonlyArray<{ id: AiBeatGenre; label: string }> = [
+  { id: "trap", label: "Trap" },
+  { id: "lofi", label: "Lo-Fi" },
+  { id: "house", label: "House" },
+  { id: "boom_bap", label: "Boom Bap" },
+  { id: "pop", label: "Pop" },
+  { id: "rnb", label: "R&B" },
+  { id: "edm", label: "EDM" },
+];
+
+export const BEAT_SONG_LENGTH_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
+  { value: 48, label: "Full Song · 48 bars (Default)" },
+  { value: 32, label: "Compact Song · 32 bars" },
+  { value: 64, label: "Extended Song · 64 bars" },
+  { value: 4, label: "Single Loop · 4 bars" },
+  { value: 2, label: "Short Loop · 2 bars (32 steps)" },
+];
+
+export function computeBeatMotifBars(songBars: number): number {
+  return songBars <= 4 ? Math.max(1, Math.floor(songBars)) : 4;
+}
 
 export interface BarChordSummary {
   bar: number;

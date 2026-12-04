@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   ApiError,
+  formatApiErrorDetail,
   generateBeat,
   generateMelody,
   getAiStatus,
@@ -199,5 +200,49 @@ describe("Phase 3 AI melody and chords client flow", () => {
     const testRes = await testAiProviders("test-token", "all");
     expect(testRes.results[0]?.ok).toBe(true);
     expect(testRes.results[1]?.error).toContain("HTTP 403");
+  });
+
+  it("formats FastAPI 422 validation error arrays with field names instead of bare HTTP 422", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: [
+              {
+                type: "string_too_long",
+                loc: ["body", "prompt"],
+                msg: "String should have at most 4000 characters",
+              },
+            ],
+          }),
+          { status: 422, headers: { "Content-Type": "application/json" } },
+        ),
+      ),
+    );
+
+    await expect(
+      generateBeat("test-token", {
+        prompt: "a".repeat(4001),
+        genre: "boom_bap",
+        bars: 2,
+      }),
+    ).rejects.toMatchObject({
+      name: "ApiError",
+      status: 422,
+      message: "prompt: String should have at most 4000 characters",
+    });
+
+    expect(
+      formatApiErrorDetail(
+        [
+          { loc: ["body", "prompt"], msg: "Value error, Must not be blank." },
+          { loc: ["body", "song_bars"], msg: "Input should be less than or equal to 64" },
+        ],
+        422,
+      ),
+    ).toBe("prompt: Must not be blank.; song_bars: Input should be less than or equal to 64");
+    expect(formatApiErrorDetail("Custom server error", 422)).toBe("Custom server error");
+    expect(formatApiErrorDetail(null, 422)).toBe("HTTP 422");
   });
 });

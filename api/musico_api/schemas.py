@@ -9,6 +9,7 @@ MAX_WORKSPACE_JSON_BYTES = 1_000_000
 MAX_INSTRUMENT_JSON_BYTES = 64_000
 MAX_EFFECT_PARAMS_BYTES = 8_000
 MAX_NOTES_PER_CLIP = 4096
+MAX_AI_PROMPT_CHARS = 4000
 _ALLOWED_URL_SCHEMES = {"http", "https", "blob", "local"}
 
 
@@ -858,17 +859,27 @@ class BeatGenerateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     project_id: uuid.UUID | None = None
-    prompt: str = Field(min_length=2, max_length=300)
+    prompt: str = Field(min_length=2, max_length=MAX_AI_PROMPT_CHARS)
     genre: str = Field(default="hiphop", min_length=2, max_length=40)
     key: str = Field(default="A minor", min_length=1, max_length=32)
     bpm: int = Field(default=120, ge=20, le=300)
     bars: int = Field(default=4, ge=1, le=8)
-    song_bars: int = Field(default=48, ge=4, le=64)
+    song_bars: int = Field(default=48, ge=1, le=64)
     auto_style_tempo_key: bool = True
     time_signature: str = Field(default="4/4", min_length=3, max_length=16)
     include_bass: bool = True
     include_melody: bool = True
     scale_lock: bool = True
+
+    @field_validator("prompt", "key", mode="before")
+    @classmethod
+    def strip_beat_strings(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                raise ValueError("Must not be blank.")
+            return cleaned
+        return value
 
 
 class BeatGenerateResponse(BaseModel):
@@ -899,7 +910,7 @@ class FillGenerateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     project_id: uuid.UUID | None = None
-    prompt: str = Field(min_length=2, max_length=300)
+    prompt: str = Field(min_length=2, max_length=MAX_AI_PROMPT_CHARS)
     genre: str = Field(default="modern", min_length=2, max_length=40)
     key: str = Field(default="C major", min_length=1, max_length=32)
     bpm: int = Field(default=120, ge=20, le=300)
@@ -913,6 +924,16 @@ class FillGenerateRequest(BaseModel):
     channels: list[dict[str, object]] = Field(default_factory=list, max_length=128)
     patterns: list[dict[str, object]] = Field(default_factory=list, max_length=256)
     playlist_lanes: list[dict[str, object]] = Field(default_factory=list, max_length=128)
+
+    @field_validator("prompt", "key", mode="before")
+    @classmethod
+    def strip_fill_strings(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                raise ValueError("Must not be blank.")
+            return cleaned
+        return value
 
     @model_validator(mode="after")
     def validate_bar_range(self) -> "FillGenerateRequest":

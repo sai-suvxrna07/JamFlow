@@ -2,6 +2,9 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 
 import {
+  BEAT_GENRE_OPTIONS,
+  BEAT_SONG_LENGTH_OPTIONS,
+  MAX_AI_PROMPT_CHARS,
   type AiBeatGenre,
   type AiFillMode,
   type AiGeneratedPart,
@@ -13,6 +16,7 @@ import {
   type FillGenerateResponse,
   type QuotaInfo,
   type TokenUsage,
+  computeBeatMotifBars,
   generateBeat,
   generateContextFill,
   getAiStatus,
@@ -32,15 +36,8 @@ const auth = useAuthStore();
 const timeline = useTimelineStore();
 const daw = useDawStore();
 
-const GENRES: Array<{ id: AiBeatGenre; label: string }> = [
-  { id: "trap", label: "Trap" },
-  { id: "lofi", label: "Lo-Fi" },
-  { id: "house", label: "House" },
-  { id: "boom_bap", label: "Boom Bap" },
-  { id: "pop", label: "Pop" },
-  { id: "rnb", label: "R&B" },
-  { id: "edm", label: "EDM" },
-];
+const GENRES = BEAT_GENRE_OPTIONS;
+const SONG_LENGTHS = BEAT_SONG_LENGTH_OPTIONS;
 
 const ROLES: Array<{ id: AiRole; label: string }> = [
   { id: "drums", label: "Drums" },
@@ -192,11 +189,15 @@ async function onGenerateBeat(): Promise<void> {
   beatAppliedNotice.value = null;
   daw.stopAiPreview();
 
-  const motifBars = beatSongBars.value <= 4 ? Math.max(1, beatSongBars.value) : 4;
+  const motifBars = computeBeatMotifBars(beatSongBars.value);
+  const cleanedPrompt = (beatPrompt.value.trim() || `${beatGenre.value} groove`).slice(
+    0,
+    MAX_AI_PROMPT_CHARS,
+  );
   try {
     const res = await generateBeat(auth.accessToken, {
       project_id: daw.projectId,
-      prompt: beatPrompt.value.trim() || `${beatGenre.value} groove`,
+      prompt: cleanedPrompt,
       genre: beatGenre.value,
       key: projectKey.value,
       bpm: projectBpm.value,
@@ -280,11 +281,15 @@ async function onGenerateFill(): Promise<void> {
   fillBarStart.value = start;
   fillBarEnd.value = end;
 
+  const cleanedFillPrompt = (fillPrompt.value.trim() || `fill ${fillRoles.value.join(", ")}`).slice(
+    0,
+    MAX_AI_PROMPT_CHARS,
+  );
   try {
     const snapshot = daw.serializeContextSnapshot();
     const res = await generateContextFill(auth.accessToken, {
       project_id: daw.projectId,
-      prompt: fillPrompt.value.trim() || `fill ${fillRoles.value.join(", ")}`,
+      prompt: cleanedFillPrompt,
       genre: fillGenre.value,
       key: projectKey.value,
       bpm: projectBpm.value,
@@ -482,10 +487,16 @@ onUnmounted(() => {
       </div>
 
       <label class="control-block">
-        <span class="field-label">Beat Prompt</span>
+        <span class="field-label-row">
+          <span class="field-label">Beat Prompt</span>
+          <span class="char-counter" data-testid="beat-prompt-counter">
+            {{ beatPrompt.length }} / {{ MAX_AI_PROMPT_CHARS }}
+          </span>
+        </span>
         <textarea
           v-model="beatPrompt"
           rows="2"
+          :maxlength="MAX_AI_PROMPT_CHARS"
           class="prompt-input"
           data-testid="beat-prompt-input"
           placeholder="Describe the vibe, groove, drums, bass, and lead..."
@@ -496,10 +507,9 @@ onUnmounted(() => {
         <label class="mini-field">
           <span>Song Length</span>
           <select v-model.number="beatSongBars" class="select-input" data-testid="beat-bars-select">
-            <option :value="48">Full Song · 48 bars (Default)</option>
-            <option :value="32">Compact Song · 32 bars</option>
-            <option :value="64">Extended Song · 64 bars</option>
-            <option :value="4">Single Loop · 4 bars</option>
+            <option v-for="opt in SONG_LENGTHS" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </option>
           </select>
         </label>
         <label class="check-field">
@@ -709,10 +719,16 @@ onUnmounted(() => {
       </div>
 
       <label class="control-block">
-        <span class="field-label">Direction / Prompt</span>
+        <span class="field-label-row">
+          <span class="field-label">Direction / Prompt</span>
+          <span class="char-counter" data-testid="fill-prompt-counter">
+            {{ fillPrompt.length }} / {{ MAX_AI_PROMPT_CHARS }}
+          </span>
+        </span>
         <textarea
           v-model="fillPrompt"
           rows="2"
+          :maxlength="MAX_AI_PROMPT_CHARS"
           class="prompt-input"
           data-testid="fill-prompt-input"
           placeholder="e.g., Add syncopated drums and warm sub-bass that follow my piano chords..."
@@ -1067,12 +1083,25 @@ onUnmounted(() => {
   gap: 0.3rem;
 }
 
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
 .field-label {
   font-size: 0.72rem;
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--daw-text-muted, #94a3b8);
   font-weight: 600;
+}
+
+.char-counter {
+  font-size: 0.68rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--daw-text-muted, #94a3b8);
 }
 
 .chip-row {
