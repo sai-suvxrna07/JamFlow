@@ -2,36 +2,57 @@ from __future__ import annotations
 
 import base64
 import logging
-import re
 import time
+import uuid
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from musico_api.auth import AuthenticatedUser, get_authed_db, get_current_user
 from musico_api.config import Settings
+from musico_api.db import open_rls_session
 from musico_api.models import AiGeneration, Channel, Pattern, PlaylistLane, Project
-from musico_api.providers.base import ChordRequest, MelodyRequest, MelodyResult
+from musico_api.providers.base import ChordRequest, MelodyRequest, MelodyResult, TokenUsage
 from musico_api.providers.beat_fill import (
+    FALLBACK_PROVIDER_NAME,
+    BeatFillProvider,
     BeatFillRequest,
     BeatFillResult,
     BeatFillService,
     RuleBasedMockBeatFillProvider,
-    select_beat_fill_provider,
+    select_beat_fill_providers,
 )
 from musico_api.providers.chords import Music21ChordProvider
 from musico_api.providers.context import AnalyzedProjectContext, ProjectContextAnalyzer
 from musico_api.providers.melody import (
     MelodyGeneratorService,
+    MelodyProvider,
     RuleBasedMockMelodyProvider,
-    select_melody_provider,
+    select_melody_providers,
 )
-from musico_api.quota import consume_generation_quota, get_quota_status
+from musico_api.providers.provider_status import (
+    ProviderHealthStore,
+    ProviderKey,
+    extract_model_name,
+    ping_provider,
+    sanitize_error_text,
+    summarize_provider_error,
+)
+from musico_api.providers.style_engine import parse_prompt_music_plan
+from musico_api.quota import QuotaStatus, consume_generation_quota, get_quota_status
 from musico_api.schemas import (
+    AiArrangementSectionRead,
     AiGeneratedPartRead,
+    AiProviderStatusItem,
+    AiProviderTestItem,
+    AiProviderTestRequest,
+    AiProviderTestResponse,
+    AiStatusResponse,
     AnalyzedContextRead,
     BarChordSummaryRead,
     BeatGenerateRequest,
@@ -44,20 +65,238 @@ from musico_api.schemas import (
     MelodyGenerateRequest,
     MelodyGenerateResponse,
     QuotaRead,
+    TokenUsageRead,
 )
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/ai", tags=["ai"])
 
-_SENSITIVE_KEY_PARAM_RE = re.compile(r"([?&]key=)[^&\s'\"]+", re.IGNORECASE)
-
-
-def _sanitize_error_for_log(exc: Exception) -> str:
-    return _SENSITIVE_KEY_PARAM_RE.sub(r"\1[REDACTED]", str(exc))
-
 
 def _get_settings(request: Request) -> Settings:
     return request.app.state.settings
+
+
+def _get_health_store(request: Request) -> ProviderHealthStore:
+    store = getattr(request.app.state, "ai_provider_health", None)
+    if not isinstance(store, ProviderHealthStore):
+        store = ProviderHealthStore()
+        request.app.state.ai_provider_health = store
+    return store
+
+
+@contextmanager
+def _separate_rls_tx(
+    user_id: uuid.UUID,
+    cfg: Settings,
+) -> Generator[Session, None, None]:
+    """Run a short-lived committed RLS transaction independent of the request session."""
+    yield from open_rls_session(user_id=user_id, settings=cfg)
+
+
+def _consume_quota_durable(
+    db: Session,
+    user_id: uuid.UUID,
+    cfg: Settings,
+) -> QuotaStatus:
+    """Commit the quota charge separately so provider failures never roll it back."""
+    if isinstance(db, Session) and cfg.database_url:
+        with _separate_rls_tx(user_id, cfg) as tx_db:
+            return consume_generation_quota(tx_db, user_id, daily_limit=cfg.daily_generation_limit)
+    return consume_generation_quota(db, user_id, daily_limit=cfg.daily_generation_limit)
+
+
+def _persist_failed_generation(
+    db: Session,
+    user_id: uuid.UUID,
+    cfg: Settings,
+    row: AiGeneration,
+) -> None:
+    """Persist failed AI generation telemetry in a separate transaction that survives rollback."""
+    if isinstance(db, Session) and cfg.database_url:
+        try:
+            with _separate_rls_tx(user_id, cfg) as tx_db:
+                tx_db.add(row)
+                tx_db.flush()
+        except Exception as exc:
+            logger.warning("Failed to persist failed AI generation row: %s", type(exc).__name__)
+        return
+    db.add(row)
+    db.flush()
+
+
+def _assert_project_ownership(
+    db: Session,
+    user_id: uuid.UUID,
+    project_id: uuid.UUID | None,
+) -> None:
+    """Ensure a referenced project_id belongs to the authenticated user."""
+    if project_id is None:
+        return
+    owned_proj = db.scalar(
+        select(Project.id).where(Project.id == project_id, Project.owner_id == user_id)
+    )
+    if owned_proj is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project not found.",
+        )
+
+
+def _to_usage_read(usage: TokenUsage | None) -> TokenUsageRead | None:
+    if usage is None:
+        return None
+    return TokenUsageRead(
+        prompt_tokens=usage.prompt_tokens,
+        completion_tokens=usage.completion_tokens,
+        total_tokens=usage.total_tokens,
+    )
+
+
+def _usage_to_dict(usage: TokenUsage | None) -> dict[str, int] | None:
+    if usage is None:
+        return None
+    return {
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens,
+    }
+
+
+def _default_fallback_reason(cfg: Settings, failure_reasons: list[str]) -> str:
+    if failure_reasons:
+        return "; ".join(failure_reasons)
+    if cfg.llm_provider.strip().lower() == "mock":
+        return "LLM_PROVIDER is set to mock"
+    return "No OPENAI_API_KEY or GEMINI_API_KEY configured"
+
+
+def _is_fallback_provider(provider_name: str) -> bool:
+    return provider_name in (FALLBACK_PROVIDER_NAME, "mock")
+
+
+def _build_beat_fill_chain(
+    cfg: Settings, override_provider: BeatFillProvider | None
+) -> list[BeatFillProvider]:
+    llm_mode = cfg.llm_provider.strip().lower()
+    if override_provider is not None:
+        if llm_mode == "auto" and not _is_fallback_provider(override_provider.name):
+            return [override_provider, RuleBasedMockBeatFillProvider()]
+        return [override_provider]
+    return select_beat_fill_providers(cfg)
+
+
+def _build_melody_chain(
+    cfg: Settings, override_provider: MelodyProvider | None
+) -> list[MelodyProvider]:
+    llm_mode = cfg.llm_provider.strip().lower()
+    if override_provider is not None:
+        if llm_mode == "auto" and not _is_fallback_provider(override_provider.name):
+            return [override_provider, RuleBasedMockMelodyProvider()]
+        return [override_provider]
+    return select_melody_providers(cfg)
+
+
+def _run_beat_fill_with_failover(
+    *,
+    kind_label: str,
+    beat_req: BeatFillRequest,
+    cfg: Settings,
+    override_provider: BeatFillProvider | None,
+    health: ProviderHealthStore,
+) -> tuple[BeatFillResult, bool, str | None]:
+    """Execute BeatFill generation with OpenAI -> Gemini -> fallback failover in auto mode."""
+    llm_mode = cfg.llm_provider.strip().lower()
+    try:
+        chain = _build_beat_fill_chain(cfg, override_provider)
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"AI {kind_label} provider is misconfigured.",
+        ) from exc
+
+    failure_reasons: list[str] = []
+    failed_providers: list[str] = []
+    start_ns = time.monotonic_ns()
+
+    for idx, provider in enumerate(chain):
+        has_next = idx < len(chain) - 1
+        service = BeatFillService(provider)
+        attempt_start_ns = time.monotonic_ns()
+        try:
+            res = service.generate(beat_req)
+            elapsed_ms = int((time.monotonic_ns() - attempt_start_ns) / 1_000_000)
+            if not _is_fallback_provider(res.provider):
+                health.record(res.provider, ok=True, latency_ms=elapsed_ms, error=None)
+
+            used_fallback = _is_fallback_provider(res.provider)
+            warnings = list(res.warnings)
+            fallback_reason: str | None = None
+            if used_fallback:
+                fallback_reason = _default_fallback_reason(cfg, failure_reasons)
+                if failed_providers:
+                    warnings = [w for w in warnings if "because no OPENAI_API_KEY" not in w]
+                    warnings.append(
+                        f"Upstream AI provider ({', '.join(failed_providers)}) unavailable "
+                        f"({fallback_reason}); used built-in {kind_label} generator."
+                    )
+            elif failure_reasons:
+                warnings.append(
+                    f"Primary AI provider failed ({'; '.join(failure_reasons)}); "
+                    f"failed over to {res.provider}."
+                )
+
+            total_latency = int((time.monotonic_ns() - start_ns) / 1_000_000)
+            final = BeatFillResult(
+                pattern_name=res.pattern_name,
+                step_count=res.step_count,
+                length_beats=res.length_beats,
+                swing=res.swing,
+                parts=res.parts,
+                provider=res.provider,
+                attempts=res.attempts,
+                latency_ms=total_latency,
+                cost_estimate=res.cost_estimate,
+                warnings=warnings,
+                token_usage=res.token_usage,
+                arrangement_sections=res.arrangement_sections,
+                total_bars=res.total_bars,
+                style_profile=res.style_profile,
+            )
+            return final, used_fallback, fallback_reason
+        except (RuntimeError, httpx.HTTPError) as exc:
+            elapsed_ms = int((time.monotonic_ns() - attempt_start_ns) / 1_000_000)
+            reason = summarize_provider_error(provider.name, exc)
+            health.record(provider.name, ok=False, latency_ms=elapsed_ms, error=reason)
+            logger.warning(
+                "AI %s provider '%s' failed (mode=%s): %s",
+                kind_label,
+                provider.name,
+                llm_mode,
+                sanitize_error_text(str(exc)),
+            )
+            failure_reasons.append(reason)
+            failed_providers.append(provider.name)
+            if has_next and llm_mode == "auto":
+                continue
+            raise
+        except ValueError as exc:
+            elapsed_ms = int((time.monotonic_ns() - attempt_start_ns) / 1_000_000)
+            reason = summarize_provider_error(provider.name, exc)
+            health.record(provider.name, ok=False, latency_ms=elapsed_ms, error=reason)
+            logger.warning(
+                "AI %s provider '%s' returned invalid output (mode=%s): %s",
+                kind_label,
+                provider.name,
+                llm_mode,
+                sanitize_error_text(str(exc)),
+            )
+            failure_reasons.append(reason)
+            failed_providers.append(provider.name)
+            if has_next and llm_mode == "auto":
+                continue
+            raise
+
+    raise RuntimeError(f"All AI {kind_label} providers exhausted.")
 
 
 @router.get("/quota", response_model=QuotaRead)
@@ -71,6 +310,81 @@ def read_quota(
     return QuotaRead(date=qs.date, used=qs.used, limit=qs.limit, remaining=qs.remaining)
 
 
+@router.get("/status", response_model=AiStatusResponse)
+def read_ai_status(
+    request: Request,
+    user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+) -> AiStatusResponse:
+    del user
+    cfg = _get_settings(request)
+    health = _get_health_store(request)
+    openai_obs = health.get("openai")
+    gemini_obs = health.get("gemini")
+    openai_configured = bool(cfg.openai_api_key)
+    gemini_configured = bool(cfg.gemini_api_key)
+
+    return AiStatusResponse(
+        llm_provider=cfg.llm_provider.strip().lower(),
+        openai_configured=openai_configured,
+        gemini_configured=gemini_configured,
+        providers=[
+            AiProviderStatusItem(
+                provider="openai",
+                configured=openai_configured,
+                model=cfg.openai_model,
+                last_ok=openai_obs.last_ok,
+                last_latency_ms=openai_obs.last_latency_ms,
+                last_error=openai_obs.last_error,
+                last_checked_at=openai_obs.last_checked_at,
+            ),
+            AiProviderStatusItem(
+                provider="gemini",
+                configured=gemini_configured,
+                model=cfg.gemini_model,
+                last_ok=gemini_obs.last_ok,
+                last_latency_ms=gemini_obs.last_latency_ms,
+                last_error=gemini_obs.last_error,
+                last_checked_at=gemini_obs.last_checked_at,
+            ),
+        ],
+    )
+
+
+@router.post("/test", response_model=AiProviderTestResponse)
+def test_ai_providers(
+    request: Request,
+    user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    payload: Annotated[AiProviderTestRequest | None, Body()] = None,
+) -> AiProviderTestResponse:
+    del user
+    effective_payload = payload or AiProviderTestRequest()
+    cfg = _get_settings(request)
+    health = _get_health_store(request)
+    targets: list[ProviderKey] = (
+        ["openai", "gemini"]
+        if effective_payload.provider == "all"
+        else [effective_payload.provider]
+    )
+
+    items: list[AiProviderTestItem] = []
+    for target in targets:
+        res = ping_provider(target, cfg)
+        if res.configured:
+            health.record(target, ok=res.ok, latency_ms=res.latency_ms, error=res.error)
+        items.append(
+            AiProviderTestItem(
+                provider=res.provider,
+                configured=res.configured,
+                ok=res.ok,
+                model=res.model,
+                latency_ms=res.latency_ms,
+                error=res.error,
+            )
+        )
+
+    return AiProviderTestResponse(results=items)
+
+
 @router.post("/melody", response_model=MelodyGenerateResponse)
 def generate_melody(
     payload: MelodyGenerateRequest,
@@ -79,7 +393,8 @@ def generate_melody(
     db: Annotated[Session, Depends(get_authed_db)],
 ) -> MelodyGenerateResponse:
     cfg = _get_settings(request)
-    qs = consume_generation_quota(db, user.id, daily_limit=cfg.daily_generation_limit)
+    health = _get_health_store(request)
+    qs = _consume_quota_durable(db, user.id, cfg)
 
     llm_mode = cfg.llm_provider.lower().strip()
     melody_req = MelodyRequest(
@@ -91,48 +406,137 @@ def generate_melody(
     )
 
     override_provider = getattr(request.app.state, "melody_provider_override", None)
-    provider_name = getattr(override_provider, "name", llm_mode)
     try:
-        provider = override_provider or select_melody_provider(cfg)
-        provider_name = provider.name
-        service = MelodyGeneratorService(provider)
-        result = service.generate(melody_req)
-    except (RuntimeError, httpx.HTTPError) as exc:
-        logger.warning(
-            "AI melody provider '%s' failed (mode=%s): %s",
-            provider_name,
-            llm_mode,
-            _sanitize_error_for_log(exc),
-        )
-        if llm_mode == "auto" and provider_name != "mock":
-            fallback = MelodyGeneratorService(RuleBasedMockMelodyProvider()).generate(melody_req)
+        chain = _build_melody_chain(cfg, override_provider)
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI melody provider is misconfigured.",
+        ) from exc
+
+    failure_reasons: list[str] = []
+    failed_providers: list[str] = []
+    result: MelodyResult | None = None
+    used_fallback = False
+    fallback_reason: str | None = None
+
+    for idx, provider in enumerate(chain):
+        has_next = idx < len(chain) - 1
+        attempt_start_ns = time.monotonic_ns()
+        try:
+            service = MelodyGeneratorService(provider)
+            res = service.generate(melody_req)
+            elapsed_ms = int((time.monotonic_ns() - attempt_start_ns) / 1_000_000)
+            if not _is_fallback_provider(res.provider):
+                health.record(res.provider, ok=True, latency_ms=elapsed_ms, error=None)
+
+            used_fallback = _is_fallback_provider(res.provider)
+            warnings = list(res.warnings)
+            if used_fallback:
+                fallback_reason = _default_fallback_reason(cfg, failure_reasons)
+                if failed_providers:
+                    warnings = [w for w in warnings if "because no OPENAI_API_KEY" not in w]
+                    warnings.append(
+                        f"Upstream AI provider ({', '.join(failed_providers)}) unavailable "
+                        f"({fallback_reason}); used built-in melody generator."
+                    )
+            elif failure_reasons:
+                warnings.append(
+                    f"Primary AI provider failed ({'; '.join(failure_reasons)}); "
+                    f"failed over to {res.provider}."
+                )
+
             result = MelodyResult(
-                notes=fallback.notes,
-                midi_bytes=fallback.midi_bytes,
-                provider=fallback.provider,
-                attempts=fallback.attempts,
-                warnings=[
-                    f"Upstream AI provider ({provider_name}) unavailable; "
-                    "used built-in melody generator."
-                ],
+                notes=res.notes,
+                midi_bytes=res.midi_bytes,
+                provider=res.provider,
+                attempts=res.attempts,
+                warnings=warnings,
+                token_usage=res.token_usage,
             )
-        else:
+            break
+        except (RuntimeError, httpx.HTTPError) as exc:
+            elapsed_ms = int((time.monotonic_ns() - attempt_start_ns) / 1_000_000)
+            reason = summarize_provider_error(provider.name, exc)
+            health.record(provider.name, ok=False, latency_ms=elapsed_ms, error=reason)
+            logger.warning(
+                "AI melody provider '%s' failed (mode=%s): %s",
+                provider.name,
+                llm_mode,
+                sanitize_error_text(str(exc)),
+            )
+            failure_reasons.append(reason)
+            failed_providers.append(provider.name)
+            if has_next and llm_mode == "auto":
+                continue
+            _persist_failed_generation(
+                db,
+                user.id,
+                cfg,
+                AiGeneration(
+                    owner_id=user.id,
+                    project_id=None,
+                    kind="melody",
+                    provider=provider.name[:64],
+                    prompt=payload.prompt,
+                    attempts=1,
+                    valid=False,
+                    latency_ms=elapsed_ms,
+                    cost_estimate=0.0,
+                    metadata_json={"error": "upstream_provider_error"},
+                ),
+            )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="AI melody provider request failed. Please retry shortly.",
             ) from exc
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
-        ) from exc
+        except ValueError as exc:
+            elapsed_ms = int((time.monotonic_ns() - attempt_start_ns) / 1_000_000)
+            reason = summarize_provider_error(provider.name, exc)
+            health.record(provider.name, ok=False, latency_ms=elapsed_ms, error=reason)
+            logger.warning(
+                "AI melody provider '%s' returned invalid output (mode=%s): %s",
+                provider.name,
+                llm_mode,
+                sanitize_error_text(str(exc)),
+            )
+            failure_reasons.append(reason)
+            failed_providers.append(provider.name)
+            if has_next and llm_mode == "auto":
+                continue
+            _persist_failed_generation(
+                db,
+                user.id,
+                cfg,
+                AiGeneration(
+                    owner_id=user.id,
+                    project_id=None,
+                    kind="melody",
+                    provider=provider.name[:64],
+                    prompt=payload.prompt,
+                    attempts=2,
+                    valid=False,
+                    latency_ms=elapsed_ms,
+                    cost_estimate=0.0,
+                    metadata_json={"error": "invalid_provider_output"},
+                ),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="AI melody provider returned an invalid response. Please try again.",
+            ) from exc
 
+    assert result is not None
     return MelodyGenerateResponse(
         notes=result.notes,
         midi_base64=base64.b64encode(result.midi_bytes).decode("ascii"),
         provider=result.provider,
+        model=extract_model_name(result.provider),
+        used_fallback=used_fallback,
+        fallback_reason=fallback_reason,
         attempts=result.attempts,
         warnings=result.warnings,
+        usage=_to_usage_read(result.token_usage),
         quota=QuotaRead(date=qs.date, used=qs.used, limit=qs.limit, remaining=qs.remaining),
     )
 
@@ -147,7 +551,7 @@ def suggest_chords(
     cfg = _get_settings(request)
     quota_read: QuotaRead | None = None
     if payload.vary_with_llm:
-        qs = consume_generation_quota(db, user.id, daily_limit=cfg.daily_generation_limit)
+        qs = _consume_quota_durable(db, user.id, cfg)
         quota_read = QuotaRead(date=qs.date, used=qs.used, limit=qs.limit, remaining=qs.remaining)
 
     provider = Music21ChordProvider(settings=cfg)
@@ -161,9 +565,10 @@ def suggest_chords(
             )
         )
     except ValueError as exc:
+        logger.warning("Chord suggestion validation failed: %s", sanitize_error_text(str(exc)))
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
+            detail="Invalid key or chord progression parameters. Please check key, mood, and bars.",
         ) from exc
 
     return ChordSuggestResponse(
@@ -295,12 +700,29 @@ def generate_beat(
     db: Annotated[Session, Depends(get_authed_db)],
 ) -> BeatGenerateResponse:
     cfg = _get_settings(request)
-    qs = consume_generation_quota(db, user.id, daily_limit=cfg.daily_generation_limit)
+    health = _get_health_store(request)
+    _assert_project_ownership(db, user.id, payload.project_id)
+    qs = _consume_quota_durable(db, user.id, cfg)
+
+    plan = parse_prompt_music_plan(payload.prompt, payload.genre)
+    fields_set = payload.model_fields_set
+    effective_bpm = payload.bpm
+    if payload.auto_style_tempo_key and (
+        "bpm" not in fields_set or (plan.style_explicitly_matched and payload.bpm == 120)
+    ):
+        effective_bpm = plan.suggested_bpm
+
+    effective_key = payload.key
+    if payload.auto_style_tempo_key and (
+        "key" not in fields_set
+        or (plan.style_explicitly_matched and payload.key in ("A minor", "C major"))
+    ):
+        effective_key = plan.suggested_key
 
     analyzer = ProjectContextAnalyzer()
     ctx = analyzer.analyze(
-        key=payload.key,
-        bpm=payload.bpm,
+        key=effective_key,
+        bpm=effective_bpm,
         time_signature=payload.time_signature,
         bar_start=0,
         bar_end=payload.bars,
@@ -310,94 +732,84 @@ def generate_beat(
     if payload.include_bass:
         roles.append("bass")
     if payload.include_melody:
-        roles.append("lead")
+        roles.extend(["chords", "lead"])
+        if payload.song_bars >= 16 or plan.style.id in ("ovo_late_night", "rnb", "lofi", "edm"):
+            roles.append("pad")
+    for req_role in plan.required_roles:
+        if req_role not in roles:
+            roles.append(req_role)
 
-    llm_mode = cfg.llm_provider.lower().strip()
     override_provider = getattr(request.app.state, "beat_fill_provider_override", None)
-    provider = override_provider or select_beat_fill_provider(cfg)
-    service = BeatFillService(provider)
     beat_req = BeatFillRequest(
         mode="beat",
         prompt=payload.prompt,
         genre=payload.genre,
-        key=payload.key,
-        bpm=payload.bpm,
+        key=effective_key,
+        bpm=effective_bpm,
         bars=payload.bars,
         time_signature=payload.time_signature,
         scale_lock=payload.scale_lock,
         target_roles=roles,
         context=ctx,
+        song_bars=payload.song_bars,
     )
 
     start_ns = time.monotonic_ns()
     try:
-        result = service.generate(beat_req)
-    except (RuntimeError, httpx.HTTPError) as exc:
-        logger.warning(
-            "AI beat provider '%s' failed (mode=%s): %s",
-            provider.name,
-            llm_mode,
-            _sanitize_error_for_log(exc),
+        result, used_fallback, fallback_reason = _run_beat_fill_with_failover(
+            kind_label="beat",
+            beat_req=beat_req,
+            cfg=cfg,
+            override_provider=override_provider,
+            health=health,
         )
-        if llm_mode == "auto" and provider.name != "mock":
-            fallback = BeatFillService(RuleBasedMockBeatFillProvider()).generate(beat_req)
-            result = BeatFillResult(
-                pattern_name=fallback.pattern_name,
-                step_count=fallback.step_count,
-                length_beats=fallback.length_beats,
-                swing=fallback.swing,
-                parts=fallback.parts,
-                provider=fallback.provider,
-                attempts=fallback.attempts,
-                latency_ms=int((time.monotonic_ns() - start_ns) / 1_000_000),
-                cost_estimate=0.0,
-                warnings=[
-                    *fallback.warnings,
-                    f"Upstream AI provider ({provider.name}) unavailable; "
-                    "used built-in beat generator.",
-                ],
-            )
-        else:
-            elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
-            db.add(
-                AiGeneration(
-                    owner_id=user.id,
-                    project_id=payload.project_id,
-                    kind="beat",
-                    provider=provider.name,
-                    prompt=payload.prompt,
-                    attempts=1,
-                    valid=False,
-                    latency_ms=elapsed_ms,
-                    cost_estimate=0.0,
-                    metadata_json={"genre": payload.genre, "error": "upstream_provider_error"},
-                )
-            )
-            db.flush()
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="AI beat provider request failed. Please retry shortly.",
-            ) from exc
-    except ValueError as exc:
+    except (RuntimeError, httpx.HTTPError) as exc:
         elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
-        db.add(
+        provider_label = getattr(override_provider, "name", cfg.llm_provider)[:64]
+        _persist_failed_generation(
+            db,
+            user.id,
+            cfg,
             AiGeneration(
                 owner_id=user.id,
                 project_id=payload.project_id,
                 kind="beat",
-                provider=provider.name,
+                provider=provider_label,
                 prompt=payload.prompt,
-                attempts=service.max_attempts,
+                attempts=1,
                 valid=False,
                 latency_ms=elapsed_ms,
                 cost_estimate=0.0,
-                metadata_json={"genre": payload.genre, "error": str(exc)},
-            )
+                metadata_json={"genre": payload.genre, "error": "upstream_provider_error"},
+            ),
         )
-        db.flush()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI beat provider request failed. Please retry shortly.",
+        ) from exc
+    except ValueError as exc:
+        elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+        provider_label = getattr(override_provider, "name", cfg.llm_provider)[:64]
+        _persist_failed_generation(
+            db,
+            user.id,
+            cfg,
+            AiGeneration(
+                owner_id=user.id,
+                project_id=payload.project_id,
+                kind="beat",
+                provider=provider_label,
+                prompt=payload.prompt,
+                attempts=2,
+                valid=False,
+                latency_ms=elapsed_ms,
+                cost_estimate=0.0,
+                metadata_json={"genre": payload.genre, "error": "invalid_provider_output"},
+            ),
+        )
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
+            detail="AI beat provider returned an invalid response. Please try again.",
         ) from exc
 
     db.add(
@@ -405,7 +817,7 @@ def generate_beat(
             owner_id=user.id,
             project_id=payload.project_id,
             kind="beat",
-            provider=result.provider,
+            provider=result.provider[:64],
             prompt=payload.prompt,
             attempts=result.attempts,
             valid=True,
@@ -416,6 +828,9 @@ def generate_beat(
                 "bars": payload.bars,
                 "roles": roles,
                 "parts_count": len(result.parts),
+                "used_fallback": used_fallback,
+                "fallback_reason": fallback_reason,
+                "usage": _usage_to_dict(result.token_usage),
             },
         )
     )
@@ -427,10 +842,21 @@ def generate_beat(
         length_beats=result.length_beats,
         swing=result.swing,
         parts=[AiGeneratedPartRead.model_validate(p) for p in result.parts],
+        arrangement_sections=[
+            AiArrangementSectionRead.model_validate(s) for s in result.arrangement_sections
+        ],
+        total_bars=result.total_bars,
+        suggested_bpm=effective_bpm,
+        suggested_key=effective_key,
+        style_profile=result.style_profile or plan.style.id,
         provider=result.provider,
+        model=extract_model_name(result.provider),
+        used_fallback=used_fallback,
+        fallback_reason=fallback_reason,
         attempts=result.attempts,
         latency_ms=result.latency_ms,
         cost_estimate=result.cost_estimate,
+        usage=_to_usage_read(result.token_usage),
         warnings=result.warnings,
         context=_serialize_context(ctx),
         quota=QuotaRead(date=qs.date, used=qs.used, limit=qs.limit, remaining=qs.remaining),
@@ -445,7 +871,9 @@ def generate_context_fill(
     db: Annotated[Session, Depends(get_authed_db)],
 ) -> FillGenerateResponse:
     cfg = _get_settings(request)
-    qs = consume_generation_quota(db, user.id, daily_limit=cfg.daily_generation_limit)
+    health = _get_health_store(request)
+    _assert_project_ownership(db, user.id, payload.project_id)
+    qs = _consume_quota_durable(db, user.id, cfg)
 
     channels = payload.channels
     patterns = payload.patterns
@@ -468,10 +896,7 @@ def generate_context_fill(
     )
 
     bars = payload.bar_end - payload.bar_start
-    llm_mode = cfg.llm_provider.lower().strip()
     override_provider = getattr(request.app.state, "beat_fill_provider_override", None)
-    provider = override_provider or select_beat_fill_provider(cfg)
-    service = BeatFillService(provider)
     fill_req = BeatFillRequest(
         mode="fill",
         prompt=payload.prompt,
@@ -488,76 +913,66 @@ def generate_context_fill(
 
     start_ns = time.monotonic_ns()
     try:
-        result = service.generate(fill_req)
-    except (RuntimeError, httpx.HTTPError) as exc:
-        logger.warning(
-            "AI fill provider '%s' failed (mode=%s): %s",
-            provider.name,
-            llm_mode,
-            _sanitize_error_for_log(exc),
+        result, used_fallback, fallback_reason = _run_beat_fill_with_failover(
+            kind_label="fill",
+            beat_req=fill_req,
+            cfg=cfg,
+            override_provider=override_provider,
+            health=health,
         )
-        if llm_mode == "auto" and provider.name != "mock":
-            fallback = BeatFillService(RuleBasedMockBeatFillProvider()).generate(fill_req)
-            result = BeatFillResult(
-                pattern_name=fallback.pattern_name,
-                step_count=fallback.step_count,
-                length_beats=fallback.length_beats,
-                swing=fallback.swing,
-                parts=fallback.parts,
-                provider=fallback.provider,
-                attempts=fallback.attempts,
-                latency_ms=int((time.monotonic_ns() - start_ns) / 1_000_000),
-                cost_estimate=0.0,
-                warnings=[
-                    *fallback.warnings,
-                    f"Upstream AI provider ({provider.name}) unavailable; "
-                    "used built-in fill generator.",
-                ],
-            )
-        else:
-            elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
-            db.add(
-                AiGeneration(
-                    owner_id=user.id,
-                    project_id=payload.project_id,
-                    kind="fill",
-                    provider=provider.name,
-                    prompt=payload.prompt,
-                    attempts=1,
-                    valid=False,
-                    latency_ms=elapsed_ms,
-                    cost_estimate=0.0,
-                    metadata_json={
-                        "fill_mode": payload.fill_mode,
-                        "error": "upstream_provider_error",
-                    },
-                )
-            )
-            db.flush()
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="AI context fill provider request failed. Please retry shortly.",
-            ) from exc
-    except ValueError as exc:
+    except (RuntimeError, httpx.HTTPError) as exc:
         elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
-        db.add(
+        provider_label = getattr(override_provider, "name", cfg.llm_provider)[:64]
+        _persist_failed_generation(
+            db,
+            user.id,
+            cfg,
             AiGeneration(
                 owner_id=user.id,
                 project_id=payload.project_id,
                 kind="fill",
-                provider=provider.name,
+                provider=provider_label,
                 prompt=payload.prompt,
-                attempts=service.max_attempts,
+                attempts=1,
                 valid=False,
                 latency_ms=elapsed_ms,
                 cost_estimate=0.0,
-                metadata_json={"fill_mode": payload.fill_mode, "error": str(exc)},
-            )
+                metadata_json={
+                    "fill_mode": payload.fill_mode,
+                    "error": "upstream_provider_error",
+                },
+            ),
         )
-        db.flush()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI context fill provider request failed. Please retry shortly.",
+        ) from exc
+    except ValueError as exc:
+        elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+        provider_label = getattr(override_provider, "name", cfg.llm_provider)[:64]
+        _persist_failed_generation(
+            db,
+            user.id,
+            cfg,
+            AiGeneration(
+                owner_id=user.id,
+                project_id=payload.project_id,
+                kind="fill",
+                provider=provider_label,
+                prompt=payload.prompt,
+                attempts=2,
+                valid=False,
+                latency_ms=elapsed_ms,
+                cost_estimate=0.0,
+                metadata_json={
+                    "fill_mode": payload.fill_mode,
+                    "error": "invalid_provider_output",
+                },
+            ),
+        )
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
+            detail="AI context fill provider returned an invalid response. Please try again.",
         ) from exc
 
     db.add(
@@ -565,7 +980,7 @@ def generate_context_fill(
             owner_id=user.id,
             project_id=payload.project_id,
             kind="fill",
-            provider=result.provider,
+            provider=result.provider[:64],
             prompt=payload.prompt,
             attempts=result.attempts,
             valid=True,
@@ -578,6 +993,9 @@ def generate_context_fill(
                 "target_roles": list(payload.target_roles),
                 "detected_key": ctx.detected_key,
                 "parts_count": len(result.parts),
+                "used_fallback": used_fallback,
+                "fallback_reason": fallback_reason,
+                "usage": _usage_to_dict(result.token_usage),
             },
         )
     )
@@ -593,9 +1011,13 @@ def generate_context_fill(
         fill_mode=payload.fill_mode,
         parts=[AiGeneratedPartRead.model_validate(p) for p in result.parts],
         provider=result.provider,
+        model=extract_model_name(result.provider),
+        used_fallback=used_fallback,
+        fallback_reason=fallback_reason,
         attempts=result.attempts,
         latency_ms=result.latency_ms,
         cost_estimate=result.cost_estimate,
+        usage=_to_usage_read(result.token_usage),
         warnings=result.warnings,
         context=_serialize_context(ctx),
         quota=QuotaRead(date=qs.date, used=qs.used, limit=qs.limit, remaining=qs.remaining),

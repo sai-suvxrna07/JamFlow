@@ -221,7 +221,10 @@ def test_ai_endpoints_fallback_to_mock_in_auto_mode(monkeypatch: pytest.MonkeyPa
     assert beat_resp.status_code == 200
     assert beat_resp.headers.get("access-control-allow-origin") == origin
     beat_data = beat_resp.json()
-    assert beat_data["provider"] == "mock"
+    assert beat_data["provider"] == "rule-based-fallback"
+    assert beat_data["used_fallback"] is True
+    assert beat_data["fallback_reason"] is not None
+    assert "super-secret-key" not in beat_data["fallback_reason"]
     assert len(beat_data["parts"]) >= 1
     assert any("built-in beat generator" in w for w in beat_data["warnings"])
 
@@ -241,7 +244,8 @@ def test_ai_endpoints_fallback_to_mock_in_auto_mode(monkeypatch: pytest.MonkeyPa
     assert fill_resp.status_code == 200
     assert fill_resp.headers.get("access-control-allow-origin") == origin
     fill_data = fill_resp.json()
-    assert fill_data["provider"] == "mock"
+    assert fill_data["provider"] == "rule-based-fallback"
+    assert fill_data["used_fallback"] is True
     assert any("built-in fill generator" in w for w in fill_data["warnings"])
 
     melody_resp = client.post(
@@ -257,7 +261,8 @@ def test_ai_endpoints_fallback_to_mock_in_auto_mode(monkeypatch: pytest.MonkeyPa
     assert melody_resp.status_code == 200
     assert melody_resp.headers.get("access-control-allow-origin") == origin
     melody_data = melody_resp.json()
-    assert melody_data["provider"] == "mock"
+    assert melody_data["provider"] == "rule-based-fallback"
+    assert melody_data["used_fallback"] is True
     assert len(melody_data["notes"]) >= 1
     assert any("built-in melody generator" in w for w in melody_data["warnings"])
 

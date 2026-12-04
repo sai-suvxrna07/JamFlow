@@ -2,15 +2,32 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
-from typing import Any
 
 import httpx
 
 from musico_api.config import Settings
-from musico_api.providers.base import MelodyProvider, MelodyRequest, MelodyResult
+from musico_api.providers.base import MelodyProvider, MelodyRequest, MelodyResult, TokenUsage
+from musico_api.providers.beat_fill import (
+    FALLBACK_PROVIDER_NAME,
+    _extract_gemini_usage,
+    _extract_openai_usage,
+)
 from musico_api.providers.chords import parse_music21_key
 from musico_api.providers.midi_utils import notes_to_midi_bytes, validate_note_list_json
+from musico_api.providers.provider_status import (
+    build_provider_client,
+    read_bounded_json,
+    sanitize_error_text,
+)
+
+logger = logging.getLogger(__name__)
+
+_MELODY_SYSTEM_PROMPT = (
+    "You compose memorable, singable MIDI melodies as strict compact JSON only. "
+    "Use phrasing, rests, stepwise motion with expressive leaps, and dynamic velocities."
+)
 
 
 def _beats_per_bar(time_signature: str) -> float:
@@ -21,15 +38,14 @@ def _beats_per_bar(time_signature: str) -> float:
 def _build_melody_prompt(req: MelodyRequest, retry_feedback: str | None = None) -> str:
     max_beats = req.bars * _beats_per_bar(req.time_signature)
     base = (
-        f"Compose a catchy {req.bars}-bar melody ({max_beats:g} beats total) in {req.key} "
-        f"at {req.bpm} BPM ({req.time_signature}) matching this prompt: {req.prompt!r}.\n"
-        "Return ONLY valid JSON with shape:\n"
-        '{"notes": [{"pitch": 60, "start": 0.0, "duration": 0.5, "velocity": 0.85}, ...]}\n'
-        f"Rules: pitch is integer 48..84, start >= 0 and < {max_beats:g}, "
-        "duration > 0 and <= 4, velocity in (0.2..1.0], at least 6 notes."
+        f"Melody: {req.bars} bars ({max_beats:g} beats) in {req.key}, "
+        f"{req.bpm} BPM ({req.time_signature}). Vibe: {req.prompt[:180]}.\n"
+        'Return compact JSON ONLY: {"nt":[[pitch,start,dur,vel],...]}\n'
+        f"Rules: pitch 48..84 in {req.key}, 0<=start<{max_beats:g}, "
+        "0<dur<=4, vel 0.45..0.96, 6..48 notes with musical rests and cadence."
     )
     if retry_feedback:
-        base += f"\nPrevious output failed validation: {retry_feedback}. Fix it strictly."
+        base += f"\nFix previous error: {retry_feedback[:160]}"
     return base
 
 
@@ -38,17 +54,18 @@ _MAX_PROVIDER_ATTEMPTS = 2
 
 
 class OpenAIMelodyProvider:
-    name = "openai"
-
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.name = f"openai:{settings.openai_model}"
+        self.last_token_usage: TokenUsage | None = None
 
     def generate_raw_json(self, req: MelodyRequest, retry_feedback: str | None = None) -> str:
         prompt = _build_melody_prompt(req, retry_feedback)
+        self.last_token_usage = None
         last_err: Exception | None = None
         for attempt in range(_MAX_PROVIDER_ATTEMPTS):
             try:
-                with httpx.Client(timeout=self.settings.external_request_timeout_s) as client:
+                with build_provider_client(self.settings.external_request_timeout_s) as client:
                     resp = client.post(
                         "https://api.openai.com/v1/chat/completions",
                         headers={"Authorization": f"Bearer {self.settings.openai_api_key}"},
@@ -56,17 +73,24 @@ class OpenAIMelodyProvider:
                             "model": self.settings.openai_model,
                             "response_format": {"type": "json_object"},
                             "messages": [
-                                {
-                                    "role": "system",
-                                    "content": "You compose MIDI melodies as strict JSON only.",
-                                },
+                                {"role": "system", "content": _MELODY_SYSTEM_PROMPT},
                                 {"role": "user", "content": prompt},
                             ],
-                            "temperature": 0.7,
+                            "temperature": self.settings.llm_temperature,
+                            "max_tokens": self.settings.llm_max_output_tokens_melody,
                         },
                     )
                     resp.raise_for_status()
-                    data: dict[str, Any] = resp.json()
+                    data = read_bounded_json(resp)
+                    self.last_token_usage = _extract_openai_usage(data)
+                    if self.last_token_usage is not None:
+                        logger.info(
+                            "OpenAI melody (%s) tokens: prompt=%d completion=%d total=%d",
+                            self.settings.openai_model,
+                            self.last_token_usage.prompt_tokens,
+                            self.last_token_usage.completion_tokens,
+                            self.last_token_usage.total_tokens,
+                        )
                     return str(data["choices"][0]["message"]["content"])
             except httpx.HTTPStatusError as exc:
                 last_err = exc
@@ -78,17 +102,20 @@ class OpenAIMelodyProvider:
                 last_err = exc
                 if attempt < _MAX_PROVIDER_ATTEMPTS - 1:
                     time.sleep(0.5 * (2**attempt))
-        raise RuntimeError(f"OpenAI melody request failed: {last_err}") from last_err
+        raise RuntimeError(
+            f"OpenAI melody request failed: {sanitize_error_text(str(last_err))}"
+        ) from last_err
 
 
 class GeminiMelodyProvider:
-    name = "gemini"
-
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.name = f"gemini:{settings.gemini_model}"
+        self.last_token_usage: TokenUsage | None = None
 
     def generate_raw_json(self, req: MelodyRequest, retry_feedback: str | None = None) -> str:
         prompt = _build_melody_prompt(req, retry_feedback)
+        self.last_token_usage = None
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{self.settings.gemini_model}:generateContent"
@@ -96,17 +123,31 @@ class GeminiMelodyProvider:
         last_err: Exception | None = None
         for attempt in range(_MAX_PROVIDER_ATTEMPTS):
             try:
-                with httpx.Client(timeout=self.settings.external_request_timeout_s) as client:
+                with build_provider_client(self.settings.external_request_timeout_s) as client:
                     resp = client.post(
                         url,
                         params={"key": self.settings.gemini_api_key},
                         json={
+                            "systemInstruction": {"parts": [{"text": _MELODY_SYSTEM_PROMPT}]},
                             "contents": [{"parts": [{"text": prompt}]}],
-                            "generationConfig": {"responseMimeType": "application/json"},
+                            "generationConfig": {
+                                "responseMimeType": "application/json",
+                                "temperature": self.settings.llm_temperature,
+                                "maxOutputTokens": self.settings.llm_max_output_tokens_melody,
+                            },
                         },
                     )
                     resp.raise_for_status()
-                    data: dict[str, Any] = resp.json()
+                    data = read_bounded_json(resp)
+                    self.last_token_usage = _extract_gemini_usage(data)
+                    if self.last_token_usage is not None:
+                        logger.info(
+                            "Gemini melody (%s) tokens: prompt=%d completion=%d total=%d",
+                            self.settings.gemini_model,
+                            self.last_token_usage.prompt_tokens,
+                            self.last_token_usage.completion_tokens,
+                            self.last_token_usage.total_tokens,
+                        )
                     return str(data["candidates"][0]["content"]["parts"][0]["text"])
             except httpx.HTTPStatusError as exc:
                 last_err = exc
@@ -118,13 +159,16 @@ class GeminiMelodyProvider:
                 last_err = exc
                 if attempt < _MAX_PROVIDER_ATTEMPTS - 1:
                     time.sleep(0.5 * (2**attempt))
-        raise RuntimeError(f"Gemini melody request failed: {last_err}") from last_err
+        raise RuntimeError(
+            f"Gemini melody request failed: {sanitize_error_text(str(last_err))}"
+        ) from last_err
 
 
 class RuleBasedMockMelodyProvider:
     """Deterministic music-theory melody generator used in tests and when no LLM key is set."""
 
-    name = "mock"
+    name = FALLBACK_PROVIDER_NAME
+    last_token_usage: TokenUsage | None = None
 
     def generate_raw_json(self, req: MelodyRequest, retry_feedback: str | None = None) -> str:
         del retry_feedback
@@ -154,9 +198,15 @@ class RuleBasedMockMelodyProvider:
 
         while cursor < max_beats - 0.001:
             step = rhythm[idx % len(rhythm)]
-            dur = min(step * 0.9, max_beats - cursor)
+            dur = min(step * 0.85, max_beats - cursor)
             if dur <= 0.05:
                 break
+
+            # Leave natural breathing rests every ~4th phrase step on longer melodies
+            if idx > 0 and idx % 5 == 4 and max_beats >= 8.0 and cursor + step < max_beats - 1.0:
+                cursor += step * 0.5
+                idx += 1
+                continue
 
             # Contour driven by prompt hash so distinct prompts produce distinct melodies.
             delta_byte = seed[(idx + 1) % len(seed)]
@@ -181,48 +231,58 @@ class RuleBasedMockMelodyProvider:
         return json.dumps({"notes": notes})
 
 
-def select_melody_provider(settings: Settings) -> MelodyProvider:
+def select_melody_providers(settings: Settings) -> list[MelodyProvider]:
+    """Return ordered failover chain for Melody generation."""
     mode = settings.llm_provider.strip().lower()
     if mode == "openai":
         if not settings.openai_api_key:
             raise RuntimeError("LLM_PROVIDER=openai requires OPENAI_API_KEY.")
-        return OpenAIMelodyProvider(settings)
+        return [OpenAIMelodyProvider(settings)]
     if mode == "gemini":
         if not settings.gemini_api_key:
             raise RuntimeError("LLM_PROVIDER=gemini requires GEMINI_API_KEY.")
-        return GeminiMelodyProvider(settings)
+        return [GeminiMelodyProvider(settings)]
     if mode == "mock":
-        return RuleBasedMockMelodyProvider()
+        return [RuleBasedMockMelodyProvider()]
 
-    # auto mode: prefer configured live provider, otherwise deterministic mock fallback.
+    chain: list[MelodyProvider] = []
     if settings.openai_api_key:
-        return OpenAIMelodyProvider(settings)
+        chain.append(OpenAIMelodyProvider(settings))
     if settings.gemini_api_key:
-        return GeminiMelodyProvider(settings)
-    return RuleBasedMockMelodyProvider()
+        chain.append(GeminiMelodyProvider(settings))
+    chain.append(RuleBasedMockMelodyProvider())
+    return chain
+
+
+def select_melody_provider(settings: Settings) -> MelodyProvider:
+    return select_melody_providers(settings)[0]
 
 
 class MelodyGeneratorService:
     """Runs provider generation with Pydantic validation, retry-on-invalid, and MIDI export."""
 
-    def __init__(self, provider: MelodyProvider, *, max_retries: int = 2) -> None:
+    def __init__(self, provider: MelodyProvider, *, max_retries: int = 1) -> None:
         self.provider = provider
-        self.max_retries = max_retries
+        self.max_retries = max(0, max_retries)
 
     def generate(self, req: MelodyRequest) -> MelodyResult:
         max_beats = req.bars * _beats_per_bar(req.time_signature)
         feedback: str | None = None
         last_error: Exception | None = None
         warnings: list[str] = []
+        accum_usage: TokenUsage | None = None
 
-        if self.provider.name == "mock":
+        if self.provider.name == FALLBACK_PROVIDER_NAME:
             warnings.append(
-                "Using deterministic mock melody provider because no OPENAI_API_KEY "
+                "Using built-in melody generator because no OPENAI_API_KEY "
                 "or GEMINI_API_KEY is configured."
             )
 
         for attempt in range(1, self.max_retries + 2):
             raw_json = self.provider.generate_raw_json(req, retry_feedback=feedback)
+            call_usage = getattr(self.provider, "last_token_usage", None)
+            if isinstance(call_usage, TokenUsage):
+                accum_usage = call_usage if accum_usage is None else accum_usage + call_usage
             try:
                 notes = validate_note_list_json(raw_json, max_beats=max_beats)
                 midi_bytes = notes_to_midi_bytes(
@@ -237,6 +297,7 @@ class MelodyGeneratorService:
                     provider=self.provider.name,
                     attempts=attempt,
                     warnings=warnings,
+                    token_usage=accum_usage,
                 )
             except ValueError as exc:
                 last_error = exc

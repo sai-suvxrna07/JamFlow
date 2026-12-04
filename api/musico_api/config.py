@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-2.5-flash"
     external_request_timeout_s: float = 15.0
+    llm_temperature: float = 0.7
+    llm_max_output_tokens_beat: int = 1200
+    llm_max_output_tokens_melody: int = 512
 
     # GPU job guardrails — disabled until owner provides key & explicit budget cap
     enable_paid_gpu: bool = False

@@ -14,12 +14,27 @@ class MelodyRequest:
 
 
 @dataclass(frozen=True)
+class TokenUsage:
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+    def __add__(self, other: "TokenUsage") -> "TokenUsage":
+        return TokenUsage(
+            prompt_tokens=self.prompt_tokens + other.prompt_tokens,
+            completion_tokens=self.completion_tokens + other.completion_tokens,
+            total_tokens=self.total_tokens + other.total_tokens,
+        )
+
+
+@dataclass(frozen=True)
 class MelodyResult:
     notes: list[MidiNote]
     midi_bytes: bytes
     provider: str
     attempts: int
     warnings: list[str] = field(default_factory=list)
+    token_usage: TokenUsage | None = None
 
 
 @dataclass(frozen=True)
