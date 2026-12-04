@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -16,6 +17,9 @@ ProviderKey = Literal["openai", "gemini", "lyria", "elevenlabs"]
 
 MAX_PROVIDER_RESPONSE_BYTES = 512 * 1024  # 512 KiB cap on outbound LLM JSON responses
 MAX_MUSIC_RESPONSE_BYTES = 12 * 1024 * 1024  # 12 MiB cap on outbound stereo audio payloads
+MAX_ERROR_BODY_BYTES = 16 * 1024  # 16 KiB cap when inspecting error response bodies
+MAX_ERROR_CODE_CHARS = 64
+MAX_ERROR_MESSAGE_CHARS = 180
 
 _SENSITIVE_KEY_PARAM_RE = re.compile(r"([?&]key=)[^&\s'\"]+", re.IGNORECASE)
 _AUTH_HEADER_RE = re.compile(
@@ -26,28 +30,113 @@ _PROVIDER_KEY_HEADER_RE = re.compile(
 )
 _BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"',;]+", re.IGNORECASE)
 _SK_KEY_RE = re.compile(r"\b(sk[-_][A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{12,})\b")
+_URL_RE = re.compile(r"https?://[^\s'\"]+", re.IGNORECASE)
+_WHITESPACE_RE = re.compile(r"\s+")
+_GEMINI_V3_PLUS_RE = re.compile(r"^gemini-[3-9]")
 
 _STATUS_HINTS: dict[int, str] = {
-    400: "bad request",
-    401: "invalid API key",
-    403: "forbidden / API disabled",
-    404: "model not found",
-    429: "rate limited / quota exceeded",
-    500: "provider server error",
-    502: "provider gateway error",
-    503: "provider unavailable",
+    400: "Bad request; verify the configured model ID and request parameters.",
+    401: "API key is invalid or revoked; verify the configured key.",
+    403: "API key invalid, lacks access, or API/billing is disabled for this project.",
+    404: "Configured model ID is wrong, retired, or not enabled for this API key.",
+    429: "Quota or rate limit exceeded; check billing and usage limits.",
+    500: "Upstream provider server error; retry shortly.",
+    502: "Upstream provider gateway error; retry shortly.",
+    503: "Upstream provider temporarily unavailable; retry shortly.",
+    504: "Upstream provider gateway timeout; retry shortly.",
 }
 
+_TIMEOUT_HINT = "Request timed out; check provider status or network connectivity and retry."
+_CONNECTION_HINT = (
+    "Could not connect to the provider endpoint; check network, DNS, or TLS connectivity."
+)
+_PROTOCOL_HINT = (
+    "Invalid HTTP request or header format; check the API key for stray whitespace or characters."
+)
+_REQUEST_ERROR_HINT = "Network or protocol error communicating with the provider; retry shortly."
 
-def sanitize_error_text(text: str) -> str:
+
+def sanitize_error_text(text: str, *, secrets: Iterable[str | None] = ()) -> str:
     """Scrub API keys, Bearer tokens, provider key headers, and JWTs using shared redact()."""
-    cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", text)
+    cleaned = text
+    for secret in secrets:
+        if not secret:
+            continue
+        for variant in (secret, secret.strip()):
+            if len(variant) >= 6 and variant in cleaned:
+                cleaned = cleaned.replace(variant, "[REDACTED]")
+    cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _PROVIDER_KEY_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = redact(cleaned)
     cleaned = _SENSITIVE_KEY_PARAM_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _BEARER_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _SK_KEY_RE.sub("[REDACTED]", cleaned)
     return cleaned
+
+
+def _clean_field(
+    value: object,
+    *,
+    max_len: int,
+    secrets: Iterable[str | None] = (),
+    strip_urls: bool = False,
+) -> str | None:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    cleaned = sanitize_error_text(raw, secrets=secrets)
+    if strip_urls:
+        cleaned = _URL_RE.sub("[URL]", cleaned)
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3].rstrip() + "..."
+    return cleaned
+
+
+def build_openai_chat_payload(
+    model: str,
+    *,
+    messages: list[dict[str, str]],
+    max_tokens: int,
+    temperature: float | None = None,
+    response_format: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a Chat Completions body compatible with both GPT-6+ and legacy GPT-4o models."""
+    model_lower = model.strip().lower()
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "max_completion_tokens": max_tokens,
+    }
+    if response_format is not None:
+        payload["response_format"] = response_format
+    if model_lower.startswith(("gpt-6", "gpt-5")):
+        # Disable hidden reasoning tokens so minimal pings and fast JSON calls stay predictable.
+        payload["reasoning_effort"] = "none"
+    elif not model_lower.startswith(("o1", "o3", "o4")) and temperature is not None:
+        payload["temperature"] = temperature
+    return payload
+
+
+def build_gemini_generation_config(
+    model: str,
+    *,
+    max_output_tokens: int,
+    temperature: float | None = None,
+    response_mime_type: str | None = None,
+) -> dict[str, Any]:
+    """Build a Gemini generationConfig compatible with Gemini 3.x/4.x and legacy 2.x models."""
+    config: dict[str, Any] = {"maxOutputTokens": max_output_tokens}
+    if response_mime_type is not None:
+        config["responseMimeType"] = response_mime_type
+    # Gemini 3.x+ deprecates temperature/top_p/top_k and can reject them with 400 INVALID_ARGUMENT.
+    if temperature is not None and not _GEMINI_V3_PLUS_RE.match(model.strip().lower()):
+        config["temperature"] = temperature
+    return config
 
 
 class _BoundedByteStream(httpx.SyncByteStream):
@@ -165,37 +254,276 @@ def extract_model_name(provider_name: str) -> str | None:
     return model or None
 
 
-def summarize_provider_error(provider_name: str, exc: Exception) -> str:
-    """Return a concise, user-safe failure reason that never leaks keys or URLs."""
+@dataclass(frozen=True)
+class ProviderErrorDetail:
+    summary: str
+    http_status: int | None = None
+    error_type: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    hint: str | None = None
+
+
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    """Walk exc -> __cause__/__context__ without losing outer httpx exception classes."""
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return chain
+
+
+def _extract_http_error_fields(
+    response: httpx.Response,
+    *,
+    secrets: Iterable[str | None] = (),
+) -> tuple[str | None, str | None, str | None]:
+    """Safely extract (error_type, error_code, error_message) from a bounded HTTP error body."""
+    try:
+        raw_bytes = response.content
+    except Exception:
+        return None, None, None
+
+    if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+        return None, None, None
+
+    bounded_bytes = bytes(raw_bytes[:MAX_ERROR_BODY_BYTES])
+    raw_text = bounded_bytes.decode("utf-8", errors="replace").strip()
+    if not raw_text:
+        return None, None, None
+
+    parsed: Any = None
+    if len(raw_bytes) <= MAX_ERROR_BODY_BYTES:
+        try:
+            parsed = json.loads(raw_text)
+        except Exception:
+            parsed = None
+
+    if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+        parsed = parsed[0]
+
+    err_type: object = None
+    err_code: object = None
+    err_msg: object = None
+
+    if isinstance(parsed, dict):
+        err_obj = parsed.get("error")
+        detail_obj = parsed.get("detail")
+        if isinstance(err_obj, dict):
+            err_type = err_obj.get("type") or err_obj.get("status")
+            raw_code = err_obj.get("code")
+            if isinstance(raw_code, str) and raw_code.strip():
+                err_code = raw_code
+            elif isinstance(raw_code, int) and raw_code != response.status_code:
+                err_code = str(raw_code)
+            err_msg = err_obj.get("message")
+        elif isinstance(err_obj, str):
+            err_msg = err_obj
+        elif isinstance(detail_obj, dict):
+            err_type = detail_obj.get("type") or detail_obj.get("status")
+            raw_code = detail_obj.get("code") or detail_obj.get("status")
+            if raw_code and raw_code != err_type:
+                err_code = raw_code
+            err_msg = detail_obj.get("message")
+        elif isinstance(detail_obj, str):
+            err_msg = detail_obj
+        else:
+            err_type = parsed.get("type") or parsed.get("status")
+            err_code = parsed.get("code")
+            err_msg = parsed.get("message")
+    else:
+        lower = raw_text.lstrip().lower()
+        if not lower.startswith(("<!doctype", "<html", "<?xml")):
+            err_msg = raw_text
+
+    clean_type = _clean_field(err_type, max_len=MAX_ERROR_CODE_CHARS, secrets=secrets)
+    clean_code = _clean_field(err_code, max_len=MAX_ERROR_CODE_CHARS, secrets=secrets)
+    if clean_code and clean_type and clean_code.lower() == clean_type.lower():
+        clean_code = None
+    clean_msg = _clean_field(
+        err_msg,
+        max_len=MAX_ERROR_MESSAGE_CHARS,
+        secrets=secrets,
+        strip_urls=True,
+    )
+    return clean_type, clean_code, clean_msg
+
+
+def _format_tag(error_type: str | None, error_code: str | None) -> str:
+    parts = [p for p in (error_type, error_code) if p]
+    return f" [{' / '.join(parts)}]" if parts else ""
+
+
+def describe_provider_error(
+    provider_name: str,
+    exc: Exception,
+    *,
+    secrets: Iterable[str | None] = (),
+) -> ProviderErrorDetail:
+    """Return structured, user-safe failure diagnostics that never leak keys or URLs."""
     label = short_provider_name(provider_name)
-    root: BaseException = exc.__cause__ if exc.__cause__ is not None else exc
+    chain = _iter_exception_chain(exc)
 
-    if isinstance(root, httpx.HTTPStatusError):
-        code = root.response.status_code
-        hint = _STATUS_HINTS.get(code)
-        return f"{label}: HTTP {code} ({hint})" if hint else f"{label}: HTTP {code}"
+    http_err = next((e for e in chain if isinstance(e, httpx.HTTPStatusError)), None)
+    if http_err is not None:
+        status_code = int(http_err.response.status_code)
+        err_type, err_code, err_msg = _extract_http_error_fields(http_err.response, secrets=secrets)
+        hint = _STATUS_HINTS.get(status_code)
+        tag = _format_tag(err_type, err_code)
+        parts = [f"{label}: HTTP {status_code}{tag}"]
+        if err_msg:
+            parts.append(err_msg)
+        summary = " ".join(parts)
+        if hint:
+            summary = f"{summary} — {hint}"
+        return ProviderErrorDetail(
+            summary=summary,
+            http_status=status_code,
+            error_type=err_type,
+            error_code=err_code,
+            error_message=err_msg,
+            hint=hint,
+        )
 
-    if isinstance(root, httpx.TimeoutException):
-        return f"{label}: timeout"
+    timeout_err = next((e for e in chain if isinstance(e, httpx.TimeoutException)), None)
+    if timeout_err is not None:
+        code = type(timeout_err).__name__
+        msg = _clean_field(
+            str(timeout_err), max_len=MAX_ERROR_MESSAGE_CHARS, secrets=secrets, strip_urls=True
+        )
+        summary = f"{label}: timeout ({code})"
+        if msg:
+            summary = f"{summary}: {msg}"
+        summary = f"{summary} — {_TIMEOUT_HINT}"
+        return ProviderErrorDetail(
+            summary=summary,
+            http_status=None,
+            error_type="timeout",
+            error_code=code,
+            error_message=msg,
+            hint=_TIMEOUT_HINT,
+        )
 
-    if isinstance(root, httpx.RequestError):
-        return f"{label}: network error"
+    req_err = next((e for e in chain if isinstance(e, httpx.RequestError)), None)
+    if req_err is not None:
+        code = type(req_err).__name__
+        msg = _clean_field(
+            str(req_err), max_len=MAX_ERROR_MESSAGE_CHARS, secrets=secrets, strip_urls=True
+        )
+        if isinstance(req_err, httpx.LocalProtocolError):
+            err_type = "protocol_error"
+            category = "protocol error"
+            hint = _PROTOCOL_HINT
+        elif isinstance(req_err, (httpx.ConnectError, httpx.NetworkError, httpx.ProxyError)):
+            err_type = "connection_error"
+            category = "connection error"
+            hint = _CONNECTION_HINT
+        else:
+            err_type = "request_error"
+            category = "connection error"
+            hint = _REQUEST_ERROR_HINT
+        summary = f"{label}: {category} ({code})"
+        if msg:
+            summary = f"{summary}: {msg}"
+        summary = f"{summary} — {hint}"
+        return ProviderErrorDetail(
+            summary=summary,
+            http_status=None,
+            error_type=err_type,
+            error_code=code,
+            error_message=msg,
+            hint=hint,
+        )
 
-    if isinstance(exc, ValueError):
-        return f"{label}: invalid JSON output"
+    unicode_err = next((e for e in chain if isinstance(e, UnicodeError)), None)
+    if unicode_err is not None:
+        hint = (
+            "Non-ASCII characters in request headers; verify the API key has no stray characters."
+        )
+        code = type(unicode_err).__name__
+        return ProviderErrorDetail(
+            summary=f"{label}: invalid header encoding ({code}) — {hint}",
+            http_status=None,
+            error_type="invalid_header",
+            error_code=code,
+            error_message=None,
+            hint=hint,
+        )
+
+    if isinstance(exc, (json.JSONDecodeError, ValueError, KeyError, IndexError, TypeError)):
+        code = type(exc).__name__
+        hint = "Provider returned an unexpected or invalid JSON response."
+        return ProviderErrorDetail(
+            summary=f"{label}: invalid JSON output ({code}) — {hint}",
+            http_status=None,
+            error_type="invalid_response",
+            error_code=code,
+            error_message=None,
+            hint=hint,
+        )
+
+    text = sanitize_error_text(str(exc), secrets=secrets)
+    if "size limit" in text.lower():
+        hint = "Provider response exceeded the configured size limit."
+        return ProviderErrorDetail(
+            summary=f"{label}: response too large — {hint}",
+            http_status=None,
+            error_type="response_too_large",
+            error_code="ResponseTooLarge",
+            error_message=None,
+            hint=hint,
+        )
 
     # Check if an HTTP status code is embedded in a RuntimeError string (e.g. from test doubles)
-    text = sanitize_error_text(str(exc))
     code_match = re.search(r"\b(400|401|403|404|429|500|502|503|504)\b", text)
     if code_match:
-        code = int(code_match.group(1))
-        hint = _STATUS_HINTS.get(code)
-        return f"{label}: HTTP {code} ({hint})" if hint else f"{label}: HTTP {code}"
+        status_code = int(code_match.group(1))
+        hint = _STATUS_HINTS.get(status_code)
+        summary = (
+            f"{label}: HTTP {status_code} — {hint}" if hint else f"{label}: HTTP {status_code}"
+        )
+        return ProviderErrorDetail(
+            summary=summary,
+            http_status=status_code,
+            error_type=None,
+            error_code=None,
+            error_message=None,
+            hint=hint,
+        )
 
     if "timeout" in text.lower() or "timed out" in text.lower():
-        return f"{label}: timeout"
+        return ProviderErrorDetail(
+            summary=f"{label}: timeout — {_TIMEOUT_HINT}",
+            http_status=None,
+            error_type="timeout",
+            error_code=type(exc).__name__,
+            error_message=None,
+            hint=_TIMEOUT_HINT,
+        )
 
-    return f"{label}: request failed"
+    err_code = type(exc).__name__
+    hint = "Unexpected provider error; check server logs for details."
+    return ProviderErrorDetail(
+        summary=f"{label}: request failed ({err_code}) — {hint}",
+        http_status=None,
+        error_type="request_failed",
+        error_code=err_code,
+        error_message=None,
+        hint=hint,
+    )
+
+
+def summarize_provider_error(
+    provider_name: str,
+    exc: Exception,
+    *,
+    secrets: Iterable[str | None] = (),
+) -> str:
+    """Return a concise, user-safe failure reason that never leaks keys or URLs."""
+    return describe_provider_error(provider_name, exc, secrets=secrets).summary
 
 
 @dataclass
@@ -214,6 +542,11 @@ class ProviderPingResult:
     model: str
     latency_ms: int
     error: str | None = None
+    http_status: int | None = None
+    error_type: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    hint: str | None = None
 
 
 _PROVIDER_KEYS: tuple[ProviderKey, ...] = ("openai", "gemini", "lyria", "elevenlabs")
@@ -250,6 +583,30 @@ class ProviderHealthStore:
         return self._observed[key]
 
 
+def _failed_ping(
+    provider: ProviderKey,
+    *,
+    model: str,
+    elapsed_ms: int,
+    exc: Exception,
+    secret: str | None,
+) -> ProviderPingResult:
+    detail = describe_provider_error(provider, exc, secrets=(secret,))
+    return ProviderPingResult(
+        provider=provider,
+        configured=True,
+        ok=False,
+        model=model,
+        latency_ms=elapsed_ms,
+        error=detail.summary,
+        http_status=detail.http_status,
+        error_type=detail.error_type,
+        error_code=detail.error_code,
+        error_message=detail.error_message,
+        hint=detail.hint,
+    )
+
+
 def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
     """Send a minimal-token or zero-cost metadata check to an AI provider (on-demand only)."""
     timeout_s = min(cfg.external_request_timeout_s, 10.0)
@@ -270,12 +627,12 @@ def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
                 resp = client.post(
                     "https://api.openai.com/v1/chat/completions",
                     headers={"Authorization": f"Bearer {cfg.openai_api_key}"},
-                    json={
-                        "model": model,
-                        "messages": [{"role": "user", "content": "Reply OK"}],
-                        "max_tokens": 8,
-                        "temperature": 0,
-                    },
+                    json=build_openai_chat_payload(
+                        model,
+                        messages=[{"role": "user", "content": "Reply OK"}],
+                        max_tokens=8,
+                        temperature=0,
+                    ),
                 )
                 resp.raise_for_status()
                 data = read_bounded_json(resp)
@@ -291,13 +648,12 @@ def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
             )
         except Exception as exc:
             elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
-            return ProviderPingResult(
-                provider="openai",
-                configured=True,
-                ok=False,
+            return _failed_ping(
+                "openai",
                 model=model,
-                latency_ms=elapsed_ms,
-                error=summarize_provider_error("openai", exc),
+                elapsed_ms=elapsed_ms,
+                exc=exc,
+                secret=cfg.openai_api_key,
             )
 
     if key == "lyria":
@@ -335,13 +691,12 @@ def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
             )
         except Exception as exc:
             elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
-            return ProviderPingResult(
-                provider="lyria",
-                configured=True,
-                ok=False,
+            return _failed_ping(
+                "lyria",
                 model=model,
-                latency_ms=elapsed_ms,
-                error=summarize_provider_error("lyria", exc),
+                elapsed_ms=elapsed_ms,
+                exc=exc,
+                secret=cfg.lyria_api_key,
             )
 
     if key == "elevenlabs":
@@ -377,13 +732,12 @@ def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
             )
         except Exception as exc:
             elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
-            return ProviderPingResult(
-                provider="elevenlabs",
-                configured=True,
-                ok=False,
+            return _failed_ping(
+                "elevenlabs",
                 model=model,
-                latency_ms=elapsed_ms,
-                error=summarize_provider_error("elevenlabs", exc),
+                elapsed_ms=elapsed_ms,
+                exc=exc,
+                secret=cfg.elevenlabs_api_key,
             )
 
     # key == "gemini"
@@ -406,7 +760,11 @@ def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
                 params={"key": cfg.gemini_api_key},
                 json={
                     "contents": [{"parts": [{"text": "Reply OK"}]}],
-                    "generationConfig": {"maxOutputTokens": 8, "temperature": 0},
+                    "generationConfig": build_gemini_generation_config(
+                        model,
+                        max_output_tokens=8,
+                        temperature=0,
+                    ),
                 },
             )
             resp.raise_for_status()
@@ -423,11 +781,10 @@ def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
         )
     except Exception as exc:
         elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
-        return ProviderPingResult(
-            provider="gemini",
-            configured=True,
-            ok=False,
+        return _failed_ping(
+            "gemini",
             model=model,
-            latency_ms=elapsed_ms,
-            error=summarize_provider_error("gemini", exc),
+            elapsed_ms=elapsed_ms,
+            exc=exc,
+            secret=cfg.gemini_api_key,
         )

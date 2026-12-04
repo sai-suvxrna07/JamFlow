@@ -9,7 +9,12 @@ from music21 import roman as m21_roman
 
 from musico_api.config import Settings
 from musico_api.providers.base import ChordItemData, ChordRequest, ChordResult
-from musico_api.providers.provider_status import build_provider_client, read_bounded_json
+from musico_api.providers.provider_status import (
+    build_gemini_generation_config,
+    build_openai_chat_payload,
+    build_provider_client,
+    read_bounded_json,
+)
 
 # Diatonic Roman numeral templates by mode and mood.
 MAJOR_PROGRESSIONS: dict[str, tuple[list[str], str]] = {
@@ -274,19 +279,19 @@ def _call_openai_json(prompt: str, cfg: Settings) -> str | None:
             resp = client.post(
                 "https://api.openai.com/v1/chat/completions",
                 headers={"Authorization": f"Bearer {cfg.openai_api_key}"},
-                json={
-                    "model": cfg.openai_model,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
+                json=build_openai_chat_payload(
+                    cfg.openai_model,
+                    messages=[
                         {
                             "role": "system",
                             "content": "Music theory assistant. Output strict valid JSON only.",
                         },
                         {"role": "user", "content": prompt},
                     ],
-                    "temperature": 0.6,
-                    "max_tokens": 256,
-                },
+                    max_tokens=256,
+                    temperature=0.6,
+                    response_format={"type": "json_object"},
+                ),
             )
             resp.raise_for_status()
             data = read_bounded_json(resp)
@@ -307,11 +312,12 @@ def _call_gemini_json(prompt: str, cfg: Settings) -> str | None:
                 params={"key": cfg.gemini_api_key},
                 json={
                     "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {
-                        "responseMimeType": "application/json",
-                        "temperature": 0.6,
-                        "maxOutputTokens": 256,
-                    },
+                    "generationConfig": build_gemini_generation_config(
+                        cfg.gemini_model,
+                        max_output_tokens=256,
+                        temperature=0.6,
+                        response_mime_type="application/json",
+                    ),
                 },
             )
             resp.raise_for_status()

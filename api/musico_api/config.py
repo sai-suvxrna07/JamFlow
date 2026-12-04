@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -28,9 +29,9 @@ class Settings(BaseSettings):
     daily_generation_limit: int = 20
     llm_provider: str = "auto"  # auto | openai | gemini | mock
     openai_api_key: str | None = None
-    openai_model: str = "gpt-4o-mini"
+    openai_model: str = "gpt-6-luna"
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     external_request_timeout_s: float = 15.0
     llm_temperature: float = 0.7
     llm_max_output_tokens_beat: int = 1200
@@ -80,6 +81,36 @@ class Settings(BaseSettings):
     # Admin usage endpoint (comma-separated). If ADMIN_USER_IDS is set it must also match.
     admin_emails: str = ""
     admin_user_ids: str = ""
+
+    @field_validator(
+        "openai_api_key",
+        "gemini_api_key",
+        "lyria_api_key",
+        "elevenlabs_api_key",
+        mode="before",
+    )
+    @classmethod
+    def _strip_optional_secret(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @field_validator(
+        "openai_model",
+        "gemini_model",
+        "lyria_model",
+        "lyria_clip_model",
+        "elevenlabs_music_model",
+        mode="before",
+    )
+    @classmethod
+    def _strip_model_id(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped:
+                return stripped
+        return value
 
     @property
     def is_production(self) -> bool:

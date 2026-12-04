@@ -277,6 +277,11 @@ class AiProviderTestItem(BaseModel):
     model: str
     latency_ms: int
     error: str | None = None
+    http_status: int | None = None
+    error_type: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    hint: str | None = None
 
 
 class AiProviderTestResponse(BaseModel):

@@ -29,6 +29,8 @@ from musico_api.providers.presets_catalog import (
     pick_preset_for_role,
 )
 from musico_api.providers.provider_status import (
+    build_gemini_generation_config,
+    build_openai_chat_payload,
     build_provider_client,
     read_bounded_json,
     sanitize_error_text,
@@ -47,7 +49,7 @@ FillMode = Literal["vertical", "horizontal"]
 FALLBACK_PROVIDER_NAME = "rule-based-fallback"
 ESTIMATED_LLM_BEAT_FILL_COST_USD = 0.0006
 
-# Approximate blended $/token for gpt-4o-mini and gemini-2.5-flash
+# Approximate blended $/token for gpt-6-luna and gemini-3.5-flash-lite
 _INPUT_USD_PER_TOKEN = 0.15 / 1_000_000
 _OUTPUT_USD_PER_TOKEN = 0.60 / 1_000_000
 
@@ -713,16 +715,16 @@ class OpenAIBeatFillProvider:
                     resp = client.post(
                         "https://api.openai.com/v1/chat/completions",
                         headers={"Authorization": f"Bearer {self.settings.openai_api_key}"},
-                        json={
-                            "model": self.settings.openai_model,
-                            "response_format": {"type": "json_object"},
-                            "messages": [
+                        json=build_openai_chat_payload(
+                            self.settings.openai_model,
+                            messages=[
                                 {"role": "system", "content": _BEAT_FILL_SYSTEM_PROMPT},
                                 {"role": "user", "content": prompt},
                             ],
-                            "temperature": self.settings.llm_temperature,
-                            "max_tokens": self.settings.llm_max_output_tokens_beat,
-                        },
+                            max_tokens=self.settings.llm_max_output_tokens_beat,
+                            temperature=self.settings.llm_temperature,
+                            response_format={"type": "json_object"},
+                        ),
                     )
                     resp.raise_for_status()
                     data = read_bounded_json(resp)
@@ -775,11 +777,12 @@ class GeminiBeatFillProvider:
                         json={
                             "systemInstruction": {"parts": [{"text": _BEAT_FILL_SYSTEM_PROMPT}]},
                             "contents": [{"parts": [{"text": prompt}]}],
-                            "generationConfig": {
-                                "responseMimeType": "application/json",
-                                "temperature": self.settings.llm_temperature,
-                                "maxOutputTokens": self.settings.llm_max_output_tokens_beat,
-                            },
+                            "generationConfig": build_gemini_generation_config(
+                                self.settings.gemini_model,
+                                max_output_tokens=self.settings.llm_max_output_tokens_beat,
+                                temperature=self.settings.llm_temperature,
+                                response_mime_type="application/json",
+                            ),
                         },
                     )
                     resp.raise_for_status()

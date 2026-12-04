@@ -285,6 +285,11 @@ export interface AiProviderTestItem {
   model: string;
   latency_ms: number;
   error: string | null;
+  http_status?: number | null;
+  error_type?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  hint?: string | null;
 }
 
 export interface AiProviderTestResponse {

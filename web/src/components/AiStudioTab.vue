@@ -1039,11 +1039,13 @@ onUnmounted(() => {
 
 .test-result-row {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.35rem;
   padding: 0.15rem 0.5rem;
   border-radius: 5px;
   border: 1px solid var(--daw-border, #262d3a);
+  max-width: 100%;
 }
 
 .test-pass {
