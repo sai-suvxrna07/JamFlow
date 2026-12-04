@@ -13,6 +13,7 @@ from musico_api.providers.provider_status import (
     build_gemini_generation_config,
     build_openai_chat_payload,
     build_provider_client,
+    extract_gemini_response_text,
     read_bounded_json,
 )
 
@@ -322,6 +323,6 @@ def _call_gemini_json(prompt: str, cfg: Settings) -> str | None:
             )
             resp.raise_for_status()
             data = read_bounded_json(resp)
-            return str(data["candidates"][0]["content"]["parts"][0]["text"])
+            return extract_gemini_response_text(data, require_complete=True)
     except Exception:
         return None

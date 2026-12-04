@@ -13,9 +13,12 @@ from musico_api.config import Settings
 from musico_api.main import create_app
 from musico_api.providers.provider_status import (
     MAX_ERROR_BODY_BYTES,
+    MAX_LLM_OUTPUT_TOKENS,
+    ProviderOutputError,
     build_gemini_generation_config,
     build_openai_chat_payload,
     describe_provider_error,
+    extract_gemini_response_text,
 )
 
 
@@ -469,14 +472,117 @@ def test_payload_builders_support_both_current_and_legacy_models() -> None:
     assert "reasoning_effort" not in gpt4
 
     gem3 = build_gemini_generation_config(
-        "gemini-3.5-flash-lite", max_output_tokens=16, temperature=0.7
+        "gemini-3.5-flash-lite",
+        max_output_tokens=4096,
+        temperature=0.7,
+        response_mime_type="application/json",
     )
-    assert gem3 == {"maxOutputTokens": 16}
+    assert gem3 == {
+        "maxOutputTokens": 4096,
+        "responseMimeType": "application/json",
+        "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+    }
 
-    gem2 = build_gemini_generation_config(
+    gem3_pro = build_gemini_generation_config(
+        "gemini-3.1-pro", max_output_tokens=99999, temperature=0.7
+    )
+    assert gem3_pro == {
+        "maxOutputTokens": MAX_LLM_OUTPUT_TOKENS,
+        "thinkingConfig": {"thinkingLevel": "LOW"},
+    }
+
+    gem25 = build_gemini_generation_config(
         "gemini-2.5-flash-lite", max_output_tokens=16, temperature=0.7
     )
-    assert gem2 == {"maxOutputTokens": 16, "temperature": pytest.approx(0.7)}
+    assert gem25 == {
+        "maxOutputTokens": 16,
+        "temperature": pytest.approx(0.7),
+        "thinkingConfig": {"thinkingBudget": 0},
+    }
+
+    gem25_pro = build_gemini_generation_config(
+        "gemini-2.5-pro", max_output_tokens=16, temperature=0.7
+    )
+    assert gem25_pro == {
+        "maxOutputTokens": 16,
+        "temperature": pytest.approx(0.7),
+        "thinkingConfig": {"thinkingBudget": 128},
+    }
+
+    gem20 = build_gemini_generation_config(
+        "gemini-2.0-flash", max_output_tokens=16, temperature=0.7
+    )
+    assert gem20 == {"maxOutputTokens": 16, "temperature": pytest.approx(0.7)}
+
+
+def test_extract_gemini_response_text_and_diagnostics() -> None:
+    # Thought summaries are ignored and multiple text parts are concatenated
+    text = extract_gemini_response_text(
+        {
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {
+                        "parts": [
+                            {"thought": True, "text": "internal reasoning"},
+                            {"text": '{"name":'},
+                            {"text": '"Boom"}'},
+                        ]
+                    },
+                }
+            ]
+        }
+    )
+    assert text == '{"name":"Boom"}'
+
+    # Truncated MAX_TOKENS raises ProviderOutputError and formats finishReason safely
+    with pytest.raises(ProviderOutputError) as trunc_exc:
+        extract_gemini_response_text(
+            {
+                "candidates": [
+                    {
+                        "finishReason": "MAX_TOKENS",
+                        "content": {"parts": [{"text": '{"name":"Cut'}]},
+                    }
+                ]
+            }
+        )
+    trunc_detail = describe_provider_error("gemini", trunc_exc.value)
+    assert trunc_detail.error_type == "output_truncated"
+    assert trunc_detail.error_code == "MAX_TOKENS"
+    assert "finishReason=MAX_TOKENS" in trunc_detail.summary
+
+    # Empty candidates raises ProviderOutputError with EMPTY_CANDIDATES
+    with pytest.raises(ProviderOutputError) as empty_exc:
+        extract_gemini_response_text({"candidates": []})
+    empty_detail = describe_provider_error("gemini", empty_exc.value)
+    assert empty_detail.error_type == "empty_candidates"
+    assert "EMPTY_CANDIDATES" in empty_detail.summary
+
+    # Blocked promptFeedback surfaces blockReason
+    with pytest.raises(ProviderOutputError) as blocked_exc:
+        extract_gemini_response_text(
+            {"candidates": [], "promptFeedback": {"blockReason": "SAFETY"}}
+        )
+    blocked_detail = describe_provider_error("gemini", blocked_exc.value)
+    assert blocked_detail.error_type == "response_blocked"
+    assert "blockReason=SAFETY" in blocked_detail.summary
+
+    # Thought-only candidate reports THOUGHT_ONLY
+    with pytest.raises(ProviderOutputError) as thought_exc:
+        extract_gemini_response_text(
+            {
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"thought": True, "text": "only thoughts"}]},
+                    }
+                ]
+            }
+        )
+    thought_detail = describe_provider_error("gemini", thought_exc.value)
+    assert thought_detail.error_type == "no_text_part"
+    assert "THOUGHT_ONLY" in thought_detail.summary
 
 
 def test_describe_provider_error_additional_shapes_and_edge_cases() -> None:

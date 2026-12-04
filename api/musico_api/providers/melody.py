@@ -17,9 +17,11 @@ from musico_api.providers.beat_fill import (
 from musico_api.providers.chords import parse_music21_key
 from musico_api.providers.midi_utils import notes_to_midi_bytes, validate_note_list_json
 from musico_api.providers.provider_status import (
+    ProviderOutputError,
     build_gemini_generation_config,
     build_openai_chat_payload,
     build_provider_client,
+    extract_gemini_response_text,
     read_bounded_json,
     sanitize_error_text,
 )
@@ -151,7 +153,9 @@ class GeminiMelodyProvider:
                             self.last_token_usage.completion_tokens,
                             self.last_token_usage.total_tokens,
                         )
-                    return str(data["candidates"][0]["content"]["parts"][0]["text"])
+                    return extract_gemini_response_text(data, require_complete=True)
+            except ProviderOutputError:
+                raise
             except httpx.HTTPStatusError as exc:
                 last_err = exc
                 if exc.response.status_code in _NON_RETRYABLE_STATUS_CODES:
@@ -308,4 +312,4 @@ class MelodyGeneratorService:
 
         raise ValueError(
             f"Melody validation failed after {self.max_retries + 1} attempts: {last_error}"
-        )
+        ) from last_error

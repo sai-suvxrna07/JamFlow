@@ -34,8 +34,8 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.5-flash-lite"
     external_request_timeout_s: float = 15.0
     llm_temperature: float = 0.7
-    llm_max_output_tokens_beat: int = 1200
-    llm_max_output_tokens_melody: int = 512
+    llm_max_output_tokens_beat: int = 4096
+    llm_max_output_tokens_melody: int = 1024
 
     # Stereo music / loops & song-structure audio generation (Lyria 3.5 / ElevenLabs)
     music_provider: str = "auto"  # auto | lyria | elevenlabs | disabled

@@ -18,6 +18,7 @@ ProviderKey = Literal["openai", "gemini", "lyria", "elevenlabs"]
 MAX_PROVIDER_RESPONSE_BYTES = 512 * 1024  # 512 KiB cap on outbound LLM JSON responses
 MAX_MUSIC_RESPONSE_BYTES = 12 * 1024 * 1024  # 12 MiB cap on outbound stereo audio payloads
 MAX_ERROR_BODY_BYTES = 16 * 1024  # 16 KiB cap when inspecting error response bodies
+MAX_LLM_OUTPUT_TOKENS = 8192  # Hard upper cap on outbound LLM output token budgets
 MAX_ERROR_CODE_CHARS = 64
 MAX_ERROR_MESSAGE_CHARS = 180
 
@@ -33,6 +34,27 @@ _SK_KEY_RE = re.compile(r"\b(sk[-_][A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{12,})\b
 _URL_RE = re.compile(r"https?://[^\s'\"]+", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"\s+")
 _GEMINI_V3_PLUS_RE = re.compile(r"^gemini-[3-9]")
+_GEMINI_V3_MINIMAL_THINKING_RE = re.compile(r"^gemini-3(?:\.[0156])?-flash(?:-lite)?(?:$|[-.])")
+_GEMINI_V25_RE = re.compile(r"^gemini-2\.5(?:$|[-.])")
+_SAFE_REASON_TOKEN_RE = re.compile(r"^[A-Z0-9_]{1,48}$")
+
+
+class ProviderOutputError(ValueError):
+    """Structured provider output failure carrying safe finish-reason or parse-error metadata."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_kind: str,
+        finish_reason: str | None = None,
+        parse_error_type: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_kind = error_kind
+        self.finish_reason = finish_reason
+        self.parse_error_type = parse_error_type
+
 
 _STATUS_HINTS: dict[int, str] = {
     400: "Bad request; verify the configured model ID and request parameters.",
@@ -122,6 +144,34 @@ def build_openai_chat_payload(
     return payload
 
 
+def _normalize_safe_reason_token(raw: object, default: str = "UNKNOWN") -> str:
+    if not isinstance(raw, str):
+        return default
+    token = raw.strip().upper()
+    if _SAFE_REASON_TOKEN_RE.match(token):
+        return token
+    return default
+
+
+def _build_gemini_thinking_config(model_lower: str) -> dict[str, Any] | None:
+    """Return a minimal thinkingConfig for thinking-capable Gemini models.
+
+    Gemini counts thinking tokens against maxOutputTokens, so default dynamic thinking
+    can truncate structured JSON output. Gemini 3.x/4.x use thinkingLevel, Gemini 2.5
+    uses thinkingBudget (rejecting thinkingLevel), and older 1.5/2.0 models reject
+    thinkingConfig altogether.
+    """
+    if _GEMINI_V3_MINIMAL_THINKING_RE.match(model_lower):
+        return {"thinkingLevel": "MINIMAL"}
+    if _GEMINI_V3_PLUS_RE.match(model_lower):
+        return {"thinkingLevel": "LOW"}
+    if _GEMINI_V25_RE.match(model_lower):
+        if "-pro" in model_lower:
+            return {"thinkingBudget": 128}
+        return {"thinkingBudget": 0}
+    return None
+
+
 def build_gemini_generation_config(
     model: str,
     *,
@@ -130,13 +180,120 @@ def build_gemini_generation_config(
     response_mime_type: str | None = None,
 ) -> dict[str, Any]:
     """Build a Gemini generationConfig compatible with Gemini 3.x/4.x and legacy 2.x models."""
-    config: dict[str, Any] = {"maxOutputTokens": max_output_tokens}
+    model_lower = model.strip().lower().removeprefix("models/")
+    bounded_tokens = max(1, min(int(max_output_tokens), MAX_LLM_OUTPUT_TOKENS))
+    config: dict[str, Any] = {"maxOutputTokens": bounded_tokens}
     if response_mime_type is not None:
         config["responseMimeType"] = response_mime_type
+    thinking_cfg = _build_gemini_thinking_config(model_lower)
+    if thinking_cfg is not None:
+        config["thinkingConfig"] = thinking_cfg
     # Gemini 3.x+ deprecates temperature/top_p/top_k and can reject them with 400 INVALID_ARGUMENT.
-    if temperature is not None and not _GEMINI_V3_PLUS_RE.match(model.strip().lower()):
+    if temperature is not None and not _GEMINI_V3_PLUS_RE.match(model_lower):
         config["temperature"] = temperature
     return config
+
+
+def extract_gemini_response_text(
+    data: dict[str, Any],
+    *,
+    require_complete: bool = True,
+) -> str:
+    """Extract non-thought text from a Gemini generateContent payload with safe diagnostics."""
+    candidates = data.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        prompt_feedback = data.get("promptFeedback")
+        block_reason = (
+            prompt_feedback.get("blockReason") if isinstance(prompt_feedback, dict) else None
+        )
+        if isinstance(block_reason, str) and block_reason.strip():
+            safe_reason = _normalize_safe_reason_token(block_reason, default="BLOCKED")
+            raise ProviderOutputError(
+                f"Gemini blocked request (blockReason={safe_reason}).",
+                error_kind="blocked",
+                finish_reason=safe_reason,
+            )
+        raise ProviderOutputError(
+            "Gemini returned empty candidates.",
+            error_kind="empty_candidates",
+            finish_reason="EMPTY_CANDIDATES",
+        )
+
+    candidate = candidates[0]
+    if not isinstance(candidate, dict):
+        raise ProviderOutputError(
+            "Gemini returned malformed candidate.",
+            error_kind="empty_candidates",
+            finish_reason="EMPTY_CANDIDATES",
+        )
+
+    raw_finish = candidate.get("finishReason")
+    finish_reason = (
+        _normalize_safe_reason_token(raw_finish)
+        if isinstance(raw_finish, str) and raw_finish.strip()
+        else None
+    )
+
+    content = candidate.get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    text_chunks: list[str] = []
+    saw_thought_part = False
+    if isinstance(parts, list):
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            if part.get("thought") is True:
+                saw_thought_part = True
+                continue
+            part_text = part.get("text")
+            if isinstance(part_text, str) and part_text:
+                text_chunks.append(part_text)
+
+    combined = "".join(text_chunks)
+
+    if require_complete and finish_reason == "MAX_TOKENS":
+        raise ProviderOutputError(
+            "Gemini output truncated at maxOutputTokens (finishReason=MAX_TOKENS).",
+            error_kind="truncated",
+            finish_reason="MAX_TOKENS",
+        )
+
+    if not combined.strip():
+        if finish_reason == "MAX_TOKENS":
+            raise ProviderOutputError(
+                "Gemini output empty/truncated at maxOutputTokens (finishReason=MAX_TOKENS).",
+                error_kind="truncated",
+                finish_reason="MAX_TOKENS",
+            )
+        if finish_reason is not None and finish_reason not in {"STOP", "FINISH_REASON_UNSPECIFIED"}:
+            raise ProviderOutputError(
+                f"Gemini stopped without text (finishReason={finish_reason}).",
+                error_kind="finish_reason",
+                finish_reason=finish_reason,
+            )
+        fallback_reason = "THOUGHT_ONLY" if saw_thought_part else "NO_TEXT"
+        raise ProviderOutputError(
+            f"Gemini candidate contained no text part ({fallback_reason}).",
+            error_kind="no_text_part",
+            finish_reason=fallback_reason,
+        )
+
+    if (
+        require_complete
+        and finish_reason is not None
+        and finish_reason
+        not in {
+            "STOP",
+            "FINISH_REASON_UNSPECIFIED",
+        }
+    ):
+        raise ProviderOutputError(
+            f"Gemini response ended early (finishReason={finish_reason}).",
+            error_kind="finish_reason",
+            finish_reason=finish_reason,
+        )
+
+    return combined
 
 
 class _BoundedByteStream(httpx.SyncByteStream):
@@ -453,7 +610,86 @@ def describe_provider_error(
             hint=hint,
         )
 
-    if isinstance(exc, (json.JSONDecodeError, ValueError, KeyError, IndexError, TypeError)):
+    output_err = next((e for e in chain if isinstance(e, ProviderOutputError)), None)
+    if output_err is not None:
+        if output_err.error_kind == "truncated":
+            reason = _normalize_safe_reason_token(output_err.finish_reason, default="MAX_TOKENS")
+            hint = "Response hit maxOutputTokens before completing JSON."
+            return ProviderErrorDetail(
+                summary=f"{label}: output truncated (finishReason={reason}) — {hint}",
+                http_status=None,
+                error_type="output_truncated",
+                error_code=reason,
+                error_message=None,
+                hint=hint,
+            )
+        if output_err.error_kind == "empty_candidates":
+            reason = _normalize_safe_reason_token(
+                output_err.finish_reason, default="EMPTY_CANDIDATES"
+            )
+            hint = "Provider returned no candidate responses."
+            return ProviderErrorDetail(
+                summary=f"{label}: empty candidates ({reason}) — {hint}",
+                http_status=None,
+                error_type="empty_candidates",
+                error_code=reason,
+                error_message=None,
+                hint=hint,
+            )
+        if output_err.error_kind == "blocked":
+            reason = _normalize_safe_reason_token(output_err.finish_reason, default="BLOCKED")
+            hint = "Provider blocked the response."
+            return ProviderErrorDetail(
+                summary=f"{label}: response blocked (blockReason={reason}) — {hint}",
+                http_status=None,
+                error_type="response_blocked",
+                error_code=reason,
+                error_message=None,
+                hint=hint,
+            )
+        if output_err.error_kind in ("finish_reason", "no_text_part"):
+            reason = _normalize_safe_reason_token(output_err.finish_reason, default="NO_TEXT")
+            hint = "Provider returned no usable text output."
+            return ProviderErrorDetail(
+                summary=f"{label}: incomplete output (finishReason={reason}) — {hint}",
+                http_status=None,
+                error_type=output_err.error_kind,
+                error_code=reason,
+                error_message=None,
+                hint=hint,
+            )
+        raw_parse_type = output_err.parse_error_type or type(output_err).__name__
+        code = (
+            raw_parse_type
+            if re.match(r"^[A-Za-z][A-Za-z0-9_]{0,47}$", raw_parse_type)
+            else "ValueError"
+        )
+        if output_err.error_kind == "parse_error":
+            hint = "Provider returned malformed JSON."
+        else:
+            hint = "Provider JSON did not match the expected schema."
+        return ProviderErrorDetail(
+            summary=f"{label}: invalid JSON output ({code}) — {hint}",
+            http_status=None,
+            error_type="invalid_response",
+            error_code=code,
+            error_message=None,
+            hint=hint,
+        )
+
+    json_err = next((e for e in chain if isinstance(e, json.JSONDecodeError)), None)
+    if json_err is not None:
+        hint = "Provider returned malformed JSON."
+        return ProviderErrorDetail(
+            summary=f"{label}: invalid JSON output (JSONDecodeError) — {hint}",
+            http_status=None,
+            error_type="invalid_response",
+            error_code="JSONDecodeError",
+            error_message=None,
+            hint=hint,
+        )
+
+    if isinstance(exc, (ValueError, KeyError, IndexError, TypeError)):
         code = type(exc).__name__
         hint = "Provider returned an unexpected or invalid JSON response."
         return ProviderErrorDetail(
@@ -769,7 +1005,7 @@ def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
             )
             resp.raise_for_status()
             data = read_bounded_json(resp)
-            _ = data["candidates"][0]["content"]["parts"][0]["text"]
+            _ = extract_gemini_response_text(data, require_complete=False)
         elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
         return ProviderPingResult(
             provider="gemini",
