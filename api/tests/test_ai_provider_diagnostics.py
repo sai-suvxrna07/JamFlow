@@ -461,6 +461,16 @@ def test_payload_builders_support_both_current_and_legacy_models() -> None:
     assert gpt6["reasoning_effort"] == "none"
     assert "temperature" not in gpt6
 
+    gpt_sol = build_openai_chat_payload(
+        "gpt-6.2-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=16,
+        temperature=0.7,
+    )
+    assert gpt_sol["max_completion_tokens"] == 16
+    assert gpt_sol["reasoning_effort"] == "low"
+    assert "temperature" not in gpt_sol
+
     gpt4 = build_openai_chat_payload(
         "gpt-4o-mini",
         messages=[{"role": "user", "content": "hi"}],

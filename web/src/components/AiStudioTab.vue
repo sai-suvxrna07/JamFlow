@@ -606,11 +606,12 @@ onUnmounted(() => {
               · {{ beatResult.parts.length }} channels · {{ beatResult.latency_ms }}ms
             </span>
             <span
-              v-if="isFallbackResult(beatResult) && beatResult.fallback_reason"
+              v-if="beatResult.fallback_reason"
               class="fallback-reason"
               data-testid="beat-fallback-reason"
             >
-              Fallback reason: {{ beatResult.fallback_reason }}
+              {{ isFallbackResult(beatResult) ? "Fallback reason" : "Failover reason" }}:
+              {{ beatResult.fallback_reason }}
             </span>
           </div>
           <div class="preview-actions">
@@ -855,11 +856,12 @@ onUnmounted(() => {
               · {{ fillResult.parts.length }} channels · {{ fillResult.latency_ms }}ms
             </span>
             <span
-              v-if="isFallbackResult(fillResult) && fillResult.fallback_reason"
+              v-if="fillResult.fallback_reason"
               class="fallback-reason"
               data-testid="fill-fallback-reason"
             >
-              Fallback reason: {{ fillResult.fallback_reason }}
+              {{ isFallbackResult(fillResult) ? "Fallback reason" : "Failover reason" }}:
+              {{ fillResult.fallback_reason }}
             </span>
           </div>
           <div class="preview-actions">

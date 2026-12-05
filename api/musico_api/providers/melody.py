@@ -25,12 +25,20 @@ from musico_api.providers.provider_status import (
     read_bounded_json,
     sanitize_error_text,
 )
+from musico_api.providers.quality_gate import (
+    MELODY_JSON_SCHEMA,
+    evaluate_melody_quality,
+    openai_strict_response_format,
+)
 
 logger = logging.getLogger(__name__)
 
 _MELODY_SYSTEM_PROMPT = (
-    "You compose memorable, singable MIDI melodies as strict compact JSON only. "
-    "Use phrasing, rests, stepwise motion with expressive leaps, and dynamic velocities."
+    "You compose memorable, singable MIDI melodies for a DAW. "
+    "Match the JSON schema exactly. Stay in the requested key/scale, bar count, and "
+    "time signature. Use phrasing with rests, mostly stepwise motion with occasional "
+    "expressive leaps, cadences into the tonic, and dynamic velocities. "
+    "Keep pitches in MIDI 48-84 unless the prompt demands otherwise."
 )
 
 
@@ -44,12 +52,13 @@ def _build_melody_prompt(req: MelodyRequest, retry_feedback: str | None = None) 
     base = (
         f"Melody: {req.bars} bars ({max_beats:g} beats) in {req.key}, "
         f"{req.bpm} BPM ({req.time_signature}). Vibe: {req.prompt[:180]}.\n"
-        'Return compact JSON ONLY: {"nt":[[pitch,start,dur,vel],...]}\n'
-        f"Rules: pitch 48..84 in {req.key}, 0<=start<{max_beats:g}, "
-        "0<dur<=4, vel 0.45..0.96, 6..48 notes with musical rests and cadence."
+        'Schema: {"notes":[{"pitch":int,"start":number,"duration":number,"velocity":number}]}\n'
+        f"Hard rules: pitch 48..84 diatonic to {req.key}; 0<=start<{max_beats:g}; "
+        "0<duration<=4; velocity 0.45..0.96; "
+        f"{max(6, req.bars * 2)}..{max(24, req.bars * 10)} notes with rests and a tonic cadence."
     )
     if retry_feedback:
-        base += f"\nFix previous error: {retry_feedback[:160]}"
+        base += f"\nCORRECTIVE_FEEDBACK: {retry_feedback[:220]}"
     return base
 
 
@@ -81,7 +90,9 @@ class OpenAIMelodyProvider:
                             ],
                             max_tokens=self.settings.llm_max_output_tokens_melody,
                             temperature=self.settings.llm_temperature,
-                            response_format={"type": "json_object"},
+                            response_format=openai_strict_response_format(
+                                "melody_notes", MELODY_JSON_SCHEMA
+                            ),
                         ),
                     )
                     resp.raise_for_status()
@@ -95,7 +106,16 @@ class OpenAIMelodyProvider:
                             self.last_token_usage.completion_tokens,
                             self.last_token_usage.total_tokens,
                         )
-                    return str(data["choices"][0]["message"]["content"])
+                    content = data["choices"][0]["message"]["content"]
+                    if not content or not str(content).strip():
+                        raise ProviderOutputError(
+                            "OpenAI returned empty melody JSON.",
+                            error_kind="empty_output",
+                            parse_error_type="EmptyContentError",
+                        )
+                    return str(content)
+            except ProviderOutputError:
+                raise
             except httpx.HTTPStatusError as exc:
                 last_err = exc
                 if exc.response.status_code in _NON_RETRYABLE_STATUS_CODES:
@@ -292,6 +312,35 @@ class MelodyGeneratorService:
                 accum_usage = call_usage if accum_usage is None else accum_usage + call_usage
             try:
                 notes = validate_note_list_json(raw_json, max_beats=max_beats)
+                if self.provider.name not in (FALLBACK_PROVIDER_NAME, "mock"):
+                    scale_pcs: list[int] = []
+                    try:
+                        parsed = parse_music21_key(req.key)
+                        pitches = parsed.getScale().getPitches("C4", "B4")
+                        scale_pcs = sorted({int(p.pitchClass) for p in pitches})
+                    except Exception:
+                        scale_pcs = []
+                    note_dicts = [
+                        {
+                            "pitch": n.pitch,
+                            "start": n.start,
+                            "duration": n.duration,
+                            "velocity": n.velocity,
+                        }
+                        for n in notes
+                    ]
+                    quality_failures = evaluate_melody_quality(
+                        note_dicts,
+                        bars=req.bars,
+                        max_beats=max_beats,
+                        scale_pcs=scale_pcs or None,
+                    )
+                    if quality_failures:
+                        raise ProviderOutputError(
+                            "Quality gate failed: " + "; ".join(quality_failures),
+                            error_kind="quality_gate",
+                            parse_error_type="QualityGateError",
+                        )
                 midi_bytes = notes_to_midi_bytes(
                     notes,
                     bpm=req.bpm,
@@ -308,7 +357,7 @@ class MelodyGeneratorService:
                 )
             except ValueError as exc:
                 last_error = exc
-                feedback = str(exc)
+                feedback = str(exc)[:220]
 
         raise ValueError(
             f"Melody validation failed after {self.max_retries + 1} attempts: {last_error}"

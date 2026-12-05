@@ -38,6 +38,13 @@ from musico_api.providers.provider_status import (
     read_bounded_json,
     sanitize_error_text,
 )
+from musico_api.providers.quality_gate import (
+    BEAT_FILL_JSON_SCHEMA,
+    assert_beat_fill_quality,
+    openai_strict_response_format,
+    repair_notes,
+    repair_steps,
+)
 from musico_api.providers.style_engine import (
     PromptMusicPlan,
     build_part_mix_spec,
@@ -80,10 +87,14 @@ _VALID_ROLES = frozenset({"drums", "bass", "chords", "lead", "arp", "pad"})
 _VALID_KINDS = frozenset({"synth", "fm_synth", "drum_kit", "sampler"})
 
 _BEAT_FILL_SYSTEM_PROMPT = (
-    "You are a hit music producer generating editable DAW tracks. "
-    "Return strict compact JSON only with zero prose. "
-    "Craft genre-authentic grooves: dynamic velocities, ghost notes, hi-hat accents/rolls, "
-    "kick-locked 808/bass on chord roots/5ths, voice-led chords, and phrased melodies with rests."
+    "You are a hit music producer writing editable DAW MIDI/step data. "
+    "Output must match the supplied JSON schema exactly (no prose, no markdown). "
+    "Hard constraints you must obey: stay in the given key/scale, respect tempo, bar count, "
+    "and time signature, cover every requested role, map named instruments to catalog "
+    "preset_id values (e.g. violin solo -> solo-violin), and keep genre-appropriate density. "
+    "Craft producer-grade grooves: dynamic velocities, ghost notes, hi-hat accents/rolls, "
+    "kick-locked 808/bass on chord roots/5ths, voice-led chords, phrased melodies with rests, "
+    "and bar-to-bar variation (never copy bar 1 identically across the loop)."
 )
 
 
@@ -203,10 +214,27 @@ def _clamp_vel(val: Any, default: float = 0.85) -> float:
 
 
 def _expand_compact_steps(raw_steps: Any, step_count: int) -> list[dict[str, Any]]:
-    """Decode either verbose step dicts or compact sparse [idx, vel?, pitch_offset?] tuples."""
+    """Decode verbose grids, structured {index,...} hits, or compact [idx, vel?] tuples."""
     if not isinstance(raw_steps, list) or not raw_steps:
         return []
-    # Verbose format: list of {"active": ..., "velocity": ..., "pitch_offset": ...}
+    # Structured Outputs / sparse hit objects: {"index": 0, "velocity": 0.9, "pitch_offset": 0}
+    if isinstance(raw_steps[0], dict) and "index" in raw_steps[0]:
+        grid = [{"active": False, "velocity": 0.85, "pitch_offset": 0} for _ in range(step_count)]
+        for item in raw_steps:
+            if not isinstance(item, dict):
+                continue
+            try:
+                idx = int(item["index"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if 0 <= idx < step_count:
+                grid[idx] = {
+                    "active": True,
+                    "velocity": _clamp_vel(item.get("velocity", 0.86), 0.86),
+                    "pitch_offset": max(-24, min(24, int(item.get("pitch_offset", 0) or 0))),
+                }
+        return grid
+    # Verbose full-grid format: list of {"active": ..., "velocity": ..., "pitch_offset": ...}
     if isinstance(raw_steps[0], dict):
         return [s for s in raw_steps if isinstance(s, dict)]
 
@@ -573,31 +601,28 @@ def validate_and_normalize_beat_fill(
     warnings: list[str] = []
     normalized_parts: list[dict[str, Any]] = []
     for part in model.parts:
-        steps = [s.model_dump() for s in part.steps[:step_count]]
-        if len(steps) < step_count:
-            steps.extend(
-                {"active": False, "velocity": 0.85, "pitch_offset": 0}
-                for _ in range(step_count - len(steps))
-            )
-
-        norm_notes: list[dict[str, Any]] = []
-        for n in part.notes:
-            if n.start >= max_beats:
-                warnings.append(f"Trimmed out-of-range note at beat {n.start:.2f} in {part.name}.")
-                continue
-            dur = min(n.duration, max(0.0625, max_beats - n.start))
-            pitch = n.pitch
-            if scale_lock and part.role != "drums":
-                pitch = _snap_pitch_to_scale(pitch, scale_pcs)
-            norm_notes.append(
-                {
-                    "pitch": int(pitch),
-                    "start": round(float(n.start), 4),
-                    "duration": round(float(dur), 4),
-                    "velocity": round(float(n.velocity), 3),
-                }
-            )
-        norm_notes.sort(key=lambda item: (item["start"], item["pitch"]))
+        steps = repair_steps([s.model_dump() for s in part.steps], step_count)
+        raw_note_dicts = [
+            {
+                "pitch": n.pitch,
+                "start": n.start,
+                "duration": n.duration,
+                "velocity": n.velocity,
+            }
+            for n in part.notes
+        ]
+        before_count = len(raw_note_dicts)
+        norm_notes = repair_notes(
+            raw_note_dicts,
+            max_beats=max_beats,
+            scale_pcs=scale_pcs,
+            scale_lock=scale_lock,
+            role=part.role,
+            snap_pitch_fn=_snap_pitch_to_scale,
+        )
+        if before_count > len(norm_notes):
+            trimmed = before_count - len(norm_notes)
+            warnings.append(f"Repaired/trimmed {trimmed} out-of-range notes in {part.name}.")
 
         has_activity = any(s["active"] for s in steps) or len(norm_notes) > 0
         if not has_activity:
@@ -629,8 +654,12 @@ def validate_and_normalize_beat_fill(
     total_bars = bars
     if effective_song_bars >= 16:
         available_roles = list(dict.fromkeys(str(p["role"]) for p in normalized_parts))
+        # Accept either compact arr tuples or structured arrangement objects.
+        arr_payload = raw_arr
+        if isinstance(parsed_obj, dict) and not arr_payload:
+            arr_payload = parsed_obj.get("arrangement")
         section_specs = parse_llm_arrangement_plan(
-            raw_arr,
+            arr_payload,
             total_bars=effective_song_bars,
             available_roles=available_roles,
             plan=plan,
@@ -668,18 +697,35 @@ def _build_beat_fill_prompt(req: BeatFillRequest, retry_feedback: str | None = N
     scale_pcs = _scale_pcs_for_request(req)
     scale_names = ",".join(_NOTE_NAMES_SHARP[pc % 12] for pc in scale_pcs)
     roles = req.target_roles or ["drums", "bass"]
+    # Keep prompt compact for LLM context while style parsing still sees full prompt.
+    prompt_snippet = " ".join(req.prompt.split())[:240]
 
     lines = [
-        f"{req.mode}({req.fill_mode})|{plan.style.label}|{req.key}({scale_names})"
-        f"|{req.bpm}BPM {req.time_signature}|{req.bars}b({max_beats:g}bt,{step_count}st)",
-        f"Prompt:{req.prompt[:180]}",
+        f"Task:{req.mode}/{req.fill_mode} style={plan.style.label}",
+        f"Key:{req.key} scale=[{scale_names}] scale_lock={req.scale_lock}",
+        f"Tempo:{req.bpm}BPM sig={req.time_signature} motif_bars={req.bars} "
+        f"beats={max_beats:g} steps={step_count} song_bars={req.song_bars}",
+        f"Prompt:{prompt_snippet}",
         f"Roles:{','.join(roles)}",
+        "Hard rules: every melodic pitch in scale; 0<=note.start<"
+        f"{max_beats:g}; duration>0; velocity 0.05..1.0; "
+        f"drum step index 0..{step_count - 1}; vary each bar; no empty requested roles.",
     ]
     if plan.named_instruments:
         locks = ",".join(f"{r}={pid}" for r, pid in plan.named_instruments.items())
-        lines.append(f"LOCKED:{locks}")
+        lines.append(f"LOCKED_PRESETS:{locks} (must use these exact preset_id values)")
     if plan.heavy_808:
-        lines.append("808:saturated-808/glide-808,MIDI 32-48,sustain 1.5-3.2b,vel 0.90-0.98.")
+        lines.append(
+            "808: use saturated-808 or glide-808; MIDI 32-48; sustain 1.5-3.2 beats; "
+            "vel 0.90-0.98; lock to kick."
+        )
+    density = plan.style.id
+    if density in ("ovo_late_night", "lofi", "rnb"):
+        lines.append("Density: sparse-medium drums, sustained chords, lyrical lead with rests.")
+    elif density in ("trap", "drill"):
+        lines.append("Density: punchy kicks, rolling hats, heavy 808, sparse dark chords.")
+    else:
+        lines.append("Density: genre-authentic groove; avoid machine-gun fills every step.")
 
     if req.context and req.context.bar_chords:
         chords_str = " ".join(
@@ -693,30 +739,24 @@ def _build_beat_fill_prompt(req: BeatFillRequest, retry_feedback: str | None = N
 
     lines.append(format_full_preset_catalog_compact(allow_chiptune=plan.allow_chiptune))
     lines.append(f"Groove:{plan.style.groove_hint}")
+    lines.append(
+        "Schema fields: pattern_name, swing, parts[{role,name,preset_id,steps[{index,velocity,"
+        "pitch_offset}],notes[{pitch,start,duration,velocity}]}], arrangement"
+        "[{name,bars,active_roles,variation}]."
+    )
     if req.mode == "beat" and req.song_bars >= 16:
         lines.append(
-            'JSON:{"name":"str","swing":0..0.3,'
-            '"arr":[["Intro",4,["chords","pad"],"filtered"],'
-            '["Beat Switch",8,[...],"beat_switch"],'
-            '["Outro",4,["chords","pad"],"fade"]],'
-            '"parts":[{"r":"drums|bass|chords|lead|arp|pad","n":"str","p":"preset_id",'
-            '"s":[[step,vel,poff?]],"nt":[[midi,st,dur,vel]]}]}'
-        )
-        lines.append(
-            f"Arr:{req.song_bars}b total (Intro,Verse 1,Hook,Verse 2,Beat Switch,Final Hook,Outro)."
+            f"Arrangement:{req.song_bars} bars with distinct Intro/Verse/Hook/Beat Switch/Outro; "
+            "vary active_roles and variation per section."
         )
     else:
-        lines.append(
-            'JSON:{"name":"str","swing":0..0.3,'
-            '"parts":[{"r":"drums|bass|chords|lead|arp|pad","n":"str","p":"preset_id",'
-            '"s":[[step,vel,poff?]],"nt":[[midi,st,dur,vel]]}]}'
-        )
+        lines.append("Arrangement: return [] when not building a full-song form.")
     lines.append(
-        f"Rules:p from Catalog only.Drums:3-5 parts,s(0..{step_count - 1})."
-        f"Melodic:nt(0<=st<{max_beats:g}),in key,rests,varied vel."
+        "Drums: 3-5 kit parts with preset_id from Catalog. Lead MIDI usually 55-88; "
+        "bass 28-52; chords/pad 48-84."
     )
     if retry_feedback:
-        lines.append(f"Fix:{retry_feedback[:140]}")
+        lines.append(f"CORRECTIVE_FEEDBACK:{retry_feedback[:280]}")
     return "\n".join(lines)
 
 
@@ -773,7 +813,8 @@ _MAX_PROVIDER_ATTEMPTS = 2
 class OpenAIBeatFillProvider:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.name = f"openai:{settings.openai_model}"
+        self.model = settings.openai_beat_model or settings.openai_model
+        self.name = f"openai:{self.model}"
         self.last_token_usage: TokenUsage | None = None
 
     def generate_raw_json(self, req: BeatFillRequest, retry_feedback: str | None = None) -> str:
@@ -787,14 +828,16 @@ class OpenAIBeatFillProvider:
                         "https://api.openai.com/v1/chat/completions",
                         headers={"Authorization": f"Bearer {self.settings.openai_api_key}"},
                         json=build_openai_chat_payload(
-                            self.settings.openai_model,
+                            self.model,
                             messages=[
                                 {"role": "system", "content": _BEAT_FILL_SYSTEM_PROMPT},
                                 {"role": "user", "content": prompt},
                             ],
                             max_tokens=self.settings.llm_max_output_tokens_beat,
                             temperature=self.settings.llm_temperature,
-                            response_format={"type": "json_object"},
+                            response_format=openai_strict_response_format(
+                                "beat_fill", BEAT_FILL_JSON_SCHEMA
+                            ),
                         ),
                     )
                     resp.raise_for_status()
@@ -804,12 +847,21 @@ class OpenAIBeatFillProvider:
                         logger.info(
                             "OpenAI %s (%s) tokens: prompt=%d completion=%d total=%d",
                             req.mode,
-                            self.settings.openai_model,
+                            self.model,
                             self.last_token_usage.prompt_tokens,
                             self.last_token_usage.completion_tokens,
                             self.last_token_usage.total_tokens,
                         )
-                    return str(data["choices"][0]["message"]["content"])
+                    content = data["choices"][0]["message"]["content"]
+                    if not content or not str(content).strip():
+                        raise ProviderOutputError(
+                            "OpenAI returned empty beat JSON.",
+                            error_kind="empty_output",
+                            parse_error_type="EmptyContentError",
+                        )
+                    return str(content)
+            except ProviderOutputError:
+                raise
             except httpx.HTTPStatusError as exc:
                 last_err = exc
                 if exc.response.status_code in _NON_RETRYABLE_STATUS_CODES:
@@ -1836,7 +1888,7 @@ def select_beat_fill_provider(settings: Settings) -> BeatFillProvider:
 
 
 class BeatFillService:
-    """Runs Beat Maker / Context Fill with strict schema validation and retry-on-invalid."""
+    """Runs Beat Maker / Context Fill with schema validation, repair, and quality-gate retry."""
 
     def __init__(self, provider: BeatFillProvider, max_attempts: int = 2) -> None:
         self.provider = provider
@@ -1848,6 +1900,7 @@ class BeatFillService:
         feedback: str | None = None
         last_err: Exception | None = None
         accum_usage: TokenUsage | None = None
+        skip_quality_gate = _is_fallback_provider_name(self.provider.name)
 
         for attempt in range(1, self.max_attempts + 1):
             raw = self.provider.generate_raw_json(req, retry_feedback=feedback)
@@ -1865,6 +1918,14 @@ class BeatFillService:
                     prompt=req.prompt,
                     song_bars=req.song_bars,
                 )
+                if not skip_quality_gate:
+                    assert_beat_fill_quality(
+                        normalized,
+                        bars=req.bars,
+                        time_signature=req.time_signature,
+                        song_bars=req.song_bars,
+                        target_roles=req.target_roles,
+                    )
                 latency_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
                 cost = _estimate_cost(self.provider.name, attempt, accum_usage)
                 return BeatFillResult(
@@ -1885,8 +1946,14 @@ class BeatFillService:
                 )
             except ValueError as exc:
                 last_err = exc
-                feedback = str(exc)
+                # Short corrective message for the next OpenAI/Gemini attempt.
+                feedback = str(exc)[:280]
 
         raise ValueError(
-            f"AI {req.mode} failed schema validation after {self.max_attempts} attempts: {last_err}"
+            f"AI {req.mode} failed schema/quality validation after "
+            f"{self.max_attempts} attempts: {last_err}"
         ) from last_err
+
+
+def _is_fallback_provider_name(provider_name: str) -> bool:
+    return provider_name in (FALLBACK_PROVIDER_NAME, "mock")

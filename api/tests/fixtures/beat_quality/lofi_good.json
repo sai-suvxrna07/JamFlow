@@ -1,0 +1,100 @@
+{
+  "pattern_name": "Dusty Lo-Fi Loop",
+  "swing": 0.24,
+  "parts": [
+    {
+      "role": "drums",
+      "name": "Lo-Fi Kick",
+      "preset_id": "kick-lofi",
+      "steps": [
+        {"index": 0, "velocity": 0.9, "pitch_offset": 0},
+        {"index": 7, "velocity": 0.72, "pitch_offset": 0},
+        {"index": 10, "velocity": 0.84, "pitch_offset": 0},
+        {"index": 16, "velocity": 0.9, "pitch_offset": 0},
+        {"index": 23, "velocity": 0.7, "pitch_offset": 0},
+        {"index": 26, "velocity": 0.82, "pitch_offset": 0},
+        {"index": 30, "velocity": 0.58, "pitch_offset": 0}
+      ],
+      "notes": []
+    },
+    {
+      "role": "drums",
+      "name": "Lo-Fi Snare",
+      "preset_id": "snare-lofi",
+      "steps": [
+        {"index": 4, "velocity": 0.84, "pitch_offset": 0},
+        {"index": 9, "velocity": 0.34, "pitch_offset": 0},
+        {"index": 12, "velocity": 0.86, "pitch_offset": 0},
+        {"index": 20, "velocity": 0.84, "pitch_offset": 0},
+        {"index": 28, "velocity": 0.88, "pitch_offset": 0}
+      ],
+      "notes": []
+    },
+    {
+      "role": "drums",
+      "name": "Dusty Hat",
+      "preset_id": "hat-trap-closed",
+      "steps": [
+        {"index": 0, "velocity": 0.66, "pitch_offset": 0},
+        {"index": 2, "velocity": 0.42, "pitch_offset": 0},
+        {"index": 4, "velocity": 0.6, "pitch_offset": 0},
+        {"index": 6, "velocity": 0.4, "pitch_offset": 0},
+        {"index": 8, "velocity": 0.64, "pitch_offset": 0},
+        {"index": 10, "velocity": 0.44, "pitch_offset": 0},
+        {"index": 12, "velocity": 0.58, "pitch_offset": 0},
+        {"index": 14, "velocity": 0.42, "pitch_offset": 0},
+        {"index": 16, "velocity": 0.66, "pitch_offset": 0},
+        {"index": 20, "velocity": 0.6, "pitch_offset": 0},
+        {"index": 24, "velocity": 0.64, "pitch_offset": 0},
+        {"index": 28, "velocity": 0.58, "pitch_offset": 0},
+        {"index": 31, "velocity": 0.36, "pitch_offset": 0}
+      ],
+      "notes": []
+    },
+    {
+      "role": "bass",
+      "name": "Warm Sub",
+      "preset_id": "trap-808",
+      "steps": [],
+      "notes": [
+        {"pitch": 36, "start": 0.0, "duration": 1.7, "velocity": 0.9},
+        {"pitch": 43, "start": 2.0, "duration": 1.6, "velocity": 0.86},
+        {"pitch": 41, "start": 4.0, "duration": 1.8, "velocity": 0.88},
+        {"pitch": 38, "start": 6.0, "duration": 1.7, "velocity": 0.84}
+      ]
+    },
+    {
+      "role": "chords",
+      "name": "Lo-Fi Felt Piano",
+      "preset_id": "lofi-felt-piano",
+      "steps": [],
+      "notes": [
+        {"pitch": 60, "start": 0.0, "duration": 2.2, "velocity": 0.72},
+        {"pitch": 63, "start": 0.0, "duration": 2.2, "velocity": 0.7},
+        {"pitch": 67, "start": 0.0, "duration": 2.2, "velocity": 0.68},
+        {"pitch": 57, "start": 2.5, "duration": 1.3, "velocity": 0.64},
+        {"pitch": 60, "start": 2.5, "duration": 1.3, "velocity": 0.62},
+        {"pitch": 55, "start": 4.0, "duration": 2.2, "velocity": 0.7},
+        {"pitch": 58, "start": 4.0, "duration": 2.2, "velocity": 0.68},
+        {"pitch": 62, "start": 4.0, "duration": 2.2, "velocity": 0.66},
+        {"pitch": 53, "start": 6.5, "duration": 1.3, "velocity": 0.64},
+        {"pitch": 57, "start": 6.5, "duration": 1.3, "velocity": 0.62}
+      ]
+    },
+    {
+      "role": "lead",
+      "name": "Soft Keys Lead",
+      "preset_id": "electric-rhodes",
+      "steps": [],
+      "notes": [
+        {"pitch": 72, "start": 0.5, "duration": 0.75, "velocity": 0.8},
+        {"pitch": 67, "start": 1.5, "duration": 0.75, "velocity": 0.74},
+        {"pitch": 60, "start": 2.5, "duration": 1.0, "velocity": 0.82},
+        {"pitch": 74, "start": 4.5, "duration": 0.5, "velocity": 0.78},
+        {"pitch": 72, "start": 5.25, "duration": 0.75, "velocity": 0.76},
+        {"pitch": 67, "start": 6.5, "duration": 1.0, "velocity": 0.8}
+      ]
+    }
+  ],
+  "arrangement": []
+}

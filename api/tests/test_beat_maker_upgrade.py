@@ -71,6 +71,7 @@ def _make_client(
     openai_api_key: str | None = None,
     gemini_api_key: str | None = None,
     openai_model: str = "gpt-6-luna",
+    openai_beat_model: str = "gpt-6.2-sol",
     gemini_model: str = "gemini-3.5-flash-lite",
 ) -> tuple[TestClient, _FakeDbSession]:
     cfg = Settings(
@@ -79,6 +80,7 @@ def _make_client(
         openai_api_key=openai_api_key,
         gemini_api_key=gemini_api_key,
         openai_model=openai_model,
+        openai_beat_model=openai_beat_model,
         gemini_model=gemini_model,
     )
     app = create_app(cfg)
@@ -103,6 +105,7 @@ def _make_client(
 
 
 def _compact_ai_beat_json() -> str:
+    # Dense enough to pass the musical quality gate for a 2-bar motif.
     return json.dumps(
         {
             "name": "Midnight Trap",
@@ -112,19 +115,57 @@ def _compact_ai_beat_json() -> str:
                     "r": "drums",
                     "n": "Trap Kick",
                     "p": "kick-trap",
-                    "s": [[0, 0.96], [6, 0.88], [10, 0.92], [16, 0.95], [22, 0.87]],
+                    "s": [
+                        [0, 0.96],
+                        [6, 0.88],
+                        [10, 0.92],
+                        [16, 0.95],
+                        [19, 0.74],
+                        [26, 0.9],
+                    ],
+                },
+                {
+                    "r": "drums",
+                    "n": "Trap Snare",
+                    "p": "snare-trap",
+                    "s": [[8, 0.94], [15, 0.4], [24, 0.95], [31, 0.42]],
                 },
                 {
                     "r": "drums",
                     "n": "Trap Hats",
                     "p": "hat-trap-closed",
-                    "s": [[0, 0.72], [2, 0.56], [4, 0.7], [14, 0.6, -2], [15, 0.55, -4]],
+                    "s": [
+                        [0, 0.72],
+                        [2, 0.56],
+                        [4, 0.7],
+                        [6, 0.58],
+                        [8, 0.74],
+                        [10, 0.6],
+                        [12, 0.7],
+                        [14, 0.6, -2],
+                        [15, 0.55, -4],
+                        [16, 0.72],
+                        [18, 0.56],
+                        [20, 0.7],
+                        [22, 0.58],
+                        [24, 0.74],
+                        [26, 0.6],
+                        [28, 0.7],
+                        [30, 0.62, -2],
+                    ],
                 },
                 {
                     "r": "bass",
                     "n": "Trap 808",
                     "p": "trap-808",
-                    "nt": [[36, 0.0, 1.5, 0.94], [39, 4.0, 1.5, 0.9]],
+                    "nt": [
+                        [36, 0.0, 1.5, 0.94],
+                        [36, 1.5, 0.9, 0.9],
+                        [43, 2.5, 1.2, 0.92],
+                        [36, 4.0, 1.5, 0.94],
+                        [39, 5.75, 1.0, 0.9],
+                        [31, 7.0, 0.8, 0.88],
+                    ],
                 },
                 {
                     "r": "chords",
@@ -134,13 +175,23 @@ def _compact_ai_beat_json() -> str:
                         [48, 0.0, 3.5, 0.72],
                         [51, 0.0, 3.5, 0.7],
                         [55, 0.0, 3.5, 0.72],
+                        [43, 4.0, 3.5, 0.7],
+                        [46, 4.0, 3.5, 0.68],
+                        [50, 4.0, 3.5, 0.7],
                     ],
                 },
                 {
                     "r": "lead",
                     "n": "Solo Violin",
                     "p": "solo-violin",
-                    "nt": [[60, 0.5, 1.0, 0.82], [63, 2.0, 1.0, 0.78], [67, 4.5, 1.5, 0.85]],
+                    "nt": [
+                        [60, 0.5, 1.0, 0.82],
+                        [63, 2.0, 1.0, 0.78],
+                        [67, 3.0, 0.75, 0.8],
+                        [60, 4.5, 1.0, 0.85],
+                        [65, 5.75, 0.75, 0.78],
+                        [67, 6.75, 1.0, 0.84],
+                    ],
                 },
             ],
         }
@@ -153,10 +204,11 @@ def test_auto_provider_chain_order_openai_then_gemini_then_fallback() -> None:
         llm_provider="auto",
         openai_api_key=_fake_openai_key("chain"),
         gemini_api_key=_fake_gemini_key("chain"),
+        openai_beat_model="gpt-6.2-sol",
     )
     chain = select_beat_fill_providers(cfg)
     assert [p.name for p in chain] == [
-        "openai:gpt-6-luna",
+        "openai:gpt-6.2-sol",
         "gemini:gemini-3.5-flash-lite",
         FALLBACK_PROVIDER_NAME,
     ]
@@ -205,8 +257,8 @@ def test_beat_openai_success_compact_params_and_token_usage(
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert data["provider"] == "openai:gpt-6-luna"
-    assert data["model"] == "gpt-6-luna"
+    assert data["provider"] == "openai:gpt-6.2-sol"
+    assert data["model"] == "gpt-6.2-sol"
     assert data["used_fallback"] is False
     assert data["fallback_reason"] is None
     assert data["usage"] == {
@@ -214,21 +266,30 @@ def test_beat_openai_success_compact_params_and_token_usage(
         "completion_tokens": 180,
         "total_tokens": 475,
     }
-    assert len(data["parts"]) == 5
+    assert len(data["parts"]) == 6
     preset_ids = {p["instrument_json"]["presetId"] for p in data["parts"]}
-    assert {"kick-trap", "hat-trap-closed", "trap-808", "grand-piano", "solo-violin"} == preset_ids
+    assert {
+        "kick-trap",
+        "snare-trap",
+        "hat-trap-closed",
+        "trap-808",
+        "grand-piano",
+        "solo-violin",
+    } == preset_ids
 
-    # Verify compact request settings & token caps
+    # Verify structured-output request settings & token caps
     assert len(captured_requests) == 1
     url, req_kwargs = captured_requests[0]
     assert "api.openai.com" in url
     body = req_kwargs["json"]
-    assert body["response_format"] == {"type": "json_object"}
+    assert body["model"] == "gpt-6.2-sol"
+    assert body["response_format"]["type"] == "json_schema"
+    assert body["response_format"]["json_schema"]["strict"] is True
     assert body["max_completion_tokens"] == 4096
-    assert body["reasoning_effort"] == "none"
+    assert body["reasoning_effort"] == "low"
     assert "max_tokens" not in body
     assert "temperature" not in body
-    assert len(body["messages"][1]["content"]) < 2200
+    assert len(body["messages"][1]["content"]) < 3200
 
 
 def test_beat_cross_provider_failover_openai_to_gemini_on_rate_limit(
@@ -277,7 +338,8 @@ def test_beat_cross_provider_failover_openai_to_gemini_on_rate_limit(
     assert data["provider"] == "gemini:gemini-3.5-flash-lite"
     assert data["model"] == "gemini-3.5-flash-lite"
     assert data["used_fallback"] is False
-    assert data["fallback_reason"] is None
+    assert data["fallback_reason"] is not None
+    assert "openai" in data["fallback_reason"].lower()
     assert data["usage"] == {
         "prompt_tokens": 280,
         "completion_tokens": 190,
@@ -410,6 +472,8 @@ def test_melody_cross_provider_failover_and_usage(monkeypatch: pytest.MonkeyPatc
     assert data["provider"] == "gemini:gemini-3.5-flash-lite"
     assert data["model"] == "gemini-3.5-flash-lite"
     assert data["used_fallback"] is False
+    assert data["fallback_reason"] is not None
+    assert "openai" in data["fallback_reason"].lower()
     assert data["usage"]["total_tokens"] == 150
     assert len(data["notes"]) == 3
 
@@ -571,7 +635,7 @@ def test_compact_prompt_is_lean_and_sanitizes_hallucinated_samples() -> None:
         context=ctx,
     )
     prompt = _build_beat_fill_prompt(req)
-    assert len(prompt) < 1600  # Compact input (~300-380 tokens)
+    assert len(prompt) < 2800  # Lean producer prompt with catalog + hard constraints
     assert "trap-808" in prompt
 
     raw_with_bad_sample = json.dumps(
@@ -764,28 +828,83 @@ def test_llm_named_instrument_override_and_anti_chiptune(
             "name": "Wrong Synth Beat",
             "swing": 0.12,
             "parts": [
-                {"r": "drums", "n": "Kick", "p": "kick-trap", "s": [[0, 0.95], [10, 0.88]]},
-                {"r": "drums", "n": "Snare", "p": "snare-lofi", "s": [[8, 0.9]]},
+                {
+                    "r": "drums",
+                    "n": "Kick",
+                    "p": "kick-trap",
+                    "s": [
+                        [0, 0.95],
+                        [10, 0.88],
+                        [16, 0.94],
+                        [22, 0.7],
+                        [26, 0.86],
+                        [32, 0.95],
+                        [38, 0.72],
+                        [42, 0.88],
+                        [48, 0.94],
+                        [51, 0.68],
+                        [58, 0.86],
+                    ],
+                },
+                {
+                    "r": "drums",
+                    "n": "Snare",
+                    "p": "snare-lofi",
+                    "s": [[8, 0.9], [24, 0.88], [40, 0.9], [55, 0.4], [56, 0.86]],
+                },
                 {
                     "r": "bass",
                     "n": "Weak Bass",
                     "p": "pluck-synth-bass",
-                    "nt": [[41, 0.0, 2.0, 0.85]],
+                    "nt": [
+                        [41, 0.0, 2.0, 0.85],
+                        [36, 4.0, 2.0, 0.9],
+                        [41, 8.0, 2.0, 0.88],
+                        [33, 12.0, 2.5, 0.92],
+                    ],
                 },
                 {
                     "r": "chords",
                     "n": "Keys",
                     "p": "electric-rhodes",
-                    "nt": [[53, 0.0, 3.5, 0.72], [56, 0.0, 3.5, 0.7]],
+                    "nt": [
+                        [53, 0.0, 3.5, 0.72],
+                        [56, 0.0, 3.5, 0.7],
+                        [48, 4.0, 3.5, 0.7],
+                        [51, 4.0, 3.5, 0.68],
+                        [53, 8.0, 3.5, 0.72],
+                        [60, 8.0, 3.5, 0.7],
+                        [48, 12.0, 3.5, 0.68],
+                        [53, 12.0, 3.5, 0.66],
+                    ],
                 },
                 {
                     "r": "lead",
                     "n": "8-bit Lead",
                     "p": "chiptune-square",
                     "instrument_json": {"waveform": "square"},
-                    "nt": [[65, 0.0, 1.5, 0.84], [68, 2.0, 1.5, 0.80]],
+                    "nt": [
+                        [65, 0.0, 1.5, 0.84],
+                        [68, 2.0, 1.5, 0.8],
+                        [60, 4.5, 1.0, 0.78],
+                        [65, 6.0, 1.5, 0.82],
+                        [72, 8.5, 1.0, 0.86],
+                        [68, 10.0, 1.5, 0.8],
+                        [65, 12.5, 1.0, 0.78],
+                        [60, 14.0, 1.5, 0.84],
+                    ],
                 },
-                {"r": "pad", "n": "Pad", "p": "dark-atmospheric-pad", "nt": [[53, 0.0, 4.0, 0.6]]},
+                {
+                    "r": "pad",
+                    "n": "Pad",
+                    "p": "dark-atmospheric-pad",
+                    "nt": [
+                        [53, 0.0, 4.0, 0.6],
+                        [48, 4.0, 4.0, 0.58],
+                        [53, 8.0, 4.0, 0.6],
+                        [50, 12.0, 4.0, 0.56],
+                    ],
+                },
             ],
         }
     )
@@ -1251,7 +1370,7 @@ def test_beat_gemini_fenced_json_and_thought_parts_parsed_reliably(
             prompt="dusty boom bap trap beat",
         )
         assert normalized["pattern_name"] == "Midnight Trap"
-        assert len(normalized["parts"]) == 5
+        assert len(normalized["parts"]) == 6
 
     # 2. Full /api/ai/beat Gemini path tolerates thought part + fenced JSON and sums thoughts tokens
     client, _db = _make_client(
@@ -1312,7 +1431,7 @@ def test_beat_gemini_fenced_json_and_thought_parts_parsed_reliably(
         "completion_tokens": 250,
         "total_tokens": 560,
     }
-    assert len(data["parts"]) == 5
+    assert len(data["parts"]) == 6
     assert len(captured_payloads) == 1
     gen_cfg = captured_payloads[0]["generationConfig"]
     assert gen_cfg["responseMimeType"] == "application/json"
