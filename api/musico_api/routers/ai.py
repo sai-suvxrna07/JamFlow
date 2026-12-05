@@ -806,13 +806,17 @@ def generate_beat(
     ):
         effective_key = plan.suggested_key
 
+    effective_bars = payload.bars
+    if "bars" not in fields_set and payload.song_bars < effective_bars:
+        effective_bars = payload.song_bars
+
     analyzer = ProjectContextAnalyzer()
     ctx = analyzer.analyze(
         key=effective_key,
         bpm=effective_bpm,
         time_signature=payload.time_signature,
         bar_start=0,
-        bar_end=payload.bars,
+        bar_end=effective_bars,
     )
 
     roles: list[str] = ["drums"]
@@ -834,7 +838,7 @@ def generate_beat(
         genre=payload.genre,
         key=effective_key,
         bpm=effective_bpm,
-        bars=payload.bars,
+        bars=effective_bars,
         time_signature=payload.time_signature,
         scale_lock=payload.scale_lock,
         target_roles=roles,

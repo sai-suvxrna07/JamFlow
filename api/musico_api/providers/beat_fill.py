@@ -697,9 +697,9 @@ def _build_beat_fill_prompt(req: BeatFillRequest, retry_feedback: str | None = N
     scale_pcs = _scale_pcs_for_request(req)
     scale_names = ",".join(_NOTE_NAMES_SHARP[pc % 12] for pc in scale_pcs)
     roles = req.target_roles or ["drums", "bass"]
-    # Keep prompt compact for LLM context while style parsing still sees full prompt.
+    # Keep prompt compact for LLM context while style parsing still sees full prompt
+    # (#28: collapse newlines / bound snippet; #33: richer Task/Key/Tempo hard constraints).
     prompt_snippet = " ".join(req.prompt.split())[:240]
-
     lines = [
         f"Task:{req.mode}/{req.fill_mode} style={plan.style.label}",
         f"Key:{req.key} scale=[{scale_names}] scale_lock={req.scale_lock}",

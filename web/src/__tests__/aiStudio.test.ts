@@ -1,7 +1,14 @@
 import { createPinia, setActivePinia } from "pinia";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { AiArrangementSection, AiGeneratedPart } from "../lib/api";
+import {
+  BEAT_GENRE_OPTIONS,
+  BEAT_SONG_LENGTH_OPTIONS,
+  MAX_AI_PROMPT_CHARS,
+  type AiArrangementSection,
+  type AiGeneratedPart,
+  computeBeatMotifBars,
+} from "../lib/api";
 import { useDawStore } from "../stores/daw";
 import { useTimelineStore } from "../stores/timeline";
 
@@ -419,5 +426,23 @@ describe("AI Studio DAW integration", () => {
     expect(daw.patterns).toHaveLength(0);
     expect(daw.channels).toHaveLength(0);
     expect(daw.playlistLanes).toHaveLength(0);
+  });
+
+  it("keeps Beat Maker UI genre, song length, and prompt options aligned with API schema", () => {
+    expect(BEAT_GENRE_OPTIONS.map((g) => g.id)).toContain("boom_bap");
+    expect(BEAT_GENRE_OPTIONS.length).toBeGreaterThanOrEqual(7);
+
+    const values = BEAT_SONG_LENGTH_OPTIONS.map((opt) => opt.value);
+    expect(values).toEqual(expect.arrayContaining([48, 32, 64, 4, 2]));
+    for (const opt of BEAT_SONG_LENGTH_OPTIONS) {
+      expect(opt.value).toBeGreaterThanOrEqual(1);
+      expect(opt.value).toBeLessThanOrEqual(64);
+      const motifBars = computeBeatMotifBars(opt.value);
+      expect(motifBars).toBeGreaterThanOrEqual(1);
+      expect(motifBars).toBeLessThanOrEqual(8);
+    }
+    expect(computeBeatMotifBars(2)).toBe(2);
+    expect(computeBeatMotifBars(48)).toBe(4);
+    expect(MAX_AI_PROMPT_CHARS).toBeGreaterThanOrEqual(1000);
   });
 });
