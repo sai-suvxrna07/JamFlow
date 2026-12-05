@@ -4,6 +4,7 @@ import { ref } from "vue";
 export type HealthStatus = "idle" | "loading" | "ok" | "error";
 
 const DEFAULT_API_URL = "http://localhost:8000";
+export const HEALTH_CHECK_TIMEOUT_MS = 12_000;
 
 export const useHealthStore = defineStore("health", () => {
   const status = ref<HealthStatus>("idle");
@@ -16,8 +17,11 @@ export const useHealthStore = defineStore("health", () => {
     status.value = "loading";
     errorMessage.value = null;
 
+    const controller = new AbortController();
+    const timeoutId = globalThis.setTimeout(() => controller.abort(), HEALTH_CHECK_TIMEOUT_MS);
+
     try {
-      const response = await fetch(`${apiBaseUrl}/healthz`);
+      const response = await fetch(`${apiBaseUrl}/healthz`, { signal: controller.signal });
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
@@ -30,7 +34,13 @@ export const useHealthStore = defineStore("health", () => {
     } catch (err) {
       status.value = "error";
       service.value = null;
-      errorMessage.value = err instanceof Error ? err.message : "Unable to reach API";
+      if (err instanceof DOMException && err.name === "AbortError") {
+        errorMessage.value = "API health check timed out (server may be cold-starting).";
+      } else {
+        errorMessage.value = err instanceof Error ? err.message : "Unable to reach API";
+      }
+    } finally {
+      globalThis.clearTimeout(timeoutId);
     }
   }
 

@@ -52,6 +52,8 @@ const clipboard = ref<MidiNote[]>([]);
 const scrollContainerRef = ref<HTMLElement | null>(null);
 const gridCanvasRef = ref<HTMLCanvasElement | null>(null);
 const velocityCanvasRef = ref<HTMLCanvasElement | null>(null);
+const playheadOverlayRef = ref<HTMLElement | null>(null);
+let playheadRafId: number | null = null;
 
 const isLegacyClipMode = computed(() => Boolean(props.clip));
 
@@ -262,17 +264,7 @@ function drawGrid(): void {
     ctx.strokeRect(rx + 0.5, ry + 0.5, rw, rhBox);
   }
 
-  // 7. Playhead cursor
-  const playBeat = daw.isPlayingPattern ? daw.currentBeat : timeline.playheadBeat;
-  if (playBeat >= 0 && playBeat <= totalBeats.value) {
-    const px = beatToX(playBeat, ppb);
-    ctx.strokeStyle = "#f97316";
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(px, 0);
-    ctx.lineTo(px, h);
-    ctx.stroke();
-  }
+  // Playhead is a DOM overlay updated via rAF — never redraw the full grid for it.
 }
 
 function drawVelocityLane(): void {
@@ -332,6 +324,40 @@ function drawVelocityLane(): void {
 function redrawAll(): void {
   drawGrid();
   drawVelocityLane();
+  syncPlayheadOverlay();
+}
+
+function syncPlayheadOverlay(): void {
+  const el = playheadOverlayRef.value;
+  if (!el) return;
+  const playBeat = daw.isPlayingDaw ? daw.getLivePlayheadBeat() : timeline.playheadBeat;
+  const visible = playBeat >= 0 && playBeat <= totalBeats.value;
+  el.style.opacity = visible ? "1" : "0";
+  if (!visible) return;
+  const x = beatToX(playBeat, pxPerBeat.value);
+  el.style.transform = `translate3d(${x}px, 0, 0)`;
+}
+
+function startPlayheadOverlayLoop(): void {
+  if (typeof window === "undefined" || playheadRafId !== null) return;
+  const tick = () => {
+    syncPlayheadOverlay();
+    if (daw.isPlayingDaw) {
+      playheadRafId = window.requestAnimationFrame(tick);
+    } else {
+      playheadRafId = null;
+      syncPlayheadOverlay();
+    }
+  };
+  playheadRafId = window.requestAnimationFrame(tick);
+}
+
+function stopPlayheadOverlayLoop(): void {
+  if (playheadRafId !== null && typeof window !== "undefined") {
+    window.cancelAnimationFrame(playheadRafId);
+    playheadRafId = null;
+  }
+  syncPlayheadOverlay();
 }
 
 function getCanvasCoords(canvas: HTMLCanvasElement, event: PointerEvent): { x: number; y: number } {
@@ -655,6 +681,9 @@ function onKeyDown(event: KeyboardEvent): void {
   }
 }
 
+// Content-only redraw. Do NOT deep-watch notes or subscribe to the playhead here —
+// that combination previously froze every browser by fully repainting 108 piano rows
+// on every transport animation frame.
 watch(
   [
     notes,
@@ -666,13 +695,32 @@ watch(
     showGhosts,
     projectKey,
     totalBeats,
-    () => daw.currentBeat,
-    () => timeline.playheadBeat,
+    selectedIndices,
+    dragState,
   ],
   () => {
     void nextTick(redrawAll);
   },
-  { deep: true },
+);
+
+watch(
+  () => daw.isPlayingDaw,
+  (playing) => {
+    if (playing) {
+      startPlayheadOverlayLoop();
+    } else {
+      stopPlayheadOverlayLoop();
+    }
+  },
+);
+
+watch(
+  () => timeline.playheadBeat,
+  () => {
+    if (!daw.isPlayingDaw) {
+      syncPlayheadOverlay();
+    }
+  },
 );
 
 onMounted(() => {
@@ -684,11 +732,15 @@ onMounted(() => {
       const c4Y = pitchToY(66, rowHeight.value);
       scrollContainerRef.value.scrollTop = Math.max(0, c4Y - 60);
     }
+    if (daw.isPlayingDaw) {
+      startPlayheadOverlayLoop();
+    }
   });
 });
 
 onUnmounted(() => {
   window.removeEventListener("keydown", onKeyDown);
+  stopPlayheadOverlayLoop();
 });
 </script>
 
@@ -914,16 +966,27 @@ onUnmounted(() => {
           </button>
         </div>
 
-        <canvas
-          ref="gridCanvasRef"
-          class="note-canvas"
-          data-testid="piano-roll-canvas"
+        <div
+          class="note-canvas-wrap"
           :style="{ width: `${canvasWidth}px`, height: `${canvasHeight}px` }"
-          @pointerdown="onGridPointerDown"
-          @pointermove="onGridPointerMove"
-          @pointerup="onGridPointerUp"
-          @contextmenu.prevent
-        />
+        >
+          <canvas
+            ref="gridCanvasRef"
+            class="note-canvas"
+            data-testid="piano-roll-canvas"
+            :style="{ width: `${canvasWidth}px`, height: `${canvasHeight}px` }"
+            @pointerdown="onGridPointerDown"
+            @pointermove="onGridPointerMove"
+            @pointerup="onGridPointerUp"
+            @contextmenu.prevent
+          />
+          <div
+            ref="playheadOverlayRef"
+            class="pr-playhead"
+            data-testid="piano-roll-playhead"
+            aria-hidden="true"
+          />
+        </div>
       </div>
 
       <!-- Bottom Velocity Lane -->
@@ -1149,10 +1212,28 @@ onUnmounted(() => {
   color: #ffffff;
 }
 
+.note-canvas-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
 .note-canvas {
   display: block;
-  flex-shrink: 0;
   cursor: crosshair;
+}
+
+.pr-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: #f97316;
+  pointer-events: none;
+  z-index: 2;
+  will-change: transform;
+  opacity: 0;
 }
 
 .pr-velocity-row {

@@ -370,6 +370,25 @@ class DawAudioEngine {
     Tone.getTransport().seconds = Math.max(0, beat) * secPerBeat;
   }
 
+  /** Sample-accurate playhead in beats; safe to read from DOM/rAF outside Vue. */
+  getPlayheadBeat(): number {
+    if (typeof window === "undefined" || this.mode === "idle") {
+      return 0;
+    }
+    const transport = Tone.getTransport();
+    const secPerBeat = 60 / Math.max(20, transport.bpm.value);
+    const rawBeat = transport.seconds / secPerBeat;
+    const span = Math.max(1, this.loopBeats - this.loopStartBeat);
+    if (this.mode === "pat") {
+      return ((rawBeat % this.loopBeats) + this.loopBeats) % this.loopBeats;
+    }
+    return this.loopStartBeat + ((((rawBeat - this.loopStartBeat) % span) + span) % span);
+  }
+
+  isTransportRunning(): boolean {
+    return this.mode !== "idle";
+  }
+
   stopPattern(notify = true, callbacks?: DawPlayheadCallbacks): void {
     this.stopAll(notify, callbacks);
   }
@@ -398,14 +417,7 @@ class DawAudioEngine {
     if (typeof window === "undefined") return;
     const tick = () => {
       if (this.mode === "idle") return;
-      const transport = Tone.getTransport();
-      const secPerBeat = 60 / Math.max(20, transport.bpm.value);
-      const rawBeat = transport.seconds / secPerBeat;
-      const span = Math.max(1, this.loopBeats - this.loopStartBeat);
-      const wrappedBeat =
-        this.mode === "pat"
-          ? ((rawBeat % this.loopBeats) + this.loopBeats) % this.loopBeats
-          : this.loopStartBeat + ((((rawBeat - this.loopStartBeat) % span) + span) % span);
+      const wrappedBeat = this.getPlayheadBeat();
       const stepIndex = Math.floor(wrappedBeat * STEPS_PER_BEAT) % this.activeStepCount;
       callbacks.onTick?.(wrappedBeat, stepIndex);
       this.rafId = window.requestAnimationFrame(tick);

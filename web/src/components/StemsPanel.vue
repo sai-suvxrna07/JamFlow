@@ -13,6 +13,7 @@ const selectedFile = ref<File | null>(null);
 const uploading = ref(false);
 const error = ref<string | null>(null);
 let pollTimer: number | null = null;
+let refreshInFlight = false;
 
 function handleFileSelect(event: Event): void {
   const input = event.target as HTMLInputElement;
@@ -20,7 +21,8 @@ function handleFileSelect(event: Event): void {
 }
 
 async function refreshJobs(): Promise<void> {
-  if (!auth.accessToken || !timeline.project) return;
+  if (!auth.accessToken || !timeline.project || refreshInFlight) return;
+  refreshInFlight = true;
   try {
     jobs.value = await listJobs(auth.accessToken, timeline.project.id);
     const hasActive = jobs.value.some((j) => j.status === "queued" || j.status === "running");
@@ -34,6 +36,8 @@ async function refreshJobs(): Promise<void> {
     }
   } catch {
     // Non-blocking background poll.
+  } finally {
+    refreshInFlight = false;
   }
 }
 

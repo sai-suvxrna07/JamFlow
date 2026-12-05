@@ -44,6 +44,7 @@ import {
   resizeSteps,
   stepCountToBeats,
 } from "../lib/audio/scheduler";
+import { createPlayheadUiGate } from "../lib/playheadUi";
 import { useAuthStore } from "./auth";
 import { useTimelineStore } from "./timeline";
 import { useWorkspaceStore } from "./workspace";
@@ -283,6 +284,29 @@ export const useDawStore = defineStore("daw", () => {
   const loopEndBeat = ref(16);
 
   const isPlayingDaw = computed(() => isPlayingPattern.value || isPlayingSong.value);
+
+  // Keep Tone.js ticks at full rate, but publish reactive Vue playhead state ~20Hz.
+  // Unthrottled 60fps writes were freezing the piano roll / channel rack / transport.
+  const playheadUiGate = createPlayheadUiGate();
+  let latestTransportBeat = 0;
+
+  function publishPlayheadToUi(beat: number, stepIndex: number, force = false): void {
+    latestTransportBeat = beat;
+    if (!force && !playheadUiGate.shouldPublish()) {
+      return;
+    }
+    currentBeat.value = beat;
+    currentStep.value = stepIndex;
+    useTimelineStore().playheadBeat = beat;
+  }
+
+  /** Live beat for canvas overlays; prefers sample-accurate engine clock while playing. */
+  function getLivePlayheadBeat(): number {
+    if (dawAudioEngine.isTransportRunning()) {
+      return dawAudioEngine.getPlayheadBeat();
+    }
+    return latestTransportBeat || currentBeat.value;
+  }
 
   // Local undo/redo stack for DAW mutations
   const pastSnapshots = ref<DawHistorySnapshot[]>([]);
@@ -1443,6 +1467,7 @@ export const useDawStore = defineStore("daw", () => {
     dawAudioEngine.setMetronome(timeline.metronomeEnabled);
     isPlayingSong.value = false;
     isPlayingPattern.value = true;
+    playheadUiGate.reset();
     await dawAudioEngine.playPattern(
       pat,
       channels.value,
@@ -1450,14 +1475,14 @@ export const useDawStore = defineStore("daw", () => {
       timeline.project.swing ?? 0,
       {
         onTick: (beat, stepIndex) => {
-          currentBeat.value = beat;
-          currentStep.value = stepIndex;
-          timeline.playheadBeat = beat;
+          publishPlayheadToUi(beat, stepIndex);
         },
         onStop: () => {
           isPlayingPattern.value = false;
           currentStep.value = null;
           currentBeat.value = 0;
+          latestTransportBeat = 0;
+          playheadUiGate.reset();
         },
       },
     );
@@ -1473,6 +1498,7 @@ export const useDawStore = defineStore("daw", () => {
     isPlayingPattern.value = false;
     isPlayingSong.value = true;
     const seek = startBeat ?? currentBeat.value;
+    playheadUiGate.reset();
     await dawAudioEngine.playSong(
       playlistLanes.value,
       patterns.value,
@@ -1487,13 +1513,12 @@ export const useDawStore = defineStore("daw", () => {
       },
       {
         onTick: (beat, stepIndex) => {
-          currentBeat.value = beat;
-          currentStep.value = stepIndex;
-          timeline.playheadBeat = beat;
+          publishPlayheadToUi(beat, stepIndex);
         },
         onStop: () => {
           isPlayingSong.value = false;
           currentStep.value = null;
+          playheadUiGate.reset();
         },
       },
       automationClips.value,
@@ -1502,6 +1527,8 @@ export const useDawStore = defineStore("daw", () => {
 
   function seekDawBeat(beat: number): void {
     const clamped = Math.max(0, beat);
+    latestTransportBeat = clamped;
+    playheadUiGate.flush();
     currentBeat.value = clamped;
     const timeline = useTimelineStore();
     timeline.playheadBeat = clamped;
@@ -1516,6 +1543,8 @@ export const useDawStore = defineStore("daw", () => {
     isPlayingSong.value = false;
     currentStep.value = null;
     currentBeat.value = 0;
+    latestTransportBeat = 0;
+    playheadUiGate.reset();
   }
 
   async function togglePatternPlayback(): Promise<void> {
@@ -1871,16 +1900,18 @@ export const useDawStore = defineStore("daw", () => {
     isPreviewingAi.value = true;
     isPlayingPattern.value = true;
     isPlayingSong.value = false;
+    playheadUiGate.reset();
     await dawAudioEngine.playPattern(previewPattern, previewChannels, bpm, options.swing ?? 0, {
       onTick: (beat, stepIndex) => {
-        currentBeat.value = beat;
-        currentStep.value = stepIndex;
+        publishPlayheadToUi(beat, stepIndex);
       },
       onStop: () => {
         isPreviewingAi.value = false;
         isPlayingPattern.value = false;
         currentStep.value = null;
         currentBeat.value = 0;
+        latestTransportBeat = 0;
+        playheadUiGate.reset();
       },
     });
   }
@@ -1892,6 +1923,8 @@ export const useDawStore = defineStore("daw", () => {
     isPlayingPattern.value = false;
     isPlayingSong.value = false;
     currentStep.value = null;
+    latestTransportBeat = 0;
+    playheadUiGate.reset();
     // Restore real project channels & mixer inserts into audio engine
     dawAudioEngine.syncMixerInserts(mixerInserts.value);
     dawAudioEngine.syncChannels(channels.value);
@@ -2414,6 +2447,7 @@ export const useDawStore = defineStore("daw", () => {
     isPlayingDaw,
     currentStep,
     currentBeat,
+    getLivePlayheadBeat,
     loopEnabled,
     loopStartBeat,
     loopEndBeat,
