@@ -1415,7 +1415,8 @@ def test_beat_maker_accepts_long_multiline_prompt_with_boom_bap_and_two_bars(
     prompt_lines = [line for line in llm_prompt.splitlines() if line.startswith("Prompt:")]
     assert len(prompt_lines) == 1
     assert len(prompt_lines[0]) <= len("Prompt:") + 240
-    assert len(llm_prompt) < 2400
+    # #28 keeps Prompt: snippet bounded; #33 adds Task/Key/Tempo hard-constraint lines.
+    assert len(llm_prompt) < 2800
 
 
 def test_beat_maker_short_song_bars_and_validation_error_details(
