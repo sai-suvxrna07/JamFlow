@@ -966,7 +966,10 @@ onUnmounted(() => {
           </button>
         </div>
 
-        <div class="note-canvas-wrap" :style="{ width: `${canvasWidth}px`, height: `${canvasHeight}px` }">
+        <div
+          class="note-canvas-wrap"
+          :style="{ width: `${canvasWidth}px`, height: `${canvasHeight}px` }"
+        >
           <canvas
             ref="gridCanvasRef"
             class="note-canvas"
