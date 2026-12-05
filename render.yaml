@@ -35,6 +35,16 @@ services:
         value: gpt-6-luna
       - key: OPENAI_BEAT_MODEL
         value: gpt-6.2-sol
+      - key: OPENAI_FALLBACK_MODEL
+        value: gpt-4.1-mini
+      - key: OPENAI_BEAT_TIMEOUT_S
+        value: "35"
+      - key: OPENAI_LLM_TIMEOUT_S
+        value: "25"
+      - key: LLM_CHAIN_BUDGET_S
+        value: "50"
+      - key: LLM_MAX_OUTPUT_TOKENS_BEAT
+        value: "2048"
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
       - key: MUSIC_PROVIDER

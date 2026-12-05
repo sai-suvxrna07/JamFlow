@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -12,6 +13,29 @@ import httpx
 
 from musico_api.config import Settings
 from musico_api.observability import redact
+from musico_api.providers.api_secrets import (
+    ApiKeyShape,
+    build_openai_headers,
+    inspect_api_key_shape,
+    sanitize_api_secret,
+)
+
+OPENAI_API_BASE = "https://api.openai.com/v1"
+OPENAI_DEFAULT_FALLBACK_MODELS: tuple[str, ...] = ("gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini")
+
+FailureKind = Literal[
+    "bad_key",
+    "no_model_access",
+    "quota",
+    "malformed_request",
+    "malformed_key",
+    "protocol_error",
+    "connection_error",
+    "timeout",
+    "not_configured",
+    "invalid_response",
+    "request_failed",
+]
 
 ProviderKey = Literal["openai", "gemini", "lyria", "elevenlabs"]
 
@@ -361,23 +385,73 @@ class _BoundedHTTPTransport(httpx.HTTPTransport):
         )
 
 
-def build_provider_timeout(timeout_s: float, *, max_timeout_s: float = 30.0) -> httpx.Timeout:
-    bounded = max(1.0, min(float(timeout_s), float(max_timeout_s)))
-    return httpx.Timeout(bounded, connect=min(bounded, 5.0))
+def build_provider_timeout(
+    timeout_s: float,
+    *,
+    max_timeout_s: float = 60.0,
+    connect_s: float = 5.0,
+    write_s: float = 15.0,
+    pool_s: float = 5.0,
+) -> httpx.Timeout:
+    """Build per-stage httpx timeouts (connect / write / pool / read).
+
+    ``timeout_s`` is the **read** budget (waiting for first byte and subsequent
+    body chunks). Connect stays short so DNS/TLS failures fail fast; write covers
+    uploading the JSON request body.
+    """
+    read = max(1.0, min(float(timeout_s), float(max_timeout_s)))
+    connect = max(0.5, min(float(connect_s), read))
+    write = max(1.0, min(float(write_s), max(read, float(write_s))))
+    write = min(write, float(max_timeout_s))
+    pool = max(0.5, min(float(pool_s), read))
+    return httpx.Timeout(connect=connect, read=read, write=write, pool=pool)
 
 
 def build_provider_client(
     timeout_s: float,
     *,
     max_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
-    max_timeout_s: float = 30.0,
+    max_timeout_s: float = 60.0,
+    connect_s: float = 5.0,
+    write_s: float = 15.0,
+    pool_s: float = 5.0,
 ) -> httpx.Client:
-    """Create a hardened httpx.Client with strict timeouts, no redirects, and body size cap."""
+    """Create a hardened httpx.Client with per-stage timeouts, no redirects, and body size cap."""
     return httpx.Client(
-        timeout=build_provider_timeout(timeout_s, max_timeout_s=max_timeout_s),
+        timeout=build_provider_timeout(
+            timeout_s,
+            max_timeout_s=max_timeout_s,
+            connect_s=connect_s,
+            write_s=write_s,
+            pool_s=pool_s,
+        ),
         follow_redirects=False,
         transport=_BoundedHTTPTransport(max_bytes=max_bytes),
     )
+
+
+def timeout_stage_name(exc: BaseException) -> str:
+    """Map an httpx timeout exception to a short stage label for diagnostics."""
+    if isinstance(exc, httpx.ConnectTimeout):
+        return "connect"
+    if isinstance(exc, httpx.WriteTimeout):
+        return "write"
+    if isinstance(exc, httpx.PoolTimeout):
+        return "pool"
+    if isinstance(exc, httpx.ReadTimeout):
+        return "read"
+    if isinstance(exc, httpx.TimeoutException):
+        name = type(exc).__name__.lower()
+        if "connect" in name:
+            return "connect"
+        if "write" in name:
+            return "write"
+        if "pool" in name:
+            return "pool"
+        if "read" in name:
+            return "read"
+        return "request"
+    return "request"
 
 
 def read_bounded_bytes(
@@ -443,6 +517,8 @@ class ProviderErrorDetail:
     error_code: str | None = None
     error_message: str | None = None
     hint: str | None = None
+    timeout_stage: str | None = None
+    timeout_budget_s: float | None = None
 
 
 def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
@@ -543,6 +619,8 @@ def describe_provider_error(
     exc: Exception,
     *,
     secrets: Iterable[str | None] = (),
+    timeout_budget_s: float | None = None,
+    timeout_stage: str | None = None,
 ) -> ProviderErrorDetail:
     """Return structured, user-safe failure diagnostics that never leak keys or URLs."""
     label = short_provider_name(provider_name)
@@ -572,20 +650,40 @@ def describe_provider_error(
     timeout_err = next((e for e in chain if isinstance(e, httpx.TimeoutException)), None)
     if timeout_err is not None:
         code = type(timeout_err).__name__
+        stage = timeout_stage or timeout_stage_name(timeout_err)
+        budget = timeout_budget_s
+        if budget is None:
+            # Best-effort parse from common httpx messages; prefer explicit budget.
+            budget = None
         msg = _clean_field(
             str(timeout_err), max_len=MAX_ERROR_MESSAGE_CHARS, secrets=secrets, strip_urls=True
         )
-        summary = f"{label}: timeout ({code})"
-        if msg:
+        if budget is not None:
+            summary = f"{label}: timed out after {budget:g}s at stage {stage} ({code})"
+        else:
+            summary = f"{label}: timed out at stage {stage} ({code})"
+        if msg and "timed out" not in msg.lower():
             summary = f"{summary}: {msg}"
-        summary = f"{summary} — {_TIMEOUT_HINT}"
+        stage_hint = {
+            "connect": "Timed out before TCP/TLS connected; check network or DNS.",
+            "write": "Timed out uploading the request body; retry shortly.",
+            "pool": "Timed out waiting for a free HTTP connection; retry shortly.",
+            "read": (
+                "Timed out waiting for the model response (common with large "
+                "max_completion_tokens / reasoning models). Retry, lower token budget, "
+                "or use a faster OPENAI_BEAT_MODEL."
+            ),
+        }.get(stage, _TIMEOUT_HINT)
+        summary = f"{summary} — {stage_hint}"
         return ProviderErrorDetail(
             summary=summary,
             http_status=None,
             error_type="timeout",
             error_code=code,
             error_message=msg,
-            hint=_TIMEOUT_HINT,
+            hint=stage_hint,
+            timeout_stage=stage,
+            timeout_budget_s=budget,
         )
 
     req_err = next((e for e in chain if isinstance(e, httpx.RequestError)), None)
@@ -781,9 +879,17 @@ def summarize_provider_error(
     exc: Exception,
     *,
     secrets: Iterable[str | None] = (),
+    timeout_budget_s: float | None = None,
+    timeout_stage: str | None = None,
 ) -> str:
     """Return a concise, user-safe failure reason that never leaks keys or URLs."""
-    return describe_provider_error(provider_name, exc, secrets=secrets).summary
+    return describe_provider_error(
+        provider_name,
+        exc,
+        secrets=secrets,
+        timeout_budget_s=timeout_budget_s,
+        timeout_stage=timeout_stage,
+    ).summary
 
 
 @dataclass
@@ -807,9 +913,199 @@ class ProviderPingResult:
     error_code: str | None = None
     error_message: str | None = None
     hint: str | None = None
+    failure_kind: str | None = None
+    key_prefix: str | None = None
+    key_length: int | None = None
+    key_chars_removed: int | None = None
+    key_well_formed: bool | None = None
+    model_requested: str | None = None
+    model_used: str | None = None
+    model_fallback_used: bool = False
+    models_list_ok: bool | None = None
+    timeout_stage: str | None = None
+    timeout_budget_s: float | None = None
 
 
 _PROVIDER_KEYS: tuple[ProviderKey, ...] = ("openai", "gemini", "lyria", "elevenlabs")
+
+
+def classify_openai_failure(
+    detail: ProviderErrorDetail,
+    *,
+    models_list_ok: bool | None = None,
+) -> FailureKind:
+    """Map structured OpenAI errors into a coarse, actionable failure kind."""
+    code = (detail.error_code or "").lower()
+    err_type = (detail.error_type or "").lower()
+    msg = (detail.error_message or "").lower()
+    status = detail.http_status
+
+    if detail.error_type in {"protocol_error", "invalid_header"}:
+        return "malformed_key"
+    if detail.error_type == "timeout":
+        return "timeout"
+    if detail.error_type in {"connection_error", "request_error"}:
+        return "connection_error"
+
+    if status == 401 or code in {"invalid_api_key", "invalid_api_key_error"}:
+        return "bad_key"
+    if "incorrect api key" in msg or "invalid api key" in msg:
+        return "bad_key"
+
+    if (
+        status == 429
+        or code in {"insufficient_quota", "rate_limit_exceeded"}
+        or err_type in {"insufficient_quota", "rate_limit_exceeded"}
+        or "exceeded your current quota" in msg
+        or "billing" in msg
+    ):
+        return "quota"
+
+    if status == 404 or code in {"model_not_found", "model_not_available"}:
+        return "no_model_access"
+    if "does not exist" in msg or "do not have access" in msg or "not have access to it" in msg:
+        return "no_model_access"
+
+    if status == 403:
+        if models_list_ok is True:
+            return "no_model_access"
+        if "billing" in msg or "quota" in msg:
+            return "quota"
+        return "bad_key"
+
+    if status == 400:
+        return "malformed_request"
+
+    if detail.error_type == "invalid_response":
+        return "invalid_response"
+
+    return "request_failed"
+
+
+def _openai_fallback_candidates(primary: str, configured_fallback: str | None) -> list[str]:
+    ordered: list[str] = []
+    for candidate in (configured_fallback, *OPENAI_DEFAULT_FALLBACK_MODELS):
+        if not candidate:
+            continue
+        name = candidate.strip()
+        if not name or name == primary or name in ordered:
+            continue
+        ordered.append(name)
+    return ordered
+
+
+def is_openai_model_access_error(exc: Exception) -> bool:
+    """True when OpenAI rejected the model ID (not the key itself).
+
+    Requires an explicit model-access signal so generic HTTP 404 bodies do not
+    fan out through the fallback model list.
+    """
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return False
+    detail = describe_provider_error("openai", exc)
+    code = (detail.error_code or "").lower()
+    msg = (detail.error_message or "").lower()
+    err_type = (detail.error_type or "").lower()
+    if code in {"model_not_found", "model_not_available"}:
+        return True
+    if "model_not_found" in err_type:
+        return True
+    if (
+        detail.http_status in {403, 404}
+        and "model" in msg
+        and ("exist" in msg or "access" in msg or "not found" in msg or "permission" in msg)
+    ):
+        return True
+    return False
+
+
+def openai_chat_completion_with_fallback(
+    client: httpx.Client,
+    *,
+    api_key: str,
+    primary_model: str,
+    make_payload: Callable[[str], dict[str, Any]],
+    fallback_model: str | None = None,
+    org_id: str | None = None,
+    project_id: str | None = None,
+    timeout_retries: int = 1,
+    extra_fast_models: Iterable[str] = (),
+    primary_read_timeout_s: float | None = None,
+    fallback_read_timeout_s: float = 18.0,
+) -> tuple[httpx.Response, str, bool]:
+    """POST chat/completions with model-access and timeout fallbacks.
+
+    Order: configured model (with one quick timeout retry) → one fast model
+    (``extra_fast_models`` / ``OPENAI_FALLBACK_MODEL``). Model-not-found keeps
+    walking the candidate list (404s are cheap); timeouts only allow **one**
+    faster follow-up so Render request budgets stay intact.
+
+    Returns ``(response, model_used, used_fallback)``.
+    """
+    headers = build_openai_headers(api_key, org_id=org_id, project_id=project_id)
+    url = f"{OPENAI_API_BASE}/chat/completions"
+    candidates = [primary_model]
+    for extra in extra_fast_models:
+        name = (extra or "").strip()
+        if name and name not in candidates:
+            candidates.append(name)
+    for name in _openai_fallback_candidates(primary_model, fallback_model):
+        if name not in candidates:
+            candidates.append(name)
+
+    last_model_err: httpx.HTTPStatusError | None = None
+    last_timeout: httpx.TimeoutException | None = None
+    timed_out_primary = False
+
+    def _request_timeout(is_primary: bool) -> httpx.Timeout | None:
+        if primary_read_timeout_s is None and not is_primary:
+            # Use a shorter read budget for the fast follow-up model.
+            return build_provider_timeout(fallback_read_timeout_s, max_timeout_s=45.0)
+        if primary_read_timeout_s is None:
+            return None  # inherit client defaults
+        read_s = (
+            primary_read_timeout_s
+            if is_primary
+            else min(float(fallback_read_timeout_s), float(primary_read_timeout_s))
+        )
+        return build_provider_timeout(read_s, max_timeout_s=60.0)
+
+    for index, model in enumerate(candidates):
+        if timed_out_primary and index > 1:
+            # Only one faster model after a primary timeout.
+            break
+        attempts = 1 + (timeout_retries if index == 0 else 0)
+        for attempt in range(attempts):
+            req_timeout = _request_timeout(index == 0)
+            try:
+                post_kwargs: dict[str, Any] = {
+                    "headers": headers,
+                    "json": make_payload(model),
+                }
+                if req_timeout is not None:
+                    post_kwargs["timeout"] = req_timeout
+                resp = client.post(url, **post_kwargs)
+                resp.raise_for_status()
+            except httpx.TimeoutException as exc:
+                last_timeout = exc
+                if attempt + 1 < attempts:
+                    time.sleep(0.15)
+                    continue
+                if index == 0:
+                    timed_out_primary = True
+                break
+            except httpx.HTTPStatusError as exc:
+                if is_openai_model_access_error(exc):
+                    last_model_err = exc
+                    break
+                raise
+            return resp, model, index > 0
+
+    if last_timeout is not None and last_model_err is None:
+        raise last_timeout
+    if last_model_err is not None:
+        raise last_model_err
+    raise RuntimeError("OpenAI chat completion failed with no response.")
 
 
 class ProviderHealthStore:
@@ -850,8 +1146,22 @@ def _failed_ping(
     elapsed_ms: int,
     exc: Exception,
     secret: str | None,
+    failure_kind: str | None = None,
+    key_shape: ApiKeyShape | None = None,
+    model_requested: str | None = None,
+    models_list_ok: bool | None = None,
+    model_fallback_used: bool = False,
+    timeout_budget_s: float | None = None,
 ) -> ProviderPingResult:
-    detail = describe_provider_error(provider, exc, secrets=(secret,))
+    detail = describe_provider_error(
+        provider,
+        exc,
+        secrets=(secret,),
+        timeout_budget_s=timeout_budget_s,
+    )
+    kind = failure_kind
+    if kind is None and provider == "openai":
+        kind = classify_openai_failure(detail, models_list_ok=models_list_ok)
     return ProviderPingResult(
         provider=provider,
         configured=True,
@@ -864,7 +1174,29 @@ def _failed_ping(
         error_code=detail.error_code,
         error_message=detail.error_message,
         hint=detail.hint,
+        failure_kind=kind,
+        key_prefix=key_shape.prefix if key_shape else None,
+        key_length=key_shape.length if key_shape else None,
+        key_chars_removed=key_shape.chars_removed if key_shape else None,
+        key_well_formed=key_shape.well_formed if key_shape else None,
+        model_requested=model_requested or model,
+        model_used=None,
+        model_fallback_used=model_fallback_used,
+        models_list_ok=models_list_ok,
+        timeout_stage=detail.timeout_stage,
+        timeout_budget_s=detail.timeout_budget_s,
     )
+
+
+def _raw_env_secret(name: str) -> str | None:
+    value = os.environ.get(name)
+    return value if isinstance(value, str) and value else None
+
+
+def _openai_key_shape(cfg: Settings) -> ApiKeyShape:
+    """Prefer the raw env value so chars_removed reflects Render paste artifacts."""
+    raw = _raw_env_secret("OPENAI_API_KEY")
+    return inspect_api_key_shape(raw if raw is not None else cfg.openai_api_key, expected="openai")
 
 
 def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
@@ -872,7 +1204,14 @@ def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
     timeout_s = min(cfg.external_request_timeout_s, 10.0)
     if key == "openai":
         model = cfg.openai_model
-        if not cfg.openai_api_key:
+        fallback_model = cfg.openai_fallback_model
+        key_shape = _openai_key_shape(cfg)
+        cleaned_key, _ = sanitize_api_secret(
+            _raw_env_secret("OPENAI_API_KEY") or cfg.openai_api_key
+        )
+        effective_key = cleaned_key or cfg.openai_api_key
+
+        if not effective_key:
             return ProviderPingResult(
                 provider="openai",
                 configured=False,
@@ -880,32 +1219,170 @@ def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
                 model=model,
                 latency_ms=0,
                 error="OPENAI_API_KEY is not configured.",
+                failure_kind="not_configured",
+                key_prefix=key_shape.prefix,
+                key_length=key_shape.length,
+                key_chars_removed=key_shape.chars_removed,
+                key_well_formed=False,
+                model_requested=model,
             )
-        start_ns = time.monotonic_ns()
-        try:
-            with build_provider_client(timeout_s) as client:
-                resp = client.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {cfg.openai_api_key}"},
-                    json=build_openai_chat_payload(
-                        model,
-                        messages=[{"role": "user", "content": "Reply OK"}],
-                        max_tokens=8,
-                        temperature=0,
-                    ),
-                )
-                resp.raise_for_status()
-                data = read_bounded_json(resp)
-                _ = data["choices"][0]["message"]["content"]
-            elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+
+        if not key_shape.well_formed:
+            hint = (
+                "OPENAI_API_KEY does not look like a valid OpenAI secret "
+                "(expected sk-… / sk-proj-…). Re-paste the key in Render without quotes or Bearer."
+            )
             return ProviderPingResult(
                 provider="openai",
                 configured=True,
-                ok=True,
+                ok=False,
                 model=model,
-                latency_ms=elapsed_ms,
-                error=None,
+                latency_ms=0,
+                error=f"openai: malformed API key shape — {hint}",
+                error_type="malformed_key",
+                error_code="key_shape",
+                error_message="; ".join(key_shape.issues) or None,
+                hint=hint,
+                failure_kind="malformed_key",
+                key_prefix=key_shape.prefix,
+                key_length=key_shape.length,
+                key_chars_removed=key_shape.chars_removed,
+                key_well_formed=False,
+                model_requested=model,
             )
+
+        headers = build_openai_headers(
+            effective_key,
+            org_id=cfg.openai_org_id,
+            project_id=cfg.openai_project_id,
+        )
+        start_ns = time.monotonic_ns()
+        models_list_ok: bool | None = None
+        try:
+            with build_provider_client(timeout_s) as client:
+                # Cheap auth + access check before spending completion tokens.
+                models_resp = client.get(f"{OPENAI_API_BASE}/models", headers=headers)
+                try:
+                    models_resp.raise_for_status()
+                    models_data = read_bounded_json(models_resp)
+                    model_ids = {
+                        str(item.get("id"))
+                        for item in (models_data.get("data") or [])
+                        if isinstance(item, dict) and item.get("id")
+                    }
+                    models_list_ok = True
+                except httpx.HTTPStatusError as models_exc:
+                    detail = describe_provider_error("openai", models_exc, secrets=(effective_key,))
+                    kind = classify_openai_failure(detail, models_list_ok=False)
+                    elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+                    # Auth/quota failures on /models are definitive; stop here.
+                    if kind in {"bad_key", "quota", "malformed_key"}:
+                        return _failed_ping(
+                            "openai",
+                            model=model,
+                            elapsed_ms=elapsed_ms,
+                            exc=models_exc,
+                            secret=effective_key,
+                            failure_kind=kind,
+                            key_shape=key_shape,
+                            model_requested=model,
+                            models_list_ok=False,
+                        )
+                    models_list_ok = False
+                    model_ids = set()
+
+                primary_available = (not model_ids) or (model in model_ids)
+                fallback_candidates = _openai_fallback_candidates(model, fallback_model)
+                # Prefer listed fallbacks when /models omits the configured ID.
+                try_order = [model, *fallback_candidates]
+                if model_ids and model not in model_ids and fallback_candidates:
+                    listed = [m for m in fallback_candidates if m in model_ids]
+                    rest = [m for m in fallback_candidates if m not in listed]
+                    try_order = [model, *listed, *rest]
+
+                last_exc: Exception | None = None
+                for index, candidate in enumerate(try_order):
+                    try:
+                        resp = client.post(
+                            f"{OPENAI_API_BASE}/chat/completions",
+                            headers=headers,
+                            json=build_openai_chat_payload(
+                                candidate,
+                                messages=[{"role": "user", "content": "Reply OK"}],
+                                max_tokens=8,
+                                temperature=0,
+                            ),
+                        )
+                        resp.raise_for_status()
+                        data = read_bounded_json(resp)
+                        _ = data["choices"][0]["message"]["content"]
+                        elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+                        used_fallback = candidate != model
+                        ok_hint = None
+                        ok_error = None
+                        if used_fallback:
+                            ok_error = (
+                                f"openai: configured model {model} unavailable; "
+                                f"used fallback {candidate}."
+                            )
+                            if not primary_available and models_list_ok:
+                                ok_hint = (
+                                    f"{model} is not available for this API key; "
+                                    f"falling back to {candidate}. Set OPENAI_MODEL to a model "
+                                    "your key can access, or enable access in the OpenAI dashboard."
+                                )
+                        return ProviderPingResult(
+                            provider="openai",
+                            configured=True,
+                            ok=True,
+                            model=candidate,
+                            latency_ms=elapsed_ms,
+                            error=ok_error,
+                            hint=ok_hint,
+                            failure_kind=None,
+                            key_prefix=key_shape.prefix,
+                            key_length=key_shape.length,
+                            key_chars_removed=key_shape.chars_removed,
+                            key_well_formed=key_shape.well_formed,
+                            model_requested=model,
+                            model_used=candidate,
+                            model_fallback_used=used_fallback,
+                            models_list_ok=models_list_ok,
+                        )
+                    except Exception as exc:
+                        last_exc = exc
+                        if is_openai_model_access_error(exc):
+                            continue
+                        # Non-model errors (auth mid-flight, quota, 400 params) stop the chain.
+                        elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+                        return _failed_ping(
+                            "openai",
+                            model=candidate,
+                            elapsed_ms=elapsed_ms,
+                            exc=exc,
+                            secret=effective_key,
+                            key_shape=key_shape,
+                            model_requested=model,
+                            models_list_ok=models_list_ok,
+                            model_fallback_used=index > 0,
+                            timeout_budget_s=timeout_s,
+                        )
+
+                elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+                if last_exc is None:
+                    last_exc = RuntimeError("OpenAI model probe failed with no response.")
+                return _failed_ping(
+                    "openai",
+                    model=model,
+                    elapsed_ms=elapsed_ms,
+                    exc=last_exc,
+                    secret=effective_key,
+                    failure_kind="no_model_access",
+                    key_shape=key_shape,
+                    model_requested=model,
+                    models_list_ok=models_list_ok,
+                    timeout_budget_s=timeout_s,
+                )
         except Exception as exc:
             elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
             return _failed_ping(
@@ -913,7 +1390,11 @@ def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
                 model=model,
                 elapsed_ms=elapsed_ms,
                 exc=exc,
-                secret=cfg.openai_api_key,
+                secret=effective_key,
+                key_shape=key_shape,
+                model_requested=model,
+                models_list_ok=models_list_ok,
+                timeout_budget_s=timeout_s,
             )
 
     if key == "lyria":

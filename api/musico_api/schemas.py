@@ -283,6 +283,18 @@ class AiProviderTestItem(BaseModel):
     error_code: str | None = None
     error_message: str | None = None
     hint: str | None = None
+    # OpenAI-focused diagnostics (safe; never includes the secret).
+    failure_kind: str | None = None
+    key_prefix: str | None = None
+    key_length: int | None = None
+    key_chars_removed: int | None = None
+    key_well_formed: bool | None = None
+    model_requested: str | None = None
+    model_used: str | None = None
+    model_fallback_used: bool = False
+    models_list_ok: bool | None = None
+    timeout_stage: str | None = None
+    timeout_budget_s: float | None = None
 
 
 class AiProviderTestResponse(BaseModel):

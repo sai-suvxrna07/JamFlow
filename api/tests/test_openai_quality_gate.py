@@ -178,7 +178,7 @@ def test_openai_beat_payload_uses_strict_schema_and_low_reasoning(
     assert len(captured) == 1
     body = captured[0]
     assert body["model"] == "gpt-6.2-sol"
-    assert body["max_completion_tokens"] == 4096
+    assert body["max_completion_tokens"] == 2048
     assert "max_tokens" not in body
     assert body["reasoning_effort"] == "low"
     assert body["response_format"]["type"] == "json_schema"
