@@ -625,7 +625,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import type { AutomationTargetType, Channel, MixerEffectType, MixerInsert } from "../lib/api";
 import { dawAudioEngine } from "../lib/audio/dawEngine";
@@ -821,6 +821,7 @@ function drawMeterCanvas(
 
 function renderMetersFrame(): void {
   const playing = daw.isPlayingDaw;
+  let anyVisible = false;
   for (const [idx, canvas] of meterCanvases.entries()) {
     const raw = playing
       ? dawAudioEngine.getMeterReading(idx)
@@ -844,16 +845,40 @@ function renderMetersFrame(): void {
     if (next.rmsL < 0.005) next.rmsL = 0;
     if (next.rmsR < 0.005) next.rmsR = 0;
     smoothedLevels.set(idx, next);
+    if (next.peakL + next.peakR + next.rmsL + next.rmsR > 0) {
+      anyVisible = true;
+    }
 
     drawMeterCanvas(canvas, next.peakL, next.peakR, next.rmsL, next.rmsR);
   }
 
-  rafId = window.requestAnimationFrame(renderMetersFrame);
+  // Stop the perpetual rAF when idle/silent so the mixer tab can't pin the main thread.
+  if (playing || anyVisible) {
+    rafId = window.requestAnimationFrame(renderMetersFrame);
+  } else {
+    rafId = null;
+  }
 }
+
+function ensureMeterLoop(): void {
+  if (typeof window === "undefined") return;
+  if (rafId === null) {
+    rafId = window.requestAnimationFrame(renderMetersFrame);
+  }
+}
+
+watch(
+  () => daw.isPlayingDaw,
+  (playing) => {
+    if (playing) {
+      ensureMeterLoop();
+    }
+  },
+);
 
 onMounted(() => {
   if (typeof window !== "undefined") {
-    rafId = window.requestAnimationFrame(renderMetersFrame);
+    ensureMeterLoop();
     window.addEventListener("click", closeAutoMenu);
   }
 });
