@@ -669,10 +669,11 @@ def _build_beat_fill_prompt(req: BeatFillRequest, retry_feedback: str | None = N
     scale_names = ",".join(_NOTE_NAMES_SHARP[pc % 12] for pc in scale_pcs)
     roles = req.target_roles or ["drums", "bass"]
 
+    prompt_snippet = " ".join(req.prompt.split())[:240]
     lines = [
         f"{req.mode}({req.fill_mode})|{plan.style.label}|{req.key}({scale_names})"
         f"|{req.bpm}BPM {req.time_signature}|{req.bars}b({max_beats:g}bt,{step_count}st)",
-        f"Prompt:{req.prompt[:180]}",
+        f"Prompt:{prompt_snippet}",
         f"Roles:{','.join(roles)}",
     ]
     if plan.named_instruments:

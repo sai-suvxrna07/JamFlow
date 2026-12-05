@@ -1229,6 +1229,134 @@ def test_security_audit_redaction_and_outbound_limits() -> None:
     assert raw_stream.closed is True
 
 
+def test_beat_maker_accepts_long_multiline_prompt_with_boom_bap_and_two_bars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: 1000+ char multi-line Beat Prompt with boom_bap + bars=2 must not 422."""
+    long_prompt = (
+        "Create a Drake-style late-night nocturnal beat with an emotional atmospheric mood.\n"
+        "Start with warm filtered Rhodes electric piano chords drenched in lush stereo reverb,\n"
+        "layered underneath a moody haunting vocal chop choir pad that swells into the hook.\n"
+        "Bring in an expressive, lyrical solo violin melody that weaves around the chord tones\n"
+        "with subtle vibrato, dramatic rests, and high-register emotional phrasing in the chorus.\n"
+        "Add an airy synth flute counter-melody echoing the violin motif in the second half.\n"
+        "Anchor the groove with a deep, warm house-style sub bass and knocking low-end pocket\n"
+        "paired with crisp dusty boom bap drums, tight snare ghost notes, sparse swung hi-hats,\n"
+        "and a clean percussive turnaround fill heading into a moody beat switch breakdown.\n"
+        "Keep every instrument locked tightly to the scale with tasteful stereo width, low-pass\n"
+        "warmth on the electric keys, subtle vinyl crackle texture in the intro and outro, and\n"
+        "plenty of headroom so vocals can sit cleanly right in the center of the final mix.\n"
+        "Build clear dynamic contrast across intro, verse, hook, verse two, beat switch, and outro."
+    )
+    assert len(long_prompt) > 1000
+
+    client, _ = _make_client(monkeypatch, llm_provider="mock")
+    resp = client.post(
+        "/api/ai/beat",
+        json={
+            "prompt": long_prompt,
+            "genre": "boom_bap",
+            "key": "C major",
+            "bpm": 120,
+            "bars": 2,
+            "time_signature": "4/4",
+            "include_bass": True,
+            "include_melody": True,
+            "scale_lock": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["step_count"] == 32
+    assert data["total_bars"] == 48
+    assert len(data["arrangement_sections"]) >= 5
+    assert sum(sec["bars"] for sec in data["arrangement_sections"]) == 48
+
+    presets = {p["instrument_json"].get("presetId") for p in data["parts"]}
+    assert "solo-violin" in presets
+    assert "electric-rhodes" in presets
+
+    # Ensure the compact LLM prompt builder collapses newlines and stays bounded
+    ctx = ProjectContextAnalyzer().analyze(key="F minor", bpm=78, bar_start=0, bar_end=2)
+    llm_prompt = _build_beat_fill_prompt(
+        BeatFillRequest(
+            mode="beat",
+            prompt=long_prompt,
+            genre="boom_bap",
+            key="F minor",
+            bpm=78,
+            bars=2,
+            time_signature="4/4",
+            scale_lock=True,
+            target_roles=["drums", "bass", "chords", "lead", "pad"],
+            context=ctx,
+            song_bars=48,
+        )
+    )
+    prompt_lines = [line for line in llm_prompt.splitlines() if line.startswith("Prompt:")]
+    assert len(prompt_lines) == 1
+    assert len(prompt_lines[0]) <= len("Prompt:") + 240
+    assert len(llm_prompt) < 2400
+
+
+def test_beat_maker_short_song_bars_and_validation_error_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Short song_bars (2 bars) succeed; over-cap or blank prompts return field-level 422."""
+    from musico_api.schemas import MAX_AI_PROMPT_CHARS
+
+    client, _ = _make_client(monkeypatch, llm_provider="mock")
+
+    # Explicit 2-bar loop (song_bars=2 without bars) is accepted instead of 422
+    short_resp = client.post(
+        "/api/ai/beat",
+        json={
+            "prompt": "dusty boom bap drum break with rhodes",
+            "genre": "boom_bap",
+            "song_bars": 2,
+            "include_bass": True,
+            "include_melody": True,
+            "scale_lock": True,
+        },
+    )
+    assert short_resp.status_code == 200, short_resp.text
+    short_data = short_resp.json()
+    assert short_data["step_count"] == 32
+    assert short_data["total_bars"] == 2
+    assert short_data["arrangement_sections"] == []
+
+    # Context Fill also accepts long multi-line prompts
+    fill_resp = client.post(
+        "/api/ai/fill",
+        json={
+            "prompt": "Add warm Rhodes chords and tight boom bap drums. " * 25,
+            "genre": "boom_bap",
+            "bar_start": 0,
+            "bar_end": 2,
+            "target_roles": ["drums", "bass"],
+        },
+    )
+    assert fill_resp.status_code == 200, fill_resp.text
+
+    # Over-cap prompt returns 422 with structured loc pointing to prompt
+    over_cap = client.post(
+        "/api/ai/beat",
+        json={"prompt": "a" * (MAX_AI_PROMPT_CHARS + 1), "genre": "boom_bap", "bars": 2},
+    )
+    assert over_cap.status_code == 422
+    detail = over_cap.json()["detail"]
+    assert isinstance(detail, list)
+    assert any("prompt" in err.get("loc", []) for err in detail)
+
+    # Blank whitespace prompt returns 422 pointing to prompt
+    blank = client.post(
+        "/api/ai/beat",
+        json={"prompt": "     ", "genre": "boom_bap", "bars": 2},
+    )
+    assert blank.status_code == 422
+    assert any("prompt" in err.get("loc", []) for err in blank.json()["detail"])
+
+
 def test_beat_gemini_fenced_json_and_thought_parts_parsed_reliably(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
