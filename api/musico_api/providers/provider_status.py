@@ -119,26 +119,50 @@ def _clean_field(
     return cleaned
 
 
+def _openai_reasoning_effort(model_lower: str) -> str | None:
+    """Pick a Chat Completions reasoning_effort compatible with the model family.
+
+    - gpt-6-luna supports `none` (required for predictable cheap JSON / pings).
+    - gpt-6.2-sol (and other sol/astra/terra) reject `none`; use `low`.
+      Docs: https://developers.openai.com/api/docs/models/gpt-6.2-sol
+    - Legacy gpt-4o / gpt-4.1 do not take reasoning_effort.
+    """
+    if not model_lower.startswith(("gpt-6", "gpt-5")):
+        return None
+    # Flagship / balanced reasoning models reject reasoning_effort=none.
+    if any(tag in model_lower for tag in ("-sol", "-astra", "-terra")):
+        return "low"
+    return "none"
+
+
 def build_openai_chat_payload(
     model: str,
     *,
     messages: list[dict[str, str]],
     max_tokens: int,
     temperature: float | None = None,
-    response_format: dict[str, str] | None = None,
+    response_format: dict[str, Any] | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
-    """Build a Chat Completions body compatible with both GPT-6+ and legacy GPT-4o models."""
+    """Build a Chat Completions body compatible with both GPT-6+ and legacy GPT-4o models.
+
+    Always uses ``max_completion_tokens`` (``max_tokens`` is deprecated and incompatible
+    with o-series / GPT-5+ reasoning models per OpenAI Chat Completions docs).
+    """
     model_lower = model.strip().lower()
+    bounded_tokens = max(1, min(int(max_tokens), MAX_LLM_OUTPUT_TOKENS))
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "max_completion_tokens": max_tokens,
+        "max_completion_tokens": bounded_tokens,
     }
     if response_format is not None:
         payload["response_format"] = response_format
-    if model_lower.startswith(("gpt-6", "gpt-5")):
-        # Disable hidden reasoning tokens so minimal pings and fast JSON calls stay predictable.
-        payload["reasoning_effort"] = "none"
+    effort = (
+        reasoning_effort if reasoning_effort is not None else _openai_reasoning_effort(model_lower)
+    )
+    if effort is not None:
+        payload["reasoning_effort"] = effort
     elif not model_lower.startswith(("o1", "o3", "o4")) and temperature is not None:
         payload["temperature"] = temperature
     return payload

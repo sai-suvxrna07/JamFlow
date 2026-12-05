@@ -247,12 +247,14 @@ class Music21ChordProvider:
 
         prompt = (
             f"Given the chord progression {base_numerals} in {canonical_key} for a '{mood}' mood, "
-            "return strict JSON with keys 'numerals' (array of 4 diatonic Roman numerals) "
-            "and 'explanation' (1-2 concise sentences explaining why this variation fits)."
+            "return strict JSON with keys 'numerals' (array of 4 diatonic Roman numerals in key) "
+            "and 'explanation' (1-2 concise sentences). Stay diatonic, voice-lead smoothly, "
+            "and avoid repeating the exact input numerals."
         )
 
         raw_text: str | None = None
         mode = cfg.llm_provider.strip().lower()
+        # OpenAI first, Gemini only if OpenAI is unavailable/fails (never parallel).
         if cfg.openai_api_key and mode in ("auto", "openai"):
             raw_text = _call_openai_json(prompt, cfg)
         if raw_text is None and cfg.gemini_api_key and mode in ("auto", "gemini"):

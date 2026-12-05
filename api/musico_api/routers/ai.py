@@ -249,8 +249,9 @@ def _run_beat_fill_with_failover(
                         f"({fallback_reason}); used built-in {kind_label} generator."
                     )
             elif failure_reasons:
+                fallback_reason = "; ".join(failure_reasons)
                 warnings.append(
-                    f"Primary AI provider failed ({'; '.join(failure_reasons)}); "
+                    f"Primary AI provider failed ({fallback_reason}); "
                     f"failed over to {res.provider}."
                 )
 
@@ -526,8 +527,9 @@ def generate_melody(
                         f"({fallback_reason}); used built-in melody generator."
                     )
             elif failure_reasons:
+                fallback_reason = "; ".join(failure_reasons)
                 warnings.append(
-                    f"Primary AI provider failed ({'; '.join(failure_reasons)}); "
+                    f"Primary AI provider failed ({fallback_reason}); "
                     f"failed over to {res.provider}."
                 )
 

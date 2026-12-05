@@ -1,0 +1,37 @@
+{
+  "pattern_name": "Garbage Sparse Loop",
+  "swing": 0.0,
+  "parts": [
+    {
+      "role": "drums",
+      "name": "Kick",
+      "preset_id": "kick-trap",
+      "steps": [
+        {"index": 0, "velocity": 0.9, "pitch_offset": 0},
+        {"index": 16, "velocity": 0.9, "pitch_offset": 0}
+      ],
+      "notes": []
+    },
+    {
+      "role": "bass",
+      "name": "Bass",
+      "preset_id": "trap-808",
+      "steps": [],
+      "notes": [
+        {"pitch": 36, "start": 0.0, "duration": 3.5, "velocity": 0.9},
+        {"pitch": 36, "start": 4.0, "duration": 3.5, "velocity": 0.9}
+      ]
+    },
+    {
+      "role": "lead",
+      "name": "Lead",
+      "preset_id": "solo-violin",
+      "steps": [],
+      "notes": [
+        {"pitch": 96, "start": 0.0, "duration": 3.5, "velocity": 0.5},
+        {"pitch": 96, "start": 4.0, "duration": 3.5, "velocity": 0.5}
+      ]
+    }
+  ],
+  "arrangement": []
+}

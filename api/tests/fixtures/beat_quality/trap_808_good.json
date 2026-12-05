@@ -1,0 +1,89 @@
+{
+  "pattern_name": "Heavy Trap 808",
+  "swing": 0.1,
+  "parts": [
+    {
+      "role": "drums",
+      "name": "Trap Kick",
+      "preset_id": "kick-trap",
+      "steps": [
+        {"index": 0, "velocity": 0.96, "pitch_offset": 0},
+        {"index": 6, "velocity": 0.84, "pitch_offset": 0},
+        {"index": 10, "velocity": 0.92, "pitch_offset": 0},
+        {"index": 16, "velocity": 0.96, "pitch_offset": 0},
+        {"index": 19, "velocity": 0.74, "pitch_offset": 0},
+        {"index": 26, "velocity": 0.92, "pitch_offset": 0},
+        {"index": 30, "velocity": 0.78, "pitch_offset": 0}
+      ],
+      "notes": []
+    },
+    {
+      "role": "drums",
+      "name": "Trap Snare",
+      "preset_id": "snare-trap",
+      "steps": [
+        {"index": 8, "velocity": 0.94, "pitch_offset": 0},
+        {"index": 15, "velocity": 0.36, "pitch_offset": 0},
+        {"index": 24, "velocity": 0.96, "pitch_offset": 0},
+        {"index": 27, "velocity": 0.34, "pitch_offset": 0},
+        {"index": 31, "velocity": 0.44, "pitch_offset": 0}
+      ],
+      "notes": []
+    },
+    {
+      "role": "drums",
+      "name": "Closed Hi-Hat",
+      "preset_id": "hat-trap-closed",
+      "steps": [
+        {"index": 0, "velocity": 0.78, "pitch_offset": 0},
+        {"index": 2, "velocity": 0.56, "pitch_offset": 0},
+        {"index": 4, "velocity": 0.74, "pitch_offset": 0},
+        {"index": 6, "velocity": 0.58, "pitch_offset": 0},
+        {"index": 7, "velocity": 0.5, "pitch_offset": -2},
+        {"index": 8, "velocity": 0.8, "pitch_offset": 0},
+        {"index": 10, "velocity": 0.6, "pitch_offset": 0},
+        {"index": 12, "velocity": 0.74, "pitch_offset": 0},
+        {"index": 14, "velocity": 0.66, "pitch_offset": -2},
+        {"index": 15, "velocity": 0.54, "pitch_offset": -4},
+        {"index": 16, "velocity": 0.78, "pitch_offset": 0},
+        {"index": 18, "velocity": 0.54, "pitch_offset": 0},
+        {"index": 20, "velocity": 0.74, "pitch_offset": 0},
+        {"index": 22, "velocity": 0.58, "pitch_offset": 0},
+        {"index": 24, "velocity": 0.8, "pitch_offset": 0},
+        {"index": 26, "velocity": 0.62, "pitch_offset": 0},
+        {"index": 28, "velocity": 0.76, "pitch_offset": 0},
+        {"index": 30, "velocity": 0.62, "pitch_offset": -3}
+      ],
+      "notes": []
+    },
+    {
+      "role": "bass",
+      "name": "Saturated 808",
+      "preset_id": "saturated-808",
+      "steps": [],
+      "notes": [
+        {"pitch": 36, "start": 0.0, "duration": 1.4, "velocity": 0.97},
+        {"pitch": 36, "start": 1.5, "duration": 0.9, "velocity": 0.91},
+        {"pitch": 43, "start": 2.5, "duration": 1.3, "velocity": 0.94},
+        {"pitch": 36, "start": 4.0, "duration": 1.5, "velocity": 0.96},
+        {"pitch": 31, "start": 5.75, "duration": 1.0, "velocity": 0.92},
+        {"pitch": 48, "start": 7.0, "duration": 0.8, "velocity": 0.9}
+      ]
+    },
+    {
+      "role": "chords",
+      "name": "Dark Piano",
+      "preset_id": "grand-piano",
+      "steps": [],
+      "notes": [
+        {"pitch": 48, "start": 0.0, "duration": 3.6, "velocity": 0.68},
+        {"pitch": 51, "start": 0.0, "duration": 3.6, "velocity": 0.66},
+        {"pitch": 55, "start": 0.0, "duration": 3.6, "velocity": 0.64},
+        {"pitch": 43, "start": 4.0, "duration": 3.6, "velocity": 0.7},
+        {"pitch": 46, "start": 4.0, "duration": 3.6, "velocity": 0.68},
+        {"pitch": 50, "start": 4.0, "duration": 3.6, "velocity": 0.66}
+      ]
+    }
+  ],
+  "arrangement": []
+}

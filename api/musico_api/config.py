@@ -27,9 +27,15 @@ class Settings(BaseSettings):
 
     # AI providers & rate limits
     daily_generation_limit: int = 20
-    llm_provider: str = "auto"  # auto | openai | gemini | mock
+    llm_provider: str = "auto"  # auto | openai | gemini | mock | disabled
     openai_api_key: str | None = None
+    # Cheap / high-volume calls (melody, chords, key tests). Verified ID:
+    # https://developers.openai.com/api/docs/models/gpt-6-luna
     openai_model: str = "gpt-6-luna"
+    # Stronger structured-JSON beat/fill model. Verified ID:
+    # https://developers.openai.com/api/docs/models/gpt-6.2-sol
+    # (rejects reasoning_effort=none; payload builder uses "low".)
+    openai_beat_model: str = "gpt-6.2-sol"
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-3.5-flash-lite"
     external_request_timeout_s: float = 15.0
@@ -98,6 +104,7 @@ class Settings(BaseSettings):
 
     @field_validator(
         "openai_model",
+        "openai_beat_model",
         "gemini_model",
         "lyria_model",
         "lyria_clip_model",
@@ -110,6 +117,16 @@ class Settings(BaseSettings):
             stripped = value.strip()
             if stripped:
                 return stripped
+        return value
+
+    @field_validator("llm_provider", mode="before")
+    @classmethod
+    def _normalize_llm_provider(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            if cleaned == "disabled":
+                return "mock"
+            return cleaned or "auto"
         return value
 
     @property
