@@ -52,8 +52,9 @@ def _patch_external_post(
     monkeypatch: pytest.MonkeyPatch,
     handler: Callable[[str, dict[str, Any]], httpx.Response],
 ) -> None:
-    """Intercept only outbound HTTPS provider POSTs, leaving TestClient local calls intact."""
+    """Intercept outbound HTTPS provider POSTs (and OpenAI /models GETs)."""
     orig_post = httpx.Client.post
+    orig_get = httpx.Client.get
 
     def _wrapped(self: httpx.Client, url: Any, *args: Any, **kwargs: Any) -> httpx.Response:
         url_str = str(url)
@@ -61,7 +62,29 @@ def _patch_external_post(
             return handler(url_str, kwargs)
         return orig_post(self, url, *args, **kwargs)
 
+    def _wrapped_get(self: httpx.Client, url: Any, *args: Any, **kwargs: Any) -> httpx.Response:
+        url_str = str(url)
+        if (
+            url_str.startswith("https://")
+            and "api.openai.com" in url_str
+            and url_str.rstrip("/").endswith("/models")
+        ):
+            req = httpx.Request("GET", url_str)
+            return httpx.Response(
+                200,
+                request=req,
+                json={
+                    "data": [
+                        {"id": "gpt-6-luna"},
+                        {"id": "gpt-6.2-sol"},
+                        {"id": "gpt-4.1-mini"},
+                    ]
+                },
+            )
+        return orig_get(self, url, *args, **kwargs)
+
     monkeypatch.setattr(httpx.Client, "post", _wrapped)
+    monkeypatch.setattr(httpx.Client, "get", _wrapped_get)
 
 
 def _make_client(
@@ -285,7 +308,7 @@ def test_beat_openai_success_compact_params_and_token_usage(
     assert body["model"] == "gpt-6.2-sol"
     assert body["response_format"]["type"] == "json_schema"
     assert body["response_format"]["json_schema"]["strict"] is True
-    assert body["max_completion_tokens"] == 4096
+    assert body["max_completion_tokens"] == 2048
     assert body["reasoning_effort"] == "low"
     assert "max_tokens" not in body
     assert "temperature" not in body
@@ -351,7 +374,7 @@ def test_beat_cross_provider_failover_openai_to_gemini_on_rate_limit(
     gbody = gemini_payloads[0]
     assert "systemInstruction" in gbody
     assert gbody["generationConfig"]["responseMimeType"] == "application/json"
-    assert gbody["generationConfig"]["maxOutputTokens"] == 4096
+    assert gbody["generationConfig"]["maxOutputTokens"] == 2048
     assert gbody["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
     assert "temperature" not in gbody["generationConfig"]
 
@@ -1307,11 +1330,13 @@ def test_security_audit_redaction_and_outbound_limits() -> None:
     assert fake_basic not in scrubbed
     assert fake_jwt.split(".")[0] not in scrubbed
 
-    # Client sets bounded timeouts and disables redirects
+    # Client sets per-stage timeouts and disables redirects
     with build_provider_client(15.0, max_bytes=1024) as client:
         assert client.follow_redirects is False
         assert client.timeout.connect == 5.0
         assert client.timeout.read == 15.0
+        assert client.timeout.write == 15.0
+        assert client.timeout.pool == 5.0
 
     # Oversized Content-Length rejected
     req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
@@ -1564,7 +1589,7 @@ def test_beat_gemini_fenced_json_and_thought_parts_parsed_reliably(
     assert len(captured_payloads) == 1
     gen_cfg = captured_payloads[0]["generationConfig"]
     assert gen_cfg["responseMimeType"] == "application/json"
-    assert gen_cfg["maxOutputTokens"] == 4096
+    assert gen_cfg["maxOutputTokens"] == 2048
     assert gen_cfg["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
 
 

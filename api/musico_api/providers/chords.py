@@ -14,6 +14,7 @@ from musico_api.providers.provider_status import (
     build_openai_chat_payload,
     build_provider_client,
     extract_gemini_response_text,
+    openai_chat_completion_with_fallback,
     read_bounded_json,
 )
 
@@ -277,13 +278,14 @@ class Music21ChordProvider:
 
 
 def _call_openai_json(prompt: str, cfg: Settings) -> str | None:
+    if not cfg.openai_api_key:
+        return None
     try:
-        with build_provider_client(cfg.external_request_timeout_s) as client:
-            resp = client.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={"Authorization": f"Bearer {cfg.openai_api_key}"},
-                json=build_openai_chat_payload(
-                    cfg.openai_model,
+        with build_provider_client(cfg.openai_llm_timeout_s, max_timeout_s=45.0) as client:
+
+            def _payload(model: str) -> dict:
+                return build_openai_chat_payload(
+                    model,
                     messages=[
                         {
                             "role": "system",
@@ -294,9 +296,20 @@ def _call_openai_json(prompt: str, cfg: Settings) -> str | None:
                     max_tokens=256,
                     temperature=0.6,
                     response_format={"type": "json_object"},
-                ),
+                )
+
+            resp, _model_used, _used_fallback = openai_chat_completion_with_fallback(
+                client,
+                api_key=cfg.openai_api_key,
+                primary_model=cfg.openai_model,
+                make_payload=_payload,
+                fallback_model=cfg.openai_fallback_model,
+                org_id=cfg.openai_org_id,
+                project_id=cfg.openai_project_id,
+                timeout_retries=1,
+                primary_read_timeout_s=cfg.openai_llm_timeout_s,
+                fallback_read_timeout_s=min(15.0, cfg.openai_llm_timeout_s),
             )
-            resp.raise_for_status()
             data = read_bounded_json(resp)
             return str(data["choices"][0]["message"]["content"])
     except Exception:

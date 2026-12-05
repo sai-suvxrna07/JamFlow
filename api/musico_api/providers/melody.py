@@ -22,8 +22,10 @@ from musico_api.providers.provider_status import (
     build_openai_chat_payload,
     build_provider_client,
     extract_gemini_response_text,
+    openai_chat_completion_with_fallback,
     read_bounded_json,
     sanitize_error_text,
+    summarize_provider_error,
 )
 from musico_api.providers.quality_gate import (
     MELODY_JSON_SCHEMA,
@@ -75,15 +77,20 @@ class OpenAIMelodyProvider:
     def generate_raw_json(self, req: MelodyRequest, retry_feedback: str | None = None) -> str:
         prompt = _build_melody_prompt(req, retry_feedback)
         self.last_token_usage = None
+        api_key = self.settings.openai_api_key
+        if not api_key:
+            raise RuntimeError("OPENAI_API_KEY is not configured.")
         last_err: Exception | None = None
         for attempt in range(_MAX_PROVIDER_ATTEMPTS):
             try:
-                with build_provider_client(self.settings.external_request_timeout_s) as client:
-                    resp = client.post(
-                        "https://api.openai.com/v1/chat/completions",
-                        headers={"Authorization": f"Bearer {self.settings.openai_api_key}"},
-                        json=build_openai_chat_payload(
-                            self.settings.openai_model,
+                with build_provider_client(
+                    self.settings.openai_llm_timeout_s,
+                    max_timeout_s=45.0,
+                ) as client:
+
+                    def _payload(model: str) -> dict:
+                        return build_openai_chat_payload(
+                            model,
                             messages=[
                                 {"role": "system", "content": _MELODY_SYSTEM_PROMPT},
                                 {"role": "user", "content": prompt},
@@ -93,15 +100,33 @@ class OpenAIMelodyProvider:
                             response_format=openai_strict_response_format(
                                 "melody_notes", MELODY_JSON_SCHEMA
                             ),
-                        ),
+                        )
+
+                    resp, model_used, used_fallback = openai_chat_completion_with_fallback(
+                        client,
+                        api_key=api_key,
+                        primary_model=self.settings.openai_model,
+                        make_payload=_payload,
+                        fallback_model=self.settings.openai_fallback_model,
+                        org_id=self.settings.openai_org_id,
+                        project_id=self.settings.openai_project_id,
+                        timeout_retries=1,
+                        primary_read_timeout_s=self.settings.openai_llm_timeout_s,
+                        fallback_read_timeout_s=min(15.0, self.settings.openai_llm_timeout_s),
                     )
-                    resp.raise_for_status()
+                    if used_fallback:
+                        self.name = f"openai:{model_used}"
+                        logger.warning(
+                            "OpenAI melody fell back from %s to %s",
+                            self.settings.openai_model,
+                            model_used,
+                        )
                     data = read_bounded_json(resp)
                     self.last_token_usage = _extract_openai_usage(data)
                     if self.last_token_usage is not None:
                         logger.info(
                             "OpenAI melody (%s) tokens: prompt=%d completion=%d total=%d",
-                            self.settings.openai_model,
+                            model_used,
                             self.last_token_usage.prompt_tokens,
                             self.last_token_usage.completion_tokens,
                             self.last_token_usage.total_tokens,
@@ -116,19 +141,26 @@ class OpenAIMelodyProvider:
                     return str(content)
             except ProviderOutputError:
                 raise
+            except httpx.TimeoutException as exc:
+                last_err = exc
+                break
             except httpx.HTTPStatusError as exc:
                 last_err = exc
                 if exc.response.status_code in _NON_RETRYABLE_STATUS_CODES:
                     break
                 if attempt < _MAX_PROVIDER_ATTEMPTS - 1:
-                    time.sleep(0.5 * (2**attempt))
+                    time.sleep(0.25 * (2**attempt))
             except Exception as exc:
                 last_err = exc
                 if attempt < _MAX_PROVIDER_ATTEMPTS - 1:
-                    time.sleep(0.5 * (2**attempt))
-        raise RuntimeError(
-            f"OpenAI melody request failed: {sanitize_error_text(str(last_err))}"
-        ) from last_err
+                    time.sleep(0.25 * (2**attempt))
+        detail = summarize_provider_error(
+            self.name,
+            last_err or RuntimeError("unknown OpenAI melody failure"),
+            secrets=(api_key,),
+            timeout_budget_s=self.settings.openai_llm_timeout_s,
+        )
+        raise RuntimeError(f"OpenAI melody request failed: {detail}") from last_err
 
 
 class GeminiMelodyProvider:

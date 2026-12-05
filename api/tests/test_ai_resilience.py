@@ -78,7 +78,13 @@ def test_default_ai_settings_updated() -> None:
     cfg = Settings(_env_file=None)
     assert cfg.openai_model == "gpt-6-luna"
     assert cfg.gemini_model == "gemini-3.5-flash-lite"
-    assert cfg.external_request_timeout_s == 15.0
+    assert cfg.openai_beat_model == "gpt-6.2-sol"
+    assert cfg.openai_fallback_model == "gpt-4.1-mini"
+    assert cfg.external_request_timeout_s == 20.0
+    assert cfg.openai_beat_timeout_s == 35.0
+    assert cfg.openai_llm_timeout_s == 25.0
+    assert cfg.llm_chain_budget_s == 50.0
+    assert cfg.llm_max_output_tokens_beat == 2048
 
 
 def test_unhandled_500_preserves_cors_headers_for_allowed_origin() -> None:

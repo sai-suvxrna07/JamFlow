@@ -49,6 +49,7 @@ from musico_api.providers.provider_status import (
     extract_model_name,
     ping_provider,
     sanitize_error_text,
+    short_provider_name,
     summarize_provider_error,
 )
 from musico_api.providers.style_engine import parse_prompt_music_plan
@@ -226,9 +227,27 @@ def _run_beat_fill_with_failover(
     failure_reasons: list[str] = []
     failed_providers: list[str] = []
     start_ns = time.monotonic_ns()
+    chain_budget_s = max(10.0, float(cfg.llm_chain_budget_s))
+    deadline = time.monotonic() + chain_budget_s
 
     for idx, provider in enumerate(chain):
         has_next = idx < len(chain) - 1
+        remaining_s = deadline - time.monotonic()
+        # If OpenAI already burned most of the Render-safe budget, skip Gemini and
+        # jump to the fast rule-based provider so the HTTP request still completes.
+        if (
+            remaining_s < 8.0
+            and has_next
+            and not _is_fallback_provider(provider.name)
+            and any(_is_fallback_provider(p.name) for p in chain[idx + 1 :])
+        ):
+            skip_reason = (
+                f"{short_provider_name(provider.name)}: skipped "
+                f"(llm chain budget {chain_budget_s:g}s nearly exhausted)"
+            )
+            failure_reasons.append(skip_reason)
+            failed_providers.append(provider.name)
+            continue
         service = BeatFillService(provider)
         attempt_start_ns = time.monotonic_ns()
         try:
@@ -465,6 +484,17 @@ def test_ai_providers(
                 error_code=res.error_code,
                 error_message=res.error_message,
                 hint=res.hint,
+                failure_kind=res.failure_kind,
+                key_prefix=res.key_prefix,
+                key_length=res.key_length,
+                key_chars_removed=res.key_chars_removed,
+                key_well_formed=res.key_well_formed,
+                model_requested=res.model_requested,
+                model_used=res.model_used,
+                model_fallback_used=res.model_fallback_used,
+                models_list_ok=res.models_list_ok,
+                timeout_stage=res.timeout_stage,
+                timeout_budget_s=res.timeout_budget_s,
             )
         )
 
@@ -505,9 +535,25 @@ def generate_melody(
     result: MelodyResult | None = None
     used_fallback = False
     fallback_reason: str | None = None
+    chain_budget_s = max(10.0, float(cfg.llm_chain_budget_s))
+    deadline = time.monotonic() + chain_budget_s
 
     for idx, provider in enumerate(chain):
         has_next = idx < len(chain) - 1
+        remaining_s = deadline - time.monotonic()
+        if (
+            remaining_s < 8.0
+            and has_next
+            and not _is_fallback_provider(provider.name)
+            and any(_is_fallback_provider(p.name) for p in chain[idx + 1 :])
+        ):
+            skip_reason = (
+                f"{short_provider_name(provider.name)}: skipped "
+                f"(llm chain budget {chain_budget_s:g}s nearly exhausted)"
+            )
+            failure_reasons.append(skip_reason)
+            failed_providers.append(provider.name)
+            continue
         attempt_start_ns = time.monotonic_ns()
         try:
             service = MelodyGeneratorService(provider)

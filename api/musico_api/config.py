@@ -3,6 +3,8 @@ from functools import lru_cache
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from musico_api.providers.api_secrets import sanitize_api_secret
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -29,18 +31,33 @@ class Settings(BaseSettings):
     daily_generation_limit: int = 20
     llm_provider: str = "auto"  # auto | openai | gemini | mock | disabled
     openai_api_key: str | None = None
+    # Optional OpenAI org/project headers (some multi-org / legacy keys need these).
+    openai_org_id: str | None = None
+    openai_project_id: str | None = None
     # Cheap / high-volume calls (melody, chords, key tests). Verified ID:
     # https://developers.openai.com/api/docs/models/gpt-6-luna
     openai_model: str = "gpt-6-luna"
     # Stronger structured-JSON beat/fill model. Verified ID:
     # https://developers.openai.com/api/docs/models/gpt-6.2-sol
     # (rejects reasoning_effort=none; payload builder uses "low".)
+    # On Render free tier this can exceed short read timeouts; we retry once, then
+    # fall back to OPENAI_MODEL / OPENAI_FALLBACK_MODEL before Gemini.
     openai_beat_model: str = "gpt-6.2-sol"
+    # Used when the configured model is missing / not permitted / times out.
+    openai_fallback_model: str = "gpt-4.1-mini"
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-3.5-flash-lite"
-    external_request_timeout_s: float = 15.0
+    # Default for cheap OpenAI/Gemini calls (melody/chords/status pings).
+    external_request_timeout_s: float = 20.0
+    # Longer read budget for OpenAI beat/fill (reasoning + strict JSON).
+    openai_beat_timeout_s: float = 35.0
+    # Melody / chord OpenAI calls.
+    openai_llm_timeout_s: float = 25.0
+    # Wall-clock budget for OpenAI→Gemini before skipping to rule-based (Render-safe).
+    llm_chain_budget_s: float = 50.0
     llm_temperature: float = 0.7
-    llm_max_output_tokens_beat: int = 4096
+    # Keep beat JSON under a leaner cap so Sol finishes before read timeout.
+    llm_max_output_tokens_beat: int = 2048
     llm_max_output_tokens_melody: int = 1024
 
     # Stereo music / loops & song-structure audio generation (Lyria 3.5 / ElevenLabs)
@@ -96,15 +113,24 @@ class Settings(BaseSettings):
         mode="before",
     )
     @classmethod
-    def _strip_optional_secret(cls, value: object) -> object:
-        if isinstance(value, str):
-            stripped = value.strip()
-            return stripped or None
-        return value
+    def _sanitize_optional_secret(cls, value: object) -> object:
+        cleaned, _report = sanitize_api_secret(value)
+        return cleaned
+
+    @field_validator(
+        "openai_org_id",
+        "openai_project_id",
+        mode="before",
+    )
+    @classmethod
+    def _sanitize_optional_header_id(cls, value: object) -> object:
+        cleaned, _report = sanitize_api_secret(value)
+        return cleaned
 
     @field_validator(
         "openai_model",
         "openai_beat_model",
+        "openai_fallback_model",
         "gemini_model",
         "lyria_model",
         "lyria_clip_model",
@@ -114,7 +140,7 @@ class Settings(BaseSettings):
     @classmethod
     def _strip_model_id(cls, value: object) -> object:
         if isinstance(value, str):
-            stripped = value.strip()
+            stripped = value.strip().strip("'\"")
             if stripped:
                 return stripped
         return value

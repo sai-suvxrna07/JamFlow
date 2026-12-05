@@ -57,6 +57,26 @@ def _make_test_client(
     return TestClient(app, raise_server_exceptions=False)
 
 
+def _default_openai_models_get(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+    del kwargs
+    req = httpx.Request("GET", url)
+    if "api.openai.com" in url and url.rstrip("/").endswith("/models"):
+        return httpx.Response(
+            200,
+            request=req,
+            json={
+                "data": [
+                    {"id": "gpt-6-luna"},
+                    {"id": "gpt-6.2-sol"},
+                    {"id": "gpt-4.1-mini"},
+                    {"id": "gpt-4.1"},
+                    {"id": "gpt-4o-mini"},
+                ]
+            },
+        )
+    return httpx.Response(404, request=req, json={"error": {"message": "not mocked"}})
+
+
 def _patch_httpx(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -73,15 +93,16 @@ def _patch_httpx(
 
         monkeypatch.setattr(httpx.Client, "post", _fake_post)
 
-    if on_get is not None:
-        real_get = httpx.Client.get
+    # OpenAI Test AI Keys now probes GET /v1/models first; default a safe mock.
+    effective_get = on_get if on_get is not None else _default_openai_models_get
+    real_get = httpx.Client.get
 
-        def _fake_get(self: httpx.Client, url: Any, *args: Any, **kwargs: Any) -> httpx.Response:
-            if not str(url).startswith("https://"):
-                return real_get(self, url, *args, **kwargs)
-            return on_get(str(url), kwargs)
+    def _fake_get(self: httpx.Client, url: Any, *args: Any, **kwargs: Any) -> httpx.Response:
+        if not str(url).startswith("https://"):
+            return real_get(self, url, *args, **kwargs)
+        return effective_get(str(url), kwargs)
 
-        monkeypatch.setattr(httpx.Client, "get", _fake_get)
+    monkeypatch.setattr(httpx.Client, "get", _fake_get)
 
 
 def test_ai_test_401_unauthorized_reports_status_code_message_hint_and_redacts_key(
@@ -315,8 +336,10 @@ def test_ai_test_timeout_with_httpcore_cause_chain_is_not_collapsed(
     assert item["http_status"] is None
     assert item["error_type"] == "timeout"
     assert item["error_code"] == "ReadTimeout"
-    assert "timed out" in (item["hint"] or "").lower()
-    assert "timeout" in (item["error"] or "").lower()
+    assert item["timeout_stage"] == "read"
+    assert "timed out" in (item["hint"] or "").lower() or "response" in (item["hint"] or "").lower()
+    assert "timed out" in (item["error"] or "").lower()
+    assert "stage read" in (item["error"] or "").lower()
     assert "request failed" not in (item["error"] or "").lower()
 
 
@@ -448,6 +471,22 @@ def test_settings_strip_whitespace_on_api_keys_and_model_ids() -> None:
     assert cfg.gemini_api_key is None
     assert cfg.openai_model == "gpt-6-luna"
     assert cfg.gemini_model == "gemini-3.5-flash-lite"
+
+
+def test_settings_sanitizes_quotes_bearer_smart_quotes_and_zero_width() -> None:
+    quoted = Settings(
+        _env_file=None,
+        openai_api_key='"Bearer sk-proj-abc1234567890123456789"',
+    )
+    assert quoted.openai_api_key == "sk-proj-abc1234567890123456789"
+
+    smart = Settings(
+        _env_file=None,
+        openai_api_key="\u201csk-test-abcdefghijklmnopqrstuv\u201d\u200b",
+    )
+    assert smart.openai_api_key == "sk-test-abcdefghijklmnopqrstuv"
+    # Non-ASCII leftover would have caused LocalProtocolError: Illegal header value.
+    assert all(ord(ch) < 128 for ch in (smart.openai_api_key or ""))
 
 
 def test_payload_builders_support_both_current_and_legacy_models() -> None:
@@ -659,3 +698,160 @@ def test_describe_provider_error_additional_shapes_and_edge_cases() -> None:
         "openai", RuntimeError("Upstream AI provider response exceeded size limit.")
     )
     assert size_detail.error_type == "response_too_large"
+
+
+def test_timeout_diagnostics_include_stage_and_budget() -> None:
+    from musico_api.providers.provider_status import (
+        build_provider_timeout,
+        classify_openai_failure,
+        timeout_stage_name,
+    )
+
+    read_exc = httpx.ReadTimeout("read timed out")
+    detail = describe_provider_error(
+        "openai",
+        read_exc,
+        timeout_budget_s=35.0,
+    )
+    assert detail.error_type == "timeout"
+    assert detail.timeout_stage == "read"
+    assert detail.timeout_budget_s == 35.0
+    assert "timed out after 35s at stage read" in detail.summary
+    assert classify_openai_failure(detail) == "timeout"
+    assert timeout_stage_name(httpx.ConnectTimeout("c")) == "connect"
+    assert timeout_stage_name(httpx.WriteTimeout("w")) == "write"
+
+    t = build_provider_timeout(35.0, max_timeout_s=60.0)
+    assert t.read == 35.0
+    assert t.connect == 5.0
+    assert t.write == 15.0
+    assert t.pool == 5.0
+
+
+def test_openai_model_fallback_on_model_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    openai_key = _fake_openai_key("fallback")
+    client = _make_test_client(
+        openai_api_key=openai_key,
+        openai_model="gpt-nonexistent-premium",
+    )
+    seen_models: list[str] = []
+
+    def _get(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        del kwargs
+        req = httpx.Request("GET", url)
+        if url.endswith("/models"):
+            return httpx.Response(
+                200,
+                request=req,
+                json={
+                    "data": [
+                        {"id": "gpt-4.1-mini"},
+                        {"id": "gpt-4.1"},
+                        {"id": "gpt-4o-mini"},
+                    ]
+                },
+            )
+        return httpx.Response(404, request=req, json={"error": {"message": "missing"}})
+
+    def _post(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        payload = kwargs.get("json") or {}
+        model = str(payload.get("model"))
+        seen_models.append(model)
+        req = httpx.Request("POST", url)
+        if model == "gpt-nonexistent-premium":
+            return httpx.Response(
+                404,
+                request=req,
+                json={
+                    "error": {
+                        "message": (
+                            f"The model `{model}` does not exist or you do not have access to it."
+                        ),
+                        "type": "invalid_request_error",
+                        "code": "model_not_found",
+                    }
+                },
+            )
+        return httpx.Response(200, request=req, json={"choices": [{"message": {"content": "OK"}}]})
+
+    _patch_httpx(monkeypatch, on_post=_post, on_get=_get)
+
+    resp = client.post("/api/ai/test", json={"provider": "openai"})
+    assert resp.status_code == 200
+    item = resp.json()["results"][0]
+    assert item["ok"] is True
+    assert item["model_fallback_used"] is True
+    assert item["model_requested"] == "gpt-nonexistent-premium"
+    assert item["model_used"] == "gpt-4.1-mini"
+    assert item["key_well_formed"] is True
+    assert item["key_prefix"] in {"sk-proj", "sk-proj-"}
+    assert openai_key not in resp.text
+    assert "gpt-nonexistent-premium" in seen_models
+    assert "gpt-4.1-mini" in seen_models
+
+
+def test_openai_timeout_then_fast_model_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from musico_api.providers.provider_status import openai_chat_completion_with_fallback
+
+    calls: list[str] = []
+
+    class _FakeClient:
+        def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            del url
+            model = str((kwargs.get("json") or {}).get("model"))
+            calls.append(model)
+            req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+            if model == "gpt-6.2-sol":
+                raise httpx.ReadTimeout("Sol read timed out")
+            return httpx.Response(
+                200, request=req, json={"choices": [{"message": {"content": "OK"}}]}
+            )
+
+    resp, used, fallback = openai_chat_completion_with_fallback(
+        _FakeClient(),  # type: ignore[arg-type]
+        api_key=_fake_openai_key("to"),
+        primary_model="gpt-6.2-sol",
+        make_payload=lambda m: {"model": m, "messages": []},
+        fallback_model="gpt-4.1-mini",
+        timeout_retries=1,
+        extra_fast_models=("gpt-6-luna",),
+        primary_read_timeout_s=35.0,
+        fallback_read_timeout_s=18.0,
+    )
+    assert fallback is True
+    assert used == "gpt-6-luna"
+    assert resp.status_code == 200
+    # Primary attempted twice (timeout retry), then one fast model.
+    assert calls == ["gpt-6.2-sol", "gpt-6.2-sol", "gpt-6-luna"]
+
+
+def test_ai_test_timeout_reports_stage_budget_and_failure_kind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    openai_key = _fake_openai_key("stage")
+    client = _make_test_client(openai_api_key=openai_key)
+
+    def _get(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        del kwargs
+        req = httpx.Request("GET", url)
+        return httpx.Response(200, request=req, json={"data": [{"id": "gpt-6-luna"}]})
+
+    def _post(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        del url, kwargs
+        raise httpx.ReadTimeout("The read operation timed out")
+
+    _patch_httpx(monkeypatch, on_post=_post, on_get=_get)
+
+    resp = client.post("/api/ai/test", json={"provider": "openai"})
+    assert resp.status_code == 200
+    item = resp.json()["results"][0]
+    assert item["ok"] is False
+    assert item["failure_kind"] == "timeout"
+    assert item["timeout_stage"] == "read"
+    assert item["timeout_budget_s"] == 10.0  # ping caps external timeout at 10s
+    assert "timed out after 10s at stage read" in (item["error"] or "")
+    assert openai_key not in resp.text

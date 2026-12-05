@@ -328,6 +328,17 @@ export interface AiProviderTestItem {
   error_code?: string | null;
   error_message?: string | null;
   hint?: string | null;
+  failure_kind?: string | null;
+  key_prefix?: string | null;
+  key_length?: number | null;
+  key_chars_removed?: number | null;
+  key_well_formed?: boolean | null;
+  model_requested?: string | null;
+  model_used?: string | null;
+  model_fallback_used?: boolean;
+  models_list_ok?: boolean | null;
+  timeout_stage?: string | null;
+  timeout_budget_s?: number | null;
 }
 
 export interface AiProviderTestResponse {

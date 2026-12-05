@@ -121,6 +121,15 @@ function providerDisplayName(provider: string): string {
   return provider;
 }
 
+function formatTestModel(res: AiProviderTestItem): string {
+  const requested = res.model_requested ?? null;
+  const used = res.model_used ?? res.model;
+  if (res.model_fallback_used && requested && used && requested !== used) {
+    return `${requested} → ${used}`;
+  }
+  return used || res.model;
+}
+
 function revokeBeatAudioUrl(): void {
   if (
     beatAudioUrl.value &&
@@ -499,14 +508,42 @@ onUnmounted(() => {
         :key="res.provider"
         class="test-result-row"
         :class="res.ok ? 'test-pass' : res.configured ? 'test-fail' : 'test-unset'"
+        :data-testid="`ai-test-result-${res.provider}`"
       >
         <strong>{{ providerDisplayName(res.provider) }}</strong>
-        <span class="test-model">{{ res.model }}</span>
+        <span class="test-model">{{ formatTestModel(res) }}</span>
         <span v-if="res.ok" class="test-status">PASS · {{ res.latency_ms }}ms</span>
         <span v-else-if="!res.configured" class="test-status">Not configured</span>
-        <span v-else class="test-status"
-          >FAIL · {{ res.error ?? "error" }} ({{ res.latency_ms }}ms)</span
+        <span v-else class="test-status">FAIL · {{ res.latency_ms }}ms</span>
+        <span
+          v-if="res.provider === 'openai' && res.key_length != null"
+          class="test-diag"
+          data-testid="ai-test-key-shape"
         >
+          key {{ res.key_prefix ?? "?" }}… len={{ res.key_length
+          }}{{ res.key_chars_removed ? ` · cleaned ${res.key_chars_removed} chars` : ""
+          }}{{ res.key_well_formed === false ? " · malformed shape" : "" }}
+        </span>
+        <span
+          v-if="res.http_status != null || res.error_type || res.error_code"
+          class="test-diag"
+          data-testid="ai-test-http"
+        >
+          <template v-if="res.http_status != null">HTTP {{ res.http_status }}</template>
+          <template v-if="res.error_type"> · {{ res.error_type }}</template>
+          <template v-if="res.error_code"> / {{ res.error_code }}</template>
+        </span>
+        <span
+          v-if="res.timeout_stage"
+          class="test-diag test-timeout"
+          data-testid="ai-test-timeout"
+        >
+          timed out after {{ res.timeout_budget_s ?? "?" }}s at stage {{ res.timeout_stage }}
+        </span>
+        <span v-if="res.failure_kind" class="test-diag">kind={{ res.failure_kind }}</span>
+        <span v-if="res.error_message" class="test-diag">{{ res.error_message }}</span>
+        <span v-else-if="res.error" class="test-diag">{{ res.error }}</span>
+        <span v-if="res.hint" class="test-hint">{{ res.hint }}</span>
       </div>
     </div>
 
@@ -1091,6 +1128,24 @@ onUnmounted(() => {
 
 .test-status {
   font-weight: 600;
+}
+
+.test-diag {
+  opacity: 0.9;
+  font-size: 0.68rem;
+  line-height: 1.35;
+}
+
+.test-timeout {
+  color: #fdba74;
+  font-weight: 600;
+}
+
+.test-hint {
+  opacity: 0.75;
+  font-size: 0.66rem;
+  line-height: 1.35;
+  width: 100%;
 }
 
 .provider-test-banner {
