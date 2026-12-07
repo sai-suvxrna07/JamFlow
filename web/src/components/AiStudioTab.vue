@@ -22,6 +22,12 @@ import {
   getAiStatus,
   testAiProviders,
 } from "../lib/api";
+import {
+  countGenerationEvents,
+  createGenerationResultRef,
+  decodeBase64AudioDeferred,
+  storeGenerationResult,
+} from "../lib/aiGenerationPerf";
 import { useAuthStore } from "../stores/auth";
 import { useDawStore } from "../stores/daw";
 import { useTimelineStore } from "../stores/timeline";
@@ -63,10 +69,13 @@ const beatIncludeMelody = ref(true);
 const beatScaleLock = ref(true);
 const beatPlaceOnPlaylist = ref(true);
 const beatLoading = ref(false);
+const beatApplying = ref(false);
+const beatApplyProgress = ref<{ done: number; total: number } | null>(null);
 const beatError = ref<string | null>(null);
-const beatResult = ref<BeatGenerateResponse | null>(null);
+const beatResult = createGenerationResultRef<BeatGenerateResponse>();
 const beatAudioUrl = ref<string | null>(null);
 const beatAppliedNotice = ref<string | null>(null);
+let beatAudioDecodeCancel: { cancel: () => void } | null = null;
 
 // Context Fill state
 const fillMode = ref<AiFillMode>("vertical");
@@ -78,8 +87,9 @@ const fillRoles = ref<AiRole[]>(["drums", "bass"]);
 const fillScaleLock = ref(true);
 const fillPlaceOnPlaylist = ref(true);
 const fillLoading = ref(false);
+const fillApplying = ref(false);
 const fillError = ref<string | null>(null);
-const fillResult = ref<FillGenerateResponse | null>(null);
+const fillResult = createGenerationResultRef<FillGenerateResponse>();
 const fillAppliedNotice = ref<string | null>(null);
 
 const latestQuota = ref<QuotaInfo | null>(null);
@@ -131,6 +141,8 @@ function formatTestModel(res: AiProviderTestItem): string {
 }
 
 function revokeBeatAudioUrl(): void {
+  beatAudioDecodeCancel?.cancel();
+  beatAudioDecodeCancel = null;
   if (
     beatAudioUrl.value &&
     typeof URL !== "undefined" &&
@@ -141,18 +153,12 @@ function revokeBeatAudioUrl(): void {
   beatAudioUrl.value = null;
 }
 
-function buildBeatAudioUrl(audioBase64: string, mimeType: string): string | null {
-  try {
-    const raw = atob(audioBase64);
-    const bytes = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i += 1) {
-      bytes[i] = raw.charCodeAt(i);
-    }
-    const blob = new Blob([bytes], { type: mimeType || "audio/mpeg" });
-    return URL.createObjectURL(blob);
-  } catch {
-    return null;
-  }
+function queueBeatAudioDecode(audioBase64: string, mimeType: string): void {
+  revokeBeatAudioUrl();
+  beatAudioDecodeCancel = decodeBase64AudioDeferred(audioBase64, mimeType, (url) => {
+    beatAudioDecodeCancel = null;
+    beatAudioUrl.value = url;
+  });
 }
 
 function audioFileExtension(mimeType: string): string {
@@ -252,13 +258,13 @@ async function onGenerateBeat(): Promise<void> {
       include_melody: beatIncludeMelody.value,
       scale_lock: beatScaleLock.value,
     });
-    beatResult.value = res;
-    revokeBeatAudioUrl();
+    // shallowRef + markRaw: a 48-bar response has thousands of nested notes/steps;
+    // deep reactivity previously froze the tab the moment generation finished.
+    storeGenerationResult(beatResult, res);
     if (res.generated_audio?.audio_base64) {
-      beatAudioUrl.value = buildBeatAudioUrl(
-        res.generated_audio.audio_base64,
-        res.generated_audio.mime_type,
-      );
+      queueBeatAudioDecode(res.generated_audio.audio_base64, res.generated_audio.mime_type);
+    } else {
+      revokeBeatAudioUrl();
     }
     latestQuota.value = res.quota;
     void refreshAiStatus();
@@ -286,30 +292,46 @@ async function onPreviewBeat(): Promise<void> {
   });
 }
 
-function onApplyBeat(): void {
-  if (!beatResult.value) return;
+async function onApplyBeat(): Promise<void> {
+  if (!beatResult.value || beatApplying.value) return;
+  beatApplying.value = true;
+  beatAppliedNotice.value = null;
+  beatApplyProgress.value = {
+    done: 0,
+    total: Math.max(1, beatResult.value.arrangement_sections?.length ?? 1),
+  };
   const sections = beatResult.value.arrangement_sections ?? [];
-  const applied = daw.applyGeneratedPartsToDaw({
-    patternName: beatResult.value.pattern_name,
-    stepCount: beatResult.value.step_count,
-    lengthBeats: beatResult.value.length_beats,
-    swing: beatResult.value.swing,
-    parts: beatResult.value.parts,
-    arrangementSections: sections,
-    suggestedBpm: beatResult.value.suggested_bpm,
-    suggestedKey: beatResult.value.suggested_key,
-    applyTempoKey: beatAutoStyleTempoKey.value,
-    targetMode: "new_pattern",
-    placeOnPlaylist: beatPlaceOnPlaylist.value,
-    barStart: 0,
-    reuseExistingChannels: false,
-  });
-  if (applied) {
-    const arrangementLabel =
-      applied.patternIds.length > 1
-        ? ` across ${applied.patternIds.length} song sections (${beatResult.value.total_bars ?? beatSongBars.value} bars on Playlist)`
-        : ` to "${beatResult.value.pattern_name}"`;
-    beatAppliedNotice.value = `Applied ${applied.channelIds.length} editable channels${arrangementLabel}. Press Ctrl/Cmd+Z to undo.`;
+  const stats = countGenerationEvents(beatResult.value.parts, sections);
+  try {
+    const applied = await daw.applyGeneratedPartsToDaw({
+      patternName: beatResult.value.pattern_name,
+      stepCount: beatResult.value.step_count,
+      lengthBeats: beatResult.value.length_beats,
+      swing: beatResult.value.swing,
+      parts: beatResult.value.parts,
+      arrangementSections: sections,
+      suggestedBpm: beatResult.value.suggested_bpm,
+      suggestedKey: beatResult.value.suggested_key,
+      applyTempoKey: beatAutoStyleTempoKey.value,
+      targetMode: "new_pattern",
+      placeOnPlaylist: beatPlaceOnPlaylist.value,
+      barStart: 0,
+      reuseExistingChannels: false,
+      chunked: true,
+      onProgress: (done, total) => {
+        beatApplyProgress.value = { done, total };
+      },
+    });
+    if (applied) {
+      const arrangementLabel =
+        applied.patternIds.length > 1
+          ? ` across ${applied.patternIds.length} song sections (${beatResult.value.total_bars ?? beatSongBars.value} bars on Playlist)`
+          : ` to "${beatResult.value.pattern_name}"`;
+      beatAppliedNotice.value = `Applied ${applied.channelIds.length} editable channels${arrangementLabel} (${stats.notes} notes). Press Ctrl/Cmd+Z to undo.`;
+    }
+  } finally {
+    beatApplying.value = false;
+    beatApplyProgress.value = null;
   }
 }
 
@@ -354,7 +376,7 @@ async function onGenerateFill(): Promise<void> {
       patterns: snapshot.patterns,
       playlist_lanes: snapshot.playlist_lanes,
     });
-    fillResult.value = res;
+    storeGenerationResult(fillResult, res);
     latestQuota.value = res.quota;
     void refreshAiStatus();
   } catch (err) {
@@ -380,21 +402,27 @@ async function onPreviewFillInContext(): Promise<void> {
   });
 }
 
-function onAcceptFill(): void {
-  if (!fillResult.value) return;
-  const applied = daw.applyGeneratedPartsToDaw({
-    patternName: fillResult.value.pattern_name,
-    stepCount: fillResult.value.step_count,
-    lengthBeats: fillResult.value.length_beats,
-    swing: fillResult.value.swing,
-    parts: fillResult.value.parts,
-    targetMode: fillResult.value.fill_mode === "vertical" ? "active_pattern" : "new_pattern",
-    placeOnPlaylist: fillPlaceOnPlaylist.value,
-    barStart: fillResult.value.bar_start,
-    reuseExistingChannels: false,
-  });
-  if (applied) {
-    fillAppliedNotice.value = `Accepted ${applied.channelIds.length} editable channels (bars ${fillResult.value.bar_start + 1}–${fillResult.value.bar_end}).`;
+async function onAcceptFill(): Promise<void> {
+  if (!fillResult.value || fillApplying.value) return;
+  fillApplying.value = true;
+  try {
+    const applied = await daw.applyGeneratedPartsToDaw({
+      patternName: fillResult.value.pattern_name,
+      stepCount: fillResult.value.step_count,
+      lengthBeats: fillResult.value.length_beats,
+      swing: fillResult.value.swing,
+      parts: fillResult.value.parts,
+      targetMode: fillResult.value.fill_mode === "vertical" ? "active_pattern" : "new_pattern",
+      placeOnPlaylist: fillPlaceOnPlaylist.value,
+      barStart: fillResult.value.bar_start,
+      reuseExistingChannels: false,
+      chunked: false,
+    });
+    if (applied) {
+      fillAppliedNotice.value = `Accepted ${applied.channelIds.length} editable channels (bars ${fillResult.value.bar_start + 1}–${fillResult.value.bar_end}).`;
+    }
+  } finally {
+    fillApplying.value = false;
   }
 }
 
@@ -670,16 +698,44 @@ onUnmounted(() => {
               type="button"
               class="accent-btn"
               data-testid="beat-apply-btn"
+              :disabled="beatApplying"
               @click="onApplyBeat"
             >
-              Apply to DAW
+              {{
+                beatApplying
+                  ? beatApplyProgress
+                    ? `Applying ${beatApplyProgress.done}/${beatApplyProgress.total}…`
+                    : "Applying…"
+                  : "Apply to DAW"
+              }}
             </button>
-            <button type="button" class="ghost-btn" @click="onGenerateBeat">Regenerate</button>
-            <button type="button" class="ghost-btn danger-text" @click="onDiscardBeat">
+            <button
+              type="button"
+              class="ghost-btn"
+              :disabled="beatApplying"
+              @click="onGenerateBeat"
+            >
+              Regenerate
+            </button>
+            <button
+              type="button"
+              class="ghost-btn danger-text"
+              :disabled="beatApplying"
+              @click="onDiscardBeat"
+            >
               Discard
             </button>
           </div>
         </div>
+        <p
+          v-if="beatApplying"
+          class="apply-progress"
+          data-testid="beat-apply-progress"
+          role="status"
+          aria-live="polite"
+        >
+          Placing song sections into the DAW — UI stays interactive while this finishes.
+        </p>
         <div
           v-if="beatResult.generated_audio && beatAudioUrl"
           class="generated-audio-card"
@@ -926,12 +982,25 @@ onUnmounted(() => {
               type="button"
               class="accent-btn"
               data-testid="fill-accept-btn"
+              :disabled="fillApplying"
               @click="onAcceptFill"
             >
-              Accept &amp; Apply
+              {{ fillApplying ? "Applying…" : "Accept & Apply" }}
             </button>
-            <button type="button" class="ghost-btn" @click="onGenerateFill">Regenerate</button>
-            <button type="button" class="ghost-btn danger-text" @click="onDiscardFill">
+            <button
+              type="button"
+              class="ghost-btn"
+              :disabled="fillApplying"
+              @click="onGenerateFill"
+            >
+              Regenerate
+            </button>
+            <button
+              type="button"
+              class="ghost-btn danger-text"
+              :disabled="fillApplying"
+              @click="onDiscardFill"
+            >
               Discard
             </button>
           </div>
@@ -1410,6 +1479,16 @@ onUnmounted(() => {
   background: rgba(34, 197, 94, 0.12);
   color: #bbf7d0;
   font-size: 0.78rem;
+}
+
+.apply-progress {
+  margin: 0.45rem 0 0;
+  padding: 0.4rem 0.55rem;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  background: rgba(56, 189, 248, 0.1);
+  color: #bae6fd;
+  font-size: 0.76rem;
 }
 
 .arrangement-strip {

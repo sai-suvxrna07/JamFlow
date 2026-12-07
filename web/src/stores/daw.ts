@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { computed, ref } from "vue";
+import { computed, markRaw, ref } from "vue";
 
 import {
   type AiArrangementSection,
@@ -23,6 +23,7 @@ import {
   type PlaylistLane,
   saveDawProject,
 } from "../lib/api";
+import { markPatternEventsRaw, yieldToMain } from "../lib/aiGenerationPerf";
 import { sortAndClampPoints } from "../lib/audio/automationScheduler";
 import { dawAudioEngine } from "../lib/audio/dawEngine";
 import {
@@ -176,7 +177,23 @@ function createUuid(): string {
 }
 
 function deepClone<T>(value: T): T {
+  if (typeof structuredClone === "function") {
+    try {
+      return structuredClone(value);
+    } catch {
+      // Fall through for values structuredClone rejects.
+    }
+  }
   return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function normalizeMidiNotes(notes: MidiNote[] | undefined | null): MidiNote[] {
+  return (notes ?? []).map((n) => ({
+    pitch: Math.max(24, Math.min(108, Math.round(n.pitch))),
+    start: Math.max(0, Number(n.start)),
+    duration: Math.max(0.0625, Number(n.duration)),
+    velocity: Math.max(0.05, Math.min(1, Number(n.velocity))),
+  }));
 }
 
 export interface DawHistorySnapshot {
@@ -334,15 +351,19 @@ export const useDawStore = defineStore("daw", () => {
   const canRedoDaw = computed(() => futureSnapshots.value.length > 0);
 
   function captureSnapshot(): DawHistorySnapshot {
-    return deepClone({
-      channels: channels.value,
-      patterns: patterns.value,
-      playlistLanes: playlistLanes.value,
-      mixerInserts: mixerInserts.value,
-      automationClips: automationClips.value,
-      activePatternId: activePatternId.value,
-      selectedChannelId: selectedChannelId.value,
-    });
+    // markRaw: history stacks must not deep-proxy entire song graphs (undo of a
+    // 48-bar AI apply otherwise freezes the main thread on every checkpoint).
+    return markRaw(
+      deepClone({
+        channels: channels.value,
+        patterns: patterns.value,
+        playlistLanes: playlistLanes.value,
+        mixerInserts: mixerInserts.value,
+        automationClips: automationClips.value,
+        activePatternId: activePatternId.value,
+        selectedChannelId: selectedChannelId.value,
+      }),
+    );
   }
 
   function recordUndoCheckpoint(): void {
@@ -353,12 +374,20 @@ export const useDawStore = defineStore("daw", () => {
     futureSnapshots.value = [];
   }
 
-  function markDirtyAndSync(): void {
-    dirty.value = true;
+  let audioSyncRaf: number | null = null;
+  let pendingLiveReschedule = false;
+
+  function flushAudioEngineSync(options?: { rescheduleLive?: boolean }): void {
+    if (typeof window !== "undefined" && audioSyncRaf !== null) {
+      window.cancelAnimationFrame(audioSyncRaf);
+      audioSyncRaf = null;
+    }
     const timeline = useTimelineStore();
-    timeline.dirty = true;
     dawAudioEngine.syncMixerInserts(mixerInserts.value);
     dawAudioEngine.syncChannels(channels.value);
+    const shouldReschedule = options?.rescheduleLive ?? pendingLiveReschedule;
+    pendingLiveReschedule = false;
+    if (!shouldReschedule) return;
     if (isPlayingPattern.value && activePattern.value && timeline.project) {
       dawAudioEngine.updateLivePattern(
         activePattern.value,
@@ -383,18 +412,48 @@ export const useDawStore = defineStore("daw", () => {
     }
   }
 
+  function markDirtyAndSync(options?: { deferAudioSync?: boolean }): void {
+    dirty.value = true;
+    const timeline = useTimelineStore();
+    timeline.dirty = true;
+    const playing = isPlayingPattern.value || isPlayingSong.value;
+    if (options?.deferAudioSync && typeof window !== "undefined") {
+      pendingLiveReschedule = pendingLiveReschedule || playing;
+      if (audioSyncRaf === null) {
+        audioSyncRaf = window.requestAnimationFrame(() => {
+          audioSyncRaf = null;
+          flushAudioEngineSync({ rescheduleLive: true });
+        });
+      }
+      return;
+    }
+    flushAudioEngineSync({ rescheduleLive: playing });
+  }
+
+  function hardenPatternEventArrays(pats: Pattern[]): Pattern[] {
+    for (const pat of pats) {
+      for (const key of Object.keys(pat.channel_data)) {
+        const data = pat.channel_data[key];
+        if (!data) continue;
+        if (data.notes) data.notes = markRaw(data.notes);
+        if (data.steps) data.steps = markRaw(data.steps);
+      }
+    }
+    return pats;
+  }
+
   function undoDaw(): boolean {
     const prev = pastSnapshots.value.pop();
     if (!prev) return false;
     futureSnapshots.value.push(captureSnapshot());
     channels.value = prev.channels;
-    patterns.value = prev.patterns;
+    patterns.value = hardenPatternEventArrays(prev.patterns);
     playlistLanes.value = prev.playlistLanes;
     mixerInserts.value = prev.mixerInserts;
     automationClips.value = prev.automationClips;
     activePatternId.value = prev.activePatternId;
     selectedChannelId.value = prev.selectedChannelId;
-    markDirtyAndSync();
+    markDirtyAndSync({ deferAudioSync: true });
     return true;
   }
 
@@ -403,13 +462,13 @@ export const useDawStore = defineStore("daw", () => {
     if (!next) return false;
     pastSnapshots.value.push(captureSnapshot());
     channels.value = next.channels;
-    patterns.value = next.patterns;
+    patterns.value = hardenPatternEventArrays(next.patterns);
     playlistLanes.value = next.playlistLanes;
     mixerInserts.value = next.mixerInserts;
     automationClips.value = next.automationClips;
     activePatternId.value = next.activePatternId;
     selectedChannelId.value = next.selectedChannelId;
-    markDirtyAndSync();
+    markDirtyAndSync({ deferAudioSync: true });
     return true;
   }
 
@@ -1162,12 +1221,14 @@ export const useDawStore = defineStore("daw", () => {
     if (!pat) return;
     if (recordHistory) recordUndoCheckpoint();
     const data = ensureChannelStepsInPattern(pat, channelId);
-    data.notes = notes.map((n) => ({
-      pitch: Math.max(0, Math.min(127, Math.round(n.pitch))),
-      start: Math.max(0, Number(n.start.toFixed(4))),
-      duration: Math.max(0.0625, Number(n.duration.toFixed(4))),
-      velocity: Math.max(0.05, Math.min(1, Number(n.velocity.toFixed(3)))),
-    }));
+    data.notes = markRaw(
+      notes.map((n) => ({
+        pitch: Math.max(0, Math.min(127, Math.round(n.pitch))),
+        start: Math.max(0, Number(n.start.toFixed(4))),
+        duration: Math.max(0.0625, Number(n.duration.toFixed(4))),
+        velocity: Math.max(0.05, Math.min(1, Number(n.velocity.toFixed(3)))),
+      })),
+    );
     // Expand pattern length automatically if notes extend past current length_beats
     const maxNoteEnd = data.notes.reduce((acc, n) => Math.max(acc, n.start + n.duration), 0);
     if (maxNoteEnd > pat.length_beats) {
@@ -1930,7 +1991,7 @@ export const useDawStore = defineStore("daw", () => {
     dawAudioEngine.syncChannels(channels.value);
   }
 
-  function applyGeneratedPartsToDaw(options: {
+  async function applyGeneratedPartsToDaw(options: {
     patternName: string;
     stepCount: 16 | 32 | 64;
     lengthBeats: number;
@@ -1944,7 +2005,10 @@ export const useDawStore = defineStore("daw", () => {
     placeOnPlaylist?: boolean;
     barStart?: number;
     reuseExistingChannels?: boolean;
-  }): { patternId: string; patternIds: string[]; channelIds: string[] } | null {
+    /** Yield to the browser between sections so Apply of a full song stays interactive. */
+    chunked?: boolean;
+    onProgress?: (done: number, total: number) => void;
+  }): Promise<{ patternId: string; patternIds: string[]; channelIds: string[] } | null> {
     if (!projectId.value || options.parts.length === 0) return null;
     stopAiPreview();
     recordUndoCheckpoint();
@@ -2070,31 +2134,26 @@ export const useDawStore = defineStore("daw", () => {
         }
       }
 
-      for (const sec of sections) {
+      const shouldChunk = options.chunked !== false && sections.length > 2;
+      for (let secIdx = 0; secIdx < sections.length; secIdx += 1) {
+        const sec = sections[secIdx]!;
         const secStepCount: 16 | 32 | 64 =
           sec.step_count === 64 ? 64 : sec.step_count === 32 ? 32 : 16;
         const secLengthBeats = Math.max(1, sec.length_beats || stepCountToBeats(secStepCount));
         const patOrder = patterns.value.length;
         const baseChannelData: Record<string, PatternChannelData> = {};
         for (const ch of channels.value) {
-          baseChannelData[ch.id] = {
-            steps: createEmptySteps(secStepCount),
-            notes: [],
-          };
+          const empty = markPatternEventsRaw([], createEmptySteps(secStepCount));
+          baseChannelData[ch.id] = empty;
         }
 
         for (const pd of sec.parts_data) {
           const chId = touchedChannelIds[pd.part_index];
           if (!chId) continue;
-          baseChannelData[chId] = {
-            steps: resizeSteps(pd.steps ?? [], secStepCount),
-            notes: (pd.notes ?? []).map((n) => ({
-              pitch: Math.max(24, Math.min(108, Math.round(n.pitch))),
-              start: Math.max(0, Number(n.start)),
-              duration: Math.max(0.0625, Number(n.duration)),
-              velocity: Math.max(0.05, Math.min(1, Number(n.velocity))),
-            })),
-          };
+          baseChannelData[chId] = markPatternEventsRaw(
+            normalizeMidiNotes(pd.notes),
+            resizeSteps(pd.steps ?? [], secStepCount),
+          );
         }
 
         const secColor =
@@ -2139,14 +2198,18 @@ export const useDawStore = defineStore("daw", () => {
           targetLane.items.push(clip);
           selectedPlaylistItemId.value = clip.id;
         }
+
+        options.onProgress?.(secIdx + 1, sections.length);
+        if (shouldChunk && secIdx < sections.length - 1) {
+          await yieldToMain();
+        }
       }
 
       const finalActiveId = primaryPatternId || createdPatternIds[0];
       activePatternId.value = finalActiveId;
       selectedChannelId.value = focusChannelId ?? touchedChannelIds[0] ?? selectedChannelId.value;
-      dawAudioEngine.syncMixerInserts(mixerInserts.value);
-      dawAudioEngine.syncChannels(channels.value);
-      markDirtyAndSync();
+      // Single deferred audio sync — previously syncChannels ran twice and blocked Apply.
+      markDirtyAndSync({ deferAudioSync: true });
       return {
         patternId: finalActiveId,
         patternIds: createdPatternIds,
@@ -2194,13 +2257,12 @@ export const useDawStore = defineStore("daw", () => {
       const chId = touchedChannelIds[i];
       if (!chId) continue;
       const data = ensureChannelStepsInPattern(targetPattern, chId);
-      data.steps = resizeSteps(part.steps ?? [], targetPattern.step_count);
-      data.notes = (part.notes ?? []).map((n) => ({
-        pitch: Math.max(24, Math.min(108, Math.round(n.pitch))),
-        start: Math.max(0, Number(n.start)),
-        duration: Math.max(0.0625, Number(n.duration)),
-        velocity: Math.max(0.05, Math.min(1, Number(n.velocity))),
-      }));
+      const events = markPatternEventsRaw(
+        normalizeMidiNotes(part.notes),
+        resizeSteps(part.steps ?? [], targetPattern.step_count),
+      );
+      data.steps = events.steps;
+      data.notes = events.notes;
     }
 
     activePatternId.value = targetPattern.id;
@@ -2251,9 +2313,8 @@ export const useDawStore = defineStore("daw", () => {
       selectedPlaylistItemId.value = newItem.id;
     }
 
-    dawAudioEngine.syncMixerInserts(mixerInserts.value);
-    dawAudioEngine.syncChannels(channels.value);
-    markDirtyAndSync();
+    options.onProgress?.(1, 1);
+    markDirtyAndSync({ deferAudioSync: true });
     return {
       patternId: targetPattern.id,
       patternIds: createdPatternIds,

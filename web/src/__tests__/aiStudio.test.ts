@@ -34,7 +34,7 @@ describe("AI Studio DAW integration", () => {
     setActivePinia(createPinia());
   });
 
-  it("applies Beat Maker / Context Fill parts into editable channels, mixer inserts, pattern & playlist with undo/redo", () => {
+  it("applies Beat Maker / Context Fill parts into editable channels, mixer inserts, pattern & playlist with undo/redo", async () => {
     const daw = useDawStore();
     daw.projectId = "proj-ai-test";
     daw.channels = [];
@@ -71,7 +71,7 @@ describe("AI Studio DAW integration", () => {
       },
     ];
 
-    const applied = daw.applyGeneratedPartsToDaw({
+    const applied = await daw.applyGeneratedPartsToDaw({
       patternName: "Trap Beat",
       stepCount: 16,
       lengthBeats: 4,
@@ -80,6 +80,7 @@ describe("AI Studio DAW integration", () => {
       targetMode: "new_pattern",
       placeOnPlaylist: true,
       barStart: 0,
+      chunked: false,
     });
 
     expect(applied).not.toBeNull();
@@ -125,7 +126,7 @@ describe("AI Studio DAW integration", () => {
     expect(snap.patterns).toHaveLength(1);
   });
 
-  it("applies full-song multi-section arrangement with mixer FX, sends, BPM/key, and single-step undo", () => {
+  it("applies full-song multi-section arrangement with mixer FX, sends, BPM/key, and single-step undo", async () => {
     const daw = useDawStore();
     const timeline = useTimelineStore();
     daw.projectId = "proj-song-test";
@@ -377,7 +378,7 @@ describe("AI Studio DAW integration", () => {
       },
     ];
 
-    const applied = daw.applyGeneratedPartsToDaw({
+    const applied = await daw.applyGeneratedPartsToDaw({
       patternName: "AI OVO Late-Night (F minor)",
       stepCount: 64,
       lengthBeats: 16,
@@ -388,6 +389,7 @@ describe("AI Studio DAW integration", () => {
       suggestedKey: "F minor",
       applyTempoKey: true,
       placeOnPlaylist: true,
+      chunked: false,
     });
 
     expect(applied).not.toBeNull();

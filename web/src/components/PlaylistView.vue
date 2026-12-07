@@ -62,10 +62,28 @@ interface MiniNoteRect {
   wPct: number;
 }
 
+const miniNotesCache = new Map<string, { sig: string; rects: MiniNoteRect[] }>();
+
+function patternMiniSignature(pat: Pattern, channelCount: number): string {
+  let noteCount = 0;
+  let stepActive = 0;
+  for (const data of Object.values(pat.channel_data)) {
+    noteCount += data?.notes?.length ?? 0;
+    for (const step of data?.steps ?? []) {
+      if (step?.active) stepActive += 1;
+    }
+  }
+  return `${pat.id}:${pat.length_beats}:${pat.step_count}:${channelCount}:${noteCount}:${stepActive}`;
+}
+
 function getPatternMiniNotes(item: PlaylistItem): MiniNoteRect[] {
   if (item.kind !== "pattern" || !item.pattern_id) return [];
   const pat = patternById.value.get(item.pattern_id);
   if (!pat) return [];
+  const sig = `${item.id}:${item.length_beats}:${item.offset_beats || 0}:${patternMiniSignature(pat, daw.channels.length)}`;
+  const cached = miniNotesCache.get(item.id);
+  if (cached && cached.sig === sig) return cached.rects;
+
   const patLen = Math.max(1, pat.length_beats || stepCountToBeats(pat.step_count));
   const rects: MiniNoteRect[] = [];
 
@@ -92,7 +110,10 @@ function getPatternMiniNotes(item: PlaylistItem): MiniNoteRect[] {
     }
   }
 
-  if (rawNotes.length === 0) return [];
+  if (rawNotes.length === 0) {
+    miniNotesCache.set(item.id, { sig, rects });
+    return rects;
+  }
   const pitchSpan = Math.max(12, maxPitch - minPitch + 2);
   const cycles = Math.max(1, Math.ceil((item.length_beats + (item.offset_beats || 0)) / patLen));
 
@@ -110,6 +131,7 @@ function getPatternMiniNotes(item: PlaylistItem): MiniNoteRect[] {
       if (rects.length >= 96) break;
     }
   }
+  miniNotesCache.set(item.id, { sig, rects });
   return rects;
 }
 
