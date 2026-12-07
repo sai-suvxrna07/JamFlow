@@ -84,7 +84,7 @@ def test_default_ai_settings_updated() -> None:
     assert cfg.openai_beat_timeout_s == 35.0
     assert cfg.openai_llm_timeout_s == 25.0
     assert cfg.llm_chain_budget_s == 50.0
-    assert cfg.llm_max_output_tokens_beat == 2048
+    assert cfg.llm_max_output_tokens_beat == 6144
 
 
 def test_unhandled_500_preserves_cors_headers_for_allowed_origin() -> None:

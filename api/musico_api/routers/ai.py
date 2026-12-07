@@ -159,6 +159,7 @@ def _to_usage_read(usage: TokenUsage | None) -> TokenUsageRead | None:
         prompt_tokens=usage.prompt_tokens,
         completion_tokens=usage.completion_tokens,
         total_tokens=usage.total_tokens,
+        reasoning_tokens=usage.reasoning_tokens,
     )
 
 
@@ -169,6 +170,7 @@ def _usage_to_dict(usage: TokenUsage | None) -> dict[str, int] | None:
         "prompt_tokens": usage.prompt_tokens,
         "completion_tokens": usage.completion_tokens,
         "total_tokens": usage.total_tokens,
+        "reasoning_tokens": usage.reasoning_tokens,
     }
 
 

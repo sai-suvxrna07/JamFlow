@@ -131,7 +131,7 @@ def test_auto_chain_uses_openai_beat_model_then_gemini() -> None:
     ]
 
 
-def test_openai_beat_payload_uses_strict_schema_and_low_reasoning(
+def test_openai_beat_payload_uses_strict_schema_and_minimal_reasoning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = _make_client(
@@ -178,9 +178,9 @@ def test_openai_beat_payload_uses_strict_schema_and_low_reasoning(
     assert len(captured) == 1
     body = captured[0]
     assert body["model"] == "gpt-6.2-sol"
-    assert body["max_completion_tokens"] == 2048
+    assert body["max_completion_tokens"] == 6144
     assert "max_tokens" not in body
-    assert body["reasoning_effort"] == "low"
+    assert body["reasoning_effort"] == "minimal"
     assert body["response_format"]["type"] == "json_schema"
     assert body["response_format"]["json_schema"]["strict"] is True
     assert body["response_format"]["json_schema"]["name"] == "beat_fill"

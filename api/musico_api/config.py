@@ -39,7 +39,7 @@ class Settings(BaseSettings):
     openai_model: str = "gpt-6-luna"
     # Stronger structured-JSON beat/fill model. Verified ID:
     # https://developers.openai.com/api/docs/models/gpt-6.2-sol
-    # (rejects reasoning_effort=none; payload builder uses "low".)
+    # (rejects reasoning_effort=none; beat/fill payload uses "minimal".)
     # On Render free tier this can exceed short read timeouts; we retry once, then
     # fall back to OPENAI_MODEL / OPENAI_FALLBACK_MODEL before Gemini.
     openai_beat_model: str = "gpt-6.2-sol"
@@ -56,8 +56,9 @@ class Settings(BaseSettings):
     # Wall-clock budget for OpenAI→Gemini before skipping to rule-based (Render-safe).
     llm_chain_budget_s: float = 50.0
     llm_temperature: float = 0.7
-    # Keep beat JSON under a leaner cap so Sol finishes before read timeout.
-    llm_max_output_tokens_beat: int = 2048
+    # Full-song multi-part JSON needs headroom beyond reasoning tokens on Sol.
+    # PR #35's 2048 cap often left finish_reason=length with empty content.
+    llm_max_output_tokens_beat: int = 6144
     llm_max_output_tokens_melody: int = 1024
 
     # Stereo music / loops & song-structure audio generation (Lyria 3.5 / ElevenLabs)

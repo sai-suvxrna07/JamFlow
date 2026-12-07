@@ -44,7 +44,7 @@ services:
       - key: LLM_CHAIN_BUDGET_S
         value: "50"
       - key: LLM_MAX_OUTPUT_TOKENS_BEAT
-        value: "2048"
+        value: "6144"
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
       - key: MUSIC_PROVIDER
