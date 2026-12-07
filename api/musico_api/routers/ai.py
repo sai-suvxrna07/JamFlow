@@ -42,6 +42,7 @@ from musico_api.providers.music_audio import (
     MusicAudioResult,
     MusicSectionCue,
     select_music_audio_providers,
+    suno_configured,
 )
 from musico_api.providers.provider_status import (
     ProviderHealthStore,
@@ -370,7 +371,10 @@ def _run_music_audio_with_failover(
     override_provider: MusicAudioProvider | None,
     health: ProviderHealthStore,
 ) -> tuple[MusicAudioResult | None, list[str], list[str]]:
-    """Try configured Lyria / ElevenLabs audio providers in order; return failures for fallback."""
+    """Try configured Suno / Lyria / ElevenLabs audio providers in order.
+
+    Returns failures for fallback.
+    """
     chain: list[MusicAudioProvider] = (
         [override_provider] if override_provider is not None else select_music_audio_providers(cfg)
     )
@@ -561,11 +565,13 @@ def read_ai_status(
     gemini_obs = health.get("gemini")
     lyria_obs = health.get("lyria")
     elevenlabs_obs = health.get("elevenlabs")
+    suno_obs = health.get("suno")
     openai_configured = bool(cfg.openai_api_key)
     gemini_configured = bool(cfg.gemini_api_key)
     lyria_configured = bool(cfg.lyria_api_key)
     elevenlabs_configured = bool(cfg.elevenlabs_api_key)
     beat_obs = health.get_beat()
+    suno_is_configured = suno_configured(cfg)
 
     return AiStatusResponse(
         llm_provider=cfg.llm_provider.strip().lower(),
@@ -574,6 +580,7 @@ def read_ai_status(
         gemini_configured=gemini_configured,
         lyria_configured=lyria_configured,
         elevenlabs_configured=elevenlabs_configured,
+        suno_configured=suno_is_configured,
         providers=[
             AiProviderStatusItem(
                 provider="openai",
@@ -601,6 +608,15 @@ def read_ai_status(
                 last_latency_ms=gemini_obs.last_latency_ms,
                 last_error=gemini_obs.last_error,
                 last_checked_at=gemini_obs.last_checked_at,
+            ),
+            AiProviderStatusItem(
+                provider="suno",
+                configured=suno_is_configured,
+                model=cfg.suno_model,
+                last_ok=suno_obs.last_ok,
+                last_latency_ms=suno_obs.last_latency_ms,
+                last_error=suno_obs.last_error,
+                last_checked_at=suno_obs.last_checked_at,
             ),
             AiProviderStatusItem(
                 provider="lyria",
@@ -642,7 +658,7 @@ def test_ai_providers(
     health = _get_health_store(request)
     run_all = effective_payload.provider == "all"
     targets: list[ProviderKey | str] = (
-        ["openai", "openai_beat", "gemini", "lyria", "elevenlabs"]
+        ["openai", "openai_beat", "gemini", "suno", "lyria", "elevenlabs"]
         if run_all
         else [effective_payload.provider]
     )
@@ -1086,8 +1102,8 @@ def generate_beat(
         song_bars=payload.song_bars,
     )
 
-    # Route loops, instrumentals & song structure to Gemini Lyria 3.5 / ElevenLabs
-    # ONLY when a music-generation API key is configured (or overridden in tests).
+    # Route loops, instrumentals & song structure to Suno / Lyria / ElevenLabs
+    # ONLY when a music-generation URL/key is configured (or overridden in tests).
     music_failure_reasons: list[str] = []
     music_failed_providers: list[str] = []
     if payload.generate_audio:

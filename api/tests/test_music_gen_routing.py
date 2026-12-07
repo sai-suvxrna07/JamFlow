@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import socket
 import uuid
 from datetime import date
 from typing import Any
@@ -21,9 +22,12 @@ from musico_api.providers.music_audio import (
     LyriaMusicProvider,
     MusicAudioRequest,
     MusicSectionCue,
+    SunoMusicProvider,
     build_elevenlabs_payload,
     build_lyria_music_prompt,
+    build_suno_generate_payload,
     select_music_audio_providers,
+    validate_suno_audio_url,
 )
 from musico_api.providers.provider_status import (
     build_provider_timeout,
@@ -184,13 +188,29 @@ def _fake_elevenlabs_response(
 
 
 def test_select_music_audio_providers_routing_matrix() -> None:
-    # No keys -> empty list (routes to existing LLM / rule-based fallback)
+    # No keys/URLs -> empty list (routes to existing LLM / rule-based fallback)
     assert select_music_audio_providers(Settings(music_provider="auto")) == []
 
     lyria_fixture = _fake_lyria_key("FakeLyriaKey0123456789012345")
     elevenlabs_fixture = _fake_elevenlabs_key("fakeelevenlabskey0123456789012345")
+    suno_base = "https://suno-api.example.com"
 
-    # Both keys in auto mode -> Lyria primary, ElevenLabs secondary
+    # Auto with all three -> Suno primary, then Lyria, then ElevenLabs
+    all_three = select_music_audio_providers(
+        Settings(
+            music_provider="auto",
+            suno_api_base_url=suno_base,
+            lyria_api_key=lyria_fixture,
+            elevenlabs_api_key=elevenlabs_fixture,
+        )
+    )
+    assert [p.name for p in all_three] == [
+        "suno:chirp-v3-5",
+        "lyria:lyria-3.5",
+        "elevenlabs:music_v2_5",
+    ]
+
+    # Both legacy keys in auto mode (no Suno) -> Lyria primary, ElevenLabs secondary
     both = select_music_audio_providers(
         Settings(
             music_provider="auto",
@@ -209,17 +229,19 @@ def test_select_music_audio_providers_routing_matrix() -> None:
     )
     assert [p.name for p in el_only] == ["elevenlabs:music_v2_5"]
 
-    # Explicit disabled overrides configured keys
+    # Explicit disabled overrides configured keys/URLs
     disabled = select_music_audio_providers(
         Settings(
             music_provider="disabled",
+            suno_api_base_url=suno_base,
             lyria_api_key=lyria_fixture,
             elevenlabs_api_key=elevenlabs_fixture,
         )
     )
     assert disabled == []
 
-    # Explicit provider without key -> empty (falls back cleanly)
+    # Explicit provider without key/URL -> empty (falls back cleanly)
+    assert select_music_audio_providers(Settings(music_provider="suno")) == []
     assert select_music_audio_providers(Settings(music_provider="lyria")) == []
     assert select_music_audio_providers(Settings(music_provider="elevenlabs")) == []
 
@@ -494,6 +516,17 @@ def test_ai_status_and_zero_cost_test_endpoints_never_leak_keys(
             return httpx.Response(200, json={"name": "models/lyria-3.5"}, request=req)
         if "api.elevenlabs.io/v1/user" in str(url):
             return httpx.Response(200, json={"subscription": {"tier": "starter"}}, request=req)
+        if str(url).endswith("/api/get_limit"):
+            return httpx.Response(
+                200,
+                json={
+                    "credits_left": 42,
+                    "period": "day",
+                    "monthly_limit": 50,
+                    "monthly_usage": 8,
+                },
+                request=req,
+            )
         raise AssertionError(f"Unexpected GET {url}")
 
     def fail_post(url: str, **kwargs: Any) -> httpx.Response:
@@ -504,11 +537,14 @@ def test_ai_status_and_zero_cost_test_endpoints_never_leak_keys(
 
     lyria_secret = _fake_lyria_key("StatusSecretLyria0000111122223333")
     el_secret = _fake_elevenlabs_key("status_secret_elevenlabs_444455556666")
+    suno_secret = "suno_shared_secret_status_test_001"
     cfg = Settings(
         llm_provider="auto",
         music_provider="auto",
         openai_api_key=None,
         gemini_api_key=None,
+        suno_api_base_url="https://suno-api.example.com",
+        suno_api_key=suno_secret,
         lyria_api_key=lyria_secret,
         elevenlabs_api_key=el_secret,
     )
@@ -520,19 +556,23 @@ def test_ai_status_and_zero_cost_test_endpoints_never_leak_keys(
     assert status_body["music_provider"] == "auto"
     assert status_body["openai_configured"] is False
     assert status_body["gemini_configured"] is False
+    assert status_body["suno_configured"] is True
     assert status_body["lyria_configured"] is True
     assert status_body["elevenlabs_configured"] is True
     assert lyria_secret not in status_resp.text
     assert el_secret not in status_resp.text
+    assert suno_secret not in status_resp.text
 
     by_provider = {p["provider"]: p for p in status_body["providers"]}
     assert set(by_provider.keys()) == {
         "openai",
         "openai_beat",
         "gemini",
+        "suno",
         "lyria",
         "elevenlabs",
     }
+    assert by_provider["suno"]["model"] == "chirp-v3-5"
     assert by_provider["lyria"]["model"] == "lyria-3.5"
     assert by_provider["elevenlabs"]["model"] == "music_v2_5"
 
@@ -540,16 +580,22 @@ def test_ai_status_and_zero_cost_test_endpoints_never_leak_keys(
     test_resp = client.post("/api/ai/test", json={"provider": "all"})
     assert test_resp.status_code == 200
     assert post_calls == []
-    assert len(get_calls) == 2
+    assert len(get_calls) == 3
     assert lyria_secret not in test_resp.text
     assert el_secret not in test_resp.text
+    assert suno_secret not in test_resp.text
 
     res_by_provider = {r["provider"]: r for r in test_resp.json()["results"]}
     assert res_by_provider["openai"]["configured"] is False
     assert res_by_provider["openai_beat"]["configured"] is False
     assert res_by_provider["gemini"]["configured"] is False
+    assert res_by_provider["suno"]["ok"] is True
+    assert "42 credits left" in (res_by_provider["suno"]["error"] or "")
     assert res_by_provider["lyria"]["ok"] is True
     assert res_by_provider["elevenlabs"]["ok"] is True
+    suno_get = next(c for c in get_calls if c["url"].endswith("/api/get_limit"))
+    assert suno_get["headers"].get("Authorization") == f"Bearer {suno_secret}"
+    assert suno_get["headers"].get("X-API-Key") == suno_secret
 
 
 def test_redaction_rules_cover_lyria_and_elevenlabs_secrets(
@@ -693,8 +739,235 @@ def test_prompt_and_payload_builders_preserve_section_control() -> None:
     assert el_payload["composition_plan"]["chunks"][0]["text"].startswith("[Intro]")
     assert "vocals" in el_payload["composition_plan"]["chunks"][0]["negative_styles"]
 
-    # Ensure constructors enforce configured keys
+    # Ensure constructors enforce configured keys/URLs
+    with pytest.raises(RuntimeError):
+        SunoMusicProvider(Settings(suno_api_base_url=None))
     with pytest.raises(RuntimeError):
         LyriaMusicProvider(Settings(lyria_api_key=None))
     with pytest.raises(RuntimeError):
         ElevenLabsMusicProvider(Settings(elevenlabs_api_key=None))
+
+
+def test_suno_generate_poll_fetch_and_ssrf_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(music_audio_mod.time, "sleep", lambda _s: None)
+
+    def fake_getaddrinfo(host: str, *_args: Any, **_kwargs: Any) -> list[Any]:
+        if host.endswith(".suno.ai") or host == "suno-api.example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        if host in {"127.0.0.1", "localhost"} or host.startswith("10."):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+        raise socket.gaierror("resolve failed")
+
+    monkeypatch.setattr(music_audio_mod.socket, "getaddrinfo", fake_getaddrinfo)
+
+    # SSRF: http / private / non-allowlisted rejected
+    with pytest.raises(ValueError, match="https"):
+        validate_suno_audio_url("http://cdn1.suno.ai/track.mp3")
+    with pytest.raises(ValueError, match="allowlisted|blocked"):
+        validate_suno_audio_url("https://evil.example.com/track.mp3")
+    with pytest.raises(ValueError, match="blocked"):
+        validate_suno_audio_url("https://127.0.0.1/track.mp3")
+    ok_url = validate_suno_audio_url("https://cdn1.suno.ai/track.mp3")
+    assert ok_url.startswith("https://cdn1.suno.ai/")
+
+    poll_state = {"n": 0}
+    captured_posts: list[dict[str, Any]] = []
+    suno_shared = "suno_shared_secret_gen_test_abcdef"
+
+    def on_post(url: str, **kwargs: Any) -> httpx.Response:
+        captured_posts.append(
+            {
+                "url": str(url),
+                "headers": dict(kwargs.get("headers") or {}),
+                "json": kwargs.get("json"),
+            }
+        )
+        req = httpx.Request("POST", str(url))
+        assert str(url).endswith("/api/custom_generate")
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "id": "clip_a",
+                    "status": "submitted",
+                    "audio_url": "",
+                    "title": "Trap Loop",
+                    "tags": "trap, instrumental",
+                },
+                {
+                    "id": "clip_b",
+                    "status": "submitted",
+                    "audio_url": "",
+                },
+            ],
+            request=req,
+        )
+
+    def on_get(url: str, **kwargs: Any) -> httpx.Response:
+        req = httpx.Request("GET", str(url))
+        url_s = str(url)
+        if "/api/get" in url_s:
+            poll_state["n"] += 1
+            if poll_state["n"] < 2:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {"id": "clip_a", "status": "queued", "audio_url": ""},
+                        {"id": "clip_b", "status": "queued", "audio_url": ""},
+                    ],
+                    request=req,
+                )
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "clip_a",
+                        "status": "streaming",
+                        "audio_url": "https://cdn1.suno.ai/clip_a.mp3",
+                        "duration": "12.5",
+                        "title": "Trap Loop",
+                        "tags": "trap, instrumental",
+                    },
+                    {
+                        "id": "clip_b",
+                        "status": "streaming",
+                        "audio_url": "https://cdn1.suno.ai/clip_b.mp3",
+                    },
+                ],
+                request=req,
+            )
+        if url_s.startswith("https://cdn1.suno.ai/"):
+            return httpx.Response(
+                200,
+                content=FAKE_MP3_BYTES,
+                headers={"content-type": "audio/mpeg"},
+                request=req,
+            )
+        raise AssertionError(f"Unexpected GET {url}")
+
+    _patch_outbound(monkeypatch, on_post=on_post, on_get=on_get)
+
+    cfg = Settings(
+        llm_provider="auto",
+        music_provider="auto",
+        suno_api_base_url="https://suno-api.example.com",
+        suno_api_key=suno_shared,
+        suno_model="chirp-v3-5",
+        suno_poll_interval_s=1.0,
+        lyria_api_key=None,
+        elevenlabs_api_key=None,
+    )
+    client, stub_db, quota = _make_client(cfg, monkeypatch)
+
+    resp = client.post(
+        "/api/ai/beat",
+        json={
+            "prompt": "dark late night trap instrumental",
+            "genre": "trap",
+            "song_bars": 16,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["provider"] == "suno:chirp-v3-5"
+    assert body["model"] == "chirp-v3-5"
+    assert body["used_fallback"] is False
+    audio = body["generated_audio"]
+    assert audio is not None
+    assert base64.b64decode(audio["audio_base64"]) == FAKE_MP3_BYTES
+    assert audio["mime_type"] == "audio/mpeg"
+    assert audio["channels"] == 2
+    assert audio["external_song_id"] == "clip_a"
+    assert suno_shared not in resp.text
+    assert "SUNO_COOKIE" not in resp.text
+    assert poll_state["n"] >= 2
+    assert quota["used"] == 1
+    assert stub_db.added[0].provider == "suno:chirp-v3-5"
+
+    assert len(captured_posts) == 1
+    assert captured_posts[0]["headers"]["Authorization"] == f"Bearer {suno_shared}"
+    payload = captured_posts[0]["json"]
+    assert payload["make_instrumental"] is True
+    assert payload["wait_audio"] is False
+    assert payload["model"] == "chirp-v3-5"
+    assert "BPM" in payload["prompt"]
+    assert "instrumental" in payload["tags"].lower()
+    assert isinstance(payload["tags"], str) and len(payload["tags"]) > 0
+
+
+def test_suno_failover_to_lyria_and_unconfigured_degrades(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(music_audio_mod.time, "sleep", lambda _s: None)
+    lyria_secret = _fake_lyria_key("SunoFailLyriaKeyABCDEF1234567890")
+
+    def suno_fail_then_lyria(url: str, **kwargs: Any) -> httpx.Response:
+        req = httpx.Request("POST", str(url))
+        if "suno-api.example.com" in str(url):
+            return httpx.Response(503, text="suno wrapper down", request=req)
+        return _fake_lyria_response()
+
+    _patch_outbound(monkeypatch, on_post=suno_fail_then_lyria)
+
+    cfg = Settings(
+        llm_provider="auto",
+        music_provider="auto",
+        suno_api_base_url="https://suno-api.example.com",
+        lyria_api_key=lyria_secret,
+    )
+    client, _db, quota = _make_client(cfg, monkeypatch)
+    resp = client.post(
+        "/api/ai/beat",
+        json={"prompt": "moody rnb instrumental", "genre": "rnb", "song_bars": 32},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["provider"] == "lyria:lyria-3.5"
+    assert any("Primary music provider failed" in w for w in body["warnings"])
+    assert quota["used"] == 1
+
+    # Unconfigured Suno (no base URL) never calls outbound music; rule-based path works
+    called: list[str] = []
+
+    def fail_if_called(url: str, **kwargs: Any) -> httpx.Response:
+        called.append(str(url))
+        raise AssertionError(f"Unexpected call {url}")
+
+    _patch_outbound(monkeypatch, on_post=fail_if_called, on_get=fail_if_called)
+    cfg2 = Settings(
+        llm_provider="auto",
+        music_provider="auto",
+        suno_api_base_url=None,
+        openai_api_key=None,
+        gemini_api_key=None,
+        lyria_api_key=None,
+        elevenlabs_api_key=None,
+    )
+    client2, _db2, _q2 = _make_client(cfg2, monkeypatch)
+    resp2 = client2.post(
+        "/api/ai/beat",
+        json={"prompt": "simple groove", "genre": "lofi", "song_bars": 8},
+    )
+    assert resp2.status_code == 200
+    assert resp2.json()["provider"] == "rule-based-fallback"
+    assert called == []
+
+
+def test_build_suno_payload_includes_lyrics_and_style() -> None:
+    req = MusicAudioRequest(
+        prompt="ignored when lyrics set",
+        genre="house",
+        key="A minor",
+        bpm=124,
+        bars=4,
+        song_bars=16,
+        instrumental=False,
+        style_label="Deep House",
+        lyrics="Night lights flicker on the boulevard\nWe keep dancing till the dawn",
+    )
+    payload = build_suno_generate_payload(req, model="chirp-v3-5", wait_audio=False)
+    assert payload["prompt"].startswith("Night lights")
+    assert payload["make_instrumental"] is False
+    assert "Deep House" in payload["tags"]
+    assert payload["model"] == "chirp-v3-5"
+    assert payload["wait_audio"] is False

@@ -268,7 +268,7 @@ describe("Phase 3 AI melody and chords client flow", () => {
     expect(formatApiErrorDetail(null, 422)).toBe("HTTP 422");
   });
 
-  it("handles Lyria and ElevenLabs status and stereo generated_audio beat responses", async () => {
+  it("handles Suno, Lyria and ElevenLabs status and stereo generated_audio beat responses", async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
@@ -278,9 +278,19 @@ describe("Phase 3 AI melody and chords client flow", () => {
             music_provider: "auto",
             openai_configured: false,
             gemini_configured: false,
+            suno_configured: true,
             lyria_configured: true,
             elevenlabs_configured: true,
             providers: [
+              {
+                provider: "suno",
+                configured: true,
+                model: "chirp-v3-5",
+                last_ok: true,
+                last_latency_ms: 90,
+                last_error: "suno: 42 credits left (day)",
+                last_checked_at: null,
+              },
               {
                 provider: "lyria",
                 configured: true,
@@ -336,8 +346,10 @@ describe("Phase 3 AI melody and chords client flow", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const status = await getAiStatus("test-token");
+    expect(status.suno_configured).toBe(true);
     expect(status.lyria_configured).toBe(true);
     expect(status.elevenlabs_configured).toBe(true);
+    expect(status.providers.some((p) => p.provider === "suno")).toBe(true);
 
     const beat = await generateBeat("test-token", {
       prompt: "late night stereo R&B instrumental",

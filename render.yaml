@@ -49,6 +49,12 @@ services:
         value: gemini-3.5-flash-lite
       - key: MUSIC_PROVIDER
         value: auto
+      - key: SUNO_MODEL
+        value: chirp-v3-5
+      - key: SUNO_POLL_TIMEOUT_S
+        value: "90.0"
+      - key: SUNO_POLL_INTERVAL_S
+        value: "3.0"
       - key: LYRIA_MODEL
         value: lyria-3.5
       - key: LYRIA_CLIP_MODEL
@@ -90,6 +96,10 @@ services:
       - key: OPENAI_API_KEY
         sync: false
       - key: GEMINI_API_KEY
+        sync: false
+      - key: SUNO_API_BASE_URL
+        sync: false
+      - key: SUNO_API_KEY
         sync: false
       - key: LYRIA_API_KEY
         sync: false

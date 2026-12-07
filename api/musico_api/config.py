@@ -61,8 +61,16 @@ class Settings(BaseSettings):
     llm_max_output_tokens_beat: int = 6144
     llm_max_output_tokens_melody: int = 1024
 
-    # Stereo music / loops & song-structure audio generation (Lyria 3.5 / ElevenLabs)
-    music_provider: str = "auto"  # auto | lyria | elevenlabs | disabled
+    # Stereo music / loops & song-structure audio generation
+    # (Suno via self-hosted suno-api / Lyria 3.5 / ElevenLabs)
+    music_provider: str = "auto"  # auto | suno | lyria | elevenlabs | disabled
+    # Deployed gcui-art/suno-api base URL only — NEVER put SUNO_COOKIE here.
+    suno_api_base_url: str | None = None
+    # Optional shared-secret header for a reverse-proxy / lock in front of suno-api.
+    suno_api_key: str | None = None
+    suno_model: str = "chirp-v3-5"
+    suno_poll_timeout_s: float = 90.0
+    suno_poll_interval_s: float = 3.0
     lyria_api_key: str | None = None
     lyria_model: str = "lyria-3.5"
     lyria_clip_model: str = "lyria-3-clip-preview"
@@ -111,6 +119,7 @@ class Settings(BaseSettings):
         "gemini_api_key",
         "lyria_api_key",
         "elevenlabs_api_key",
+        "suno_api_key",
         mode="before",
     )
     @classmethod
@@ -128,6 +137,18 @@ class Settings(BaseSettings):
         cleaned, _report = sanitize_api_secret(value)
         return cleaned
 
+    @field_validator("suno_api_base_url", mode="before")
+    @classmethod
+    def _normalize_suno_base_url(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip().strip("'\"")
+            if not stripped:
+                return None
+            return stripped.rstrip("/")
+        return value
+
     @field_validator(
         "openai_model",
         "openai_beat_model",
@@ -136,6 +157,7 @@ class Settings(BaseSettings):
         "lyria_model",
         "lyria_clip_model",
         "elevenlabs_music_model",
+        "suno_model",
         mode="before",
     )
     @classmethod

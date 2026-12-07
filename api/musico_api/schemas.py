@@ -265,7 +265,7 @@ class TokenUsageRead(BaseModel):
 
 
 class AiProviderStatusItem(BaseModel):
-    provider: Literal["openai", "openai_beat", "gemini", "lyria", "elevenlabs"]
+    provider: Literal["openai", "openai_beat", "gemini", "lyria", "elevenlabs", "suno"]
     configured: bool
     model: str
     last_ok: bool | None = None
@@ -281,6 +281,7 @@ class AiStatusResponse(BaseModel):
     gemini_configured: bool
     lyria_configured: bool = False
     elevenlabs_configured: bool = False
+    suno_configured: bool = False
     providers: list[AiProviderStatusItem]
     # Last real Generate Beat / beat-model probe (survives cheap Luna key tests).
     last_beat_ok: bool | None = None
@@ -294,11 +295,13 @@ class AiStatusResponse(BaseModel):
 class AiProviderTestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["openai", "openai_beat", "gemini", "lyria", "elevenlabs", "all"] = "all"
+    provider: Literal["openai", "openai_beat", "gemini", "lyria", "elevenlabs", "suno", "all"] = (
+        "all"
+    )
 
 
 class AiProviderTestItem(BaseModel):
-    provider: Literal["openai", "openai_beat", "gemini", "lyria", "elevenlabs"]
+    provider: Literal["openai", "openai_beat", "gemini", "lyria", "elevenlabs", "suno"]
     configured: bool
     ok: bool
     model: str

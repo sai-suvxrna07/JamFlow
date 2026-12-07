@@ -111,6 +111,8 @@ export class ApiError extends Error {
 
 const DEFAULT_API_URL = "http://localhost:8000";
 const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
+/** Beat / music-audio generation can poll Suno or wait on Lyria/ElevenLabs. */
+const MUSIC_BEAT_REQUEST_TIMEOUT_MS = 120_000;
 
 export function getApiBaseUrl(): string {
   return (import.meta.env.VITE_API_URL || DEFAULT_API_URL).replace(/\/+$/, "");
@@ -156,20 +158,30 @@ export function formatApiErrorDetail(detail: unknown, status: number): string {
   return `HTTP ${status}`;
 }
 
+export type ApiRequestOptions = RequestInit & {
+  /** Override the default client-side abort timeout (ms). */
+  timeoutMs?: number;
+};
+
 export async function apiRequest<T>(
   path: string,
   accessToken: string,
-  options: RequestInit = {},
+  options: ApiRequestOptions = {},
 ): Promise<T> {
-  const headers = new Headers(options.headers);
+  const { timeoutMs, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers);
   headers.set("Authorization", `Bearer ${accessToken}`);
-  if (options.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
+  if (
+    fetchOptions.body &&
+    !(fetchOptions.body instanceof FormData) &&
+    !headers.has("Content-Type")
+  ) {
     headers.set("Content-Type", "application/json");
   }
 
   const controller = new AbortController();
   let timedOut = false;
-  const externalSignal = options.signal;
+  const externalSignal = fetchOptions.signal;
   const onExternalAbort = () => controller.abort();
   if (externalSignal) {
     if (externalSignal.aborted) {
@@ -178,21 +190,25 @@ export async function apiRequest<T>(
       externalSignal.addEventListener("abort", onExternalAbort, { once: true });
     }
   }
+  const effectiveTimeoutMs = timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const timeoutId = globalThis.setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, DEFAULT_REQUEST_TIMEOUT_MS);
+  }, effectiveTimeoutMs);
 
   let response: Response;
   try {
     response = await fetch(`${getApiBaseUrl()}${path}`, {
-      ...options,
+      ...fetchOptions,
       headers,
       signal: controller.signal,
     });
   } catch (err) {
     if (timedOut) {
       throw new ApiError(0, "Request timed out while waiting for the server. Please try again.");
+    }
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new ApiError(0, "Request cancelled.");
     }
     if (
       err instanceof TypeError ||
@@ -297,7 +313,7 @@ export interface TokenUsage {
   total_tokens: number;
 }
 
-export type AiProviderKey = "openai" | "openai_beat" | "gemini" | "lyria" | "elevenlabs";
+export type AiProviderKey = "openai" | "openai_beat" | "gemini" | "lyria" | "elevenlabs" | "suno";
 
 export interface AiProviderStatusItem {
   provider: AiProviderKey;
@@ -316,6 +332,7 @@ export interface AiStatusResponse {
   gemini_configured: boolean;
   lyria_configured?: boolean;
   elevenlabs_configured?: boolean;
+  suno_configured?: boolean;
   providers: AiProviderStatusItem[];
   last_beat_ok?: boolean | null;
   last_beat_error?: string | null;
@@ -991,10 +1008,13 @@ export interface FillGenerateResponse {
 export function generateBeat(
   accessToken: string,
   payload: BeatGenerateInput,
+  options: Pick<ApiRequestOptions, "signal" | "timeoutMs"> = {},
 ): Promise<BeatGenerateResponse> {
   return apiRequest<BeatGenerateResponse>("/api/ai/beat", accessToken, {
     method: "POST",
     body: JSON.stringify(payload),
+    timeoutMs: options.timeoutMs ?? MUSIC_BEAT_REQUEST_TIMEOUT_MS,
+    signal: options.signal,
   });
 }
 
