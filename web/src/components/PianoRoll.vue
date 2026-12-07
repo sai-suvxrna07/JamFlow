@@ -206,11 +206,20 @@ function drawGrid(): void {
     ctx.stroke();
   }
 
+  // Viewport cull: after a dense AI apply, only paint notes near the scrolled region.
+  const scroller = scrollContainerRef.value;
+  const viewLeft = scroller ? Math.max(0, scroller.scrollLeft - ppb) : 0;
+  const viewRight = scroller ? scroller.scrollLeft + scroller.clientWidth + ppb : w;
+  const viewTop = scroller ? Math.max(0, scroller.scrollTop - rh) : 0;
+  const viewBottom = scroller ? scroller.scrollTop + scroller.clientHeight + rh : h;
+
   // 4. Ghost notes from sibling channels
   for (const gn of ghostNotes.value) {
     const nx = beatToX(gn.start, ppb);
     const nw = Math.max(5, beatToX(gn.duration, ppb) - 1);
+    if (nx + nw < viewLeft || nx > viewRight) continue;
     const ny = pitchToY(gn.pitch, rh) + 1;
+    if (ny + rh < viewTop || ny > viewBottom) continue;
     ctx.fillStyle = "rgba(148, 163, 184, 0.22)";
     ctx.strokeStyle = "rgba(148, 163, 184, 0.4)";
     ctx.lineWidth = 1;
@@ -224,7 +233,9 @@ function drawGrid(): void {
     const n = activeNotes[i]!;
     const nx = beatToX(n.start, ppb);
     const nw = Math.max(6, beatToX(n.duration, ppb) - 1);
+    if (nx + nw < viewLeft || nx > viewRight) continue;
     const ny = pitchToY(n.pitch, rh) + 1;
+    if (ny + rh < viewTop || ny > viewBottom) continue;
     const nh = Math.max(4, rh - 2);
     const isSel = selectedIndices.value.has(i);
 
@@ -303,11 +314,15 @@ function drawVelocityLane(): void {
     ctx.stroke();
   }
 
-  // Velocity stalks for each note
+  // Velocity stalks for each note (cull to horizontal viewport)
+  const scroller = scrollContainerRef.value;
+  const viewLeft = scroller ? Math.max(0, scroller.scrollLeft - ppb) : 0;
+  const viewRight = scroller ? scroller.scrollLeft + scroller.clientWidth + ppb : w;
   const activeNotes = notes.value;
   for (let i = 0; i < activeNotes.length; i++) {
     const n = activeNotes[i]!;
     const x = beatToX(n.start, ppb);
+    if (x < viewLeft || x > viewRight) continue;
     const barW = Math.max(6, Math.min(16, beatToX(n.duration, ppb) * 0.4));
     const vel = Math.max(0.05, Math.min(1, n.velocity ?? 0.8));
     const barH = Math.max(4, vel * (h - 10));
@@ -723,6 +738,15 @@ watch(
   },
 );
 
+let scrollRedrawRaf: number | null = null;
+function onViewportScroll(): void {
+  if (scrollRedrawRaf !== null) return;
+  scrollRedrawRaf = window.requestAnimationFrame(() => {
+    scrollRedrawRaf = null;
+    redrawAll();
+  });
+}
+
 onMounted(() => {
   window.addEventListener("keydown", onKeyDown);
   void nextTick(() => {
@@ -731,6 +755,7 @@ onMounted(() => {
     if (scrollContainerRef.value) {
       const c4Y = pitchToY(66, rowHeight.value);
       scrollContainerRef.value.scrollTop = Math.max(0, c4Y - 60);
+      scrollContainerRef.value.addEventListener("scroll", onViewportScroll, { passive: true });
     }
     if (daw.isPlayingDaw) {
       startPlayheadOverlayLoop();
@@ -740,6 +765,11 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener("keydown", onKeyDown);
+  scrollContainerRef.value?.removeEventListener("scroll", onViewportScroll);
+  if (scrollRedrawRaf !== null) {
+    window.cancelAnimationFrame(scrollRedrawRaf);
+    scrollRedrawRaf = null;
+  }
   stopPlayheadOverlayLoop();
 });
 </script>
