@@ -526,7 +526,13 @@ def test_ai_status_and_zero_cost_test_endpoints_never_leak_keys(
     assert el_secret not in status_resp.text
 
     by_provider = {p["provider"]: p for p in status_body["providers"]}
-    assert set(by_provider.keys()) == {"openai", "gemini", "lyria", "elevenlabs"}
+    assert set(by_provider.keys()) == {
+        "openai",
+        "openai_beat",
+        "gemini",
+        "lyria",
+        "elevenlabs",
+    }
     assert by_provider["lyria"]["model"] == "lyria-3.5"
     assert by_provider["elevenlabs"]["model"] == "music_v2_5"
 
@@ -540,6 +546,7 @@ def test_ai_status_and_zero_cost_test_endpoints_never_leak_keys(
 
     res_by_provider = {r["provider"]: r for r in test_resp.json()["results"]}
     assert res_by_provider["openai"]["configured"] is False
+    assert res_by_provider["openai_beat"]["configured"] is False
     assert res_by_provider["gemini"]["configured"] is False
     assert res_by_provider["lyria"]["ok"] is True
     assert res_by_provider["elevenlabs"]["ok"] is True

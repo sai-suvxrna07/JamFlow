@@ -939,18 +939,28 @@ class OpenAIBeatFillProvider:
             raise RuntimeError("OPENAI_API_KEY is not configured.")
         last_err: Exception | None = None
         accum_usage: TokenUsage | None = None
+        configured_model = self.model
+        luna_model = (self.settings.openai_model or "").strip()
+        force_luna_after_empty = False
         for attempt in range(_MAX_PROVIDER_ATTEMPTS):
             is_retry = attempt > 0
             max_tokens = _beat_output_token_budget(self.settings, req, retry=is_retry)
-            # Fills and empty-content retries use the lowest allowed Sol effort.
-            reasoning_effort = "minimal"
+            # Sol/Astra reject none|minimal — payload builder defaults to "low".
+            # Do not force "minimal" here (PR #36 regression → HTTP 400 every beat).
+            primary_model = configured_model
+            if (
+                force_luna_after_empty
+                and luna_model
+                and luna_model.lower() != configured_model.lower()
+            ):
+                primary_model = luna_model
             try:
                 with build_provider_client(
                     self.settings.openai_beat_timeout_s,
                     max_timeout_s=60.0,
                 ) as client:
 
-                    def _payload(model: str, *, _max=max_tokens, _effort=reasoning_effort) -> dict:
+                    def _payload(model: str, *, _max=max_tokens) -> dict:
                         return build_openai_chat_payload(
                             model,
                             messages=[
@@ -962,30 +972,33 @@ class OpenAIBeatFillProvider:
                             response_format=openai_strict_response_format(
                                 "beat_fill", BEAT_FILL_JSON_SCHEMA
                             ),
-                            reasoning_effort=_effort,
                         )
 
-                    # On timeout / model-not-found: retry Sol once, then Luna, then gpt-4.1-mini.
+                    # Param recovery (e.g. unsupported reasoning_effort) + Luna before Gemini.
+                    extra_fast = (luna_model,) if luna_model else ()
                     resp, model_used, used_fallback = openai_chat_completion_with_fallback(
                         client,
                         api_key=api_key,
-                        primary_model=self.model,
+                        primary_model=primary_model,
                         make_payload=_payload,
                         fallback_model=self.settings.openai_fallback_model,
                         org_id=self.settings.openai_org_id,
                         project_id=self.settings.openai_project_id,
                         timeout_retries=1,
-                        extra_fast_models=(self.settings.openai_model,),
+                        extra_fast_models=extra_fast,
                         primary_read_timeout_s=self.settings.openai_beat_timeout_s,
                         fallback_read_timeout_s=min(18.0, self.settings.openai_beat_timeout_s),
+                        allow_param_recovery=True,
+                        allow_non_auth_model_failover=True,
                     )
-                    if used_fallback:
+                    if used_fallback or model_used != configured_model:
                         self.model = model_used
                         self.name = f"openai:{model_used}"
                         logger.warning(
-                            "OpenAI %s fell back to %s",
+                            "OpenAI %s used %s (requested %s)",
                             req.mode,
                             model_used,
+                            configured_model,
                         )
                     data = read_bounded_json(resp)
                     call_usage = _extract_openai_usage(data)
@@ -1015,11 +1028,26 @@ class OpenAIBeatFillProvider:
                     exc.error_kind in _RETRYABLE_OUTPUT_KINDS
                     and attempt < _MAX_PROVIDER_ATTEMPTS - 1
                 ):
-                    logger.warning(
-                        "OpenAI %s empty/truncated output (%s); retrying with larger budget",
-                        req.mode,
-                        exc.detail or exc.finish_reason or exc.error_kind,
-                    )
+                    # Empty/truncated on Sol: next attempt bumps tokens and prefers Luna.
+                    if (
+                        luna_model
+                        and luna_model.lower() != configured_model.lower()
+                        and not force_luna_after_empty
+                    ):
+                        force_luna_after_empty = True
+                        logger.warning(
+                            "OpenAI %s empty/truncated on %s (%s); retrying with %s",
+                            req.mode,
+                            configured_model,
+                            exc.detail or exc.finish_reason or exc.error_kind,
+                            luna_model,
+                        )
+                    else:
+                        logger.warning(
+                            "OpenAI %s empty/truncated output (%s); retrying with larger budget",
+                            req.mode,
+                            exc.detail or exc.finish_reason or exc.error_kind,
+                        )
                     time.sleep(0.2)
                     continue
                 raise
@@ -1029,6 +1057,9 @@ class OpenAIBeatFillProvider:
                 break
             except httpx.HTTPStatusError as exc:
                 last_err = exc
+                # Auth failures stop immediately; other 4xx already exhausted model chain.
+                if exc.response.status_code in {401}:
+                    break
                 if exc.response.status_code in _NON_RETRYABLE_STATUS_CODES:
                     break
                 if attempt < _MAX_PROVIDER_ATTEMPTS - 1:

@@ -294,7 +294,7 @@ export interface TokenUsage {
   total_tokens: number;
 }
 
-export type AiProviderKey = "openai" | "gemini" | "lyria" | "elevenlabs";
+export type AiProviderKey = "openai" | "openai_beat" | "gemini" | "lyria" | "elevenlabs";
 
 export interface AiProviderStatusItem {
   provider: AiProviderKey;
@@ -314,6 +314,12 @@ export interface AiStatusResponse {
   lyria_configured?: boolean;
   elevenlabs_configured?: boolean;
   providers: AiProviderStatusItem[];
+  last_beat_ok?: boolean | null;
+  last_beat_error?: string | null;
+  last_beat_model?: string | null;
+  last_beat_model_requested?: string | null;
+  last_beat_latency_ms?: number | null;
+  last_beat_checked_at?: string | null;
 }
 
 export interface AiProviderTestItem {

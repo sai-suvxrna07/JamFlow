@@ -114,6 +114,11 @@ def test_beat_and_melody_providers_do_not_retry_non_retryable_4xx(
     monkeypatch: pytest.MonkeyPatch,
     status_code: int,
 ) -> None:
+    """Provider-level backoff must not sleep-retry hard 4xx.
+
+    OpenAI may still walk its in-provider model chain (Sol → Luna → fallbacks)
+    on 400/403 before raising; that is intentional failover, not a sleep retry.
+    """
     cfg = Settings(
         _env_file=None,
         openai_api_key="test-openai",
@@ -122,6 +127,8 @@ def test_beat_and_melody_providers_do_not_retry_non_retryable_4xx(
     sleep_calls: list[float] = []
     monkeypatch.setattr("musico_api.providers.beat_fill.time.sleep", sleep_calls.append)
     monkeypatch.setattr("musico_api.providers.melody.time.sleep", sleep_calls.append)
+    # openai_chat_completion_with_fallback also sleeps briefly between model tries.
+    monkeypatch.setattr("musico_api.providers.provider_status.time.sleep", sleep_calls.append)
 
     for provider, req in [
         (GeminiBeatFillProvider(cfg), _sample_beat_req()),
@@ -141,9 +148,16 @@ def test_beat_and_melody_providers_do_not_retry_non_retryable_4xx(
         monkeypatch.setattr(httpx.Client, "post", _fake_post)
         with pytest.raises(RuntimeError):
             provider.generate_raw_json(req)
-        assert calls == 1
+        is_openai = provider.__class__.__name__.startswith("OpenAI")
+        if is_openai and status_code in {400, 403}:
+            # Sol/Luna + default fallback list (deduped) — not a single-call abort.
+            assert calls >= 2
+            assert calls <= 6
+        else:
+            assert calls == 1
 
-    assert sleep_calls == []
+    # No exponential backoff sleeps for hard 4xx (model-chain micro-sleeps are ok to clear).
+    assert all(s < 0.5 for s in sleep_calls)
 
 
 def test_providers_cap_retries_at_two_attempts_on_transient_errors(

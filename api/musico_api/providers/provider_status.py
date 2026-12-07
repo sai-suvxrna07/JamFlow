@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -19,6 +20,8 @@ from musico_api.providers.api_secrets import (
     inspect_api_key_shape,
     sanitize_api_secret,
 )
+
+logger = logging.getLogger(__name__)
 
 OPENAI_API_BASE = "https://api.openai.com/v1"
 OPENAI_DEFAULT_FALLBACK_MODELS: tuple[str, ...] = ("gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini")
@@ -155,17 +158,70 @@ def _openai_reasoning_effort(model_lower: str) -> str | None:
     """Pick a Chat Completions reasoning_effort compatible with the model family.
 
     - gpt-6-luna supports `none` (required for predictable cheap JSON / pings).
-    - gpt-6.2-sol (and other sol/astra/terra) reject `none`; use `minimal` so
-      reasoning tokens do not exhaust max_completion_tokens before JSON content.
+    - gpt-6.2-sol / astra / terra reject `none` **and** `minimal`; use `low`.
       Docs: https://developers.openai.com/api/docs/models/gpt-6.2-sol
+      (OpenAI migration guide: when migrating from none/minimal, use low.)
     - Legacy gpt-4o / gpt-4.1 do not take reasoning_effort.
     """
     if not model_lower.startswith(("gpt-6", "gpt-5")):
         return None
-    # Flagship / balanced reasoning models reject reasoning_effort=none.
+    # Flagship / balanced reasoning models reject reasoning_effort=none|minimal.
     if any(tag in model_lower for tag in ("-sol", "-astra", "-terra")):
-        return "minimal"
+        return "low"
     return "none"
+
+
+def is_openai_unsupported_parameter_error(exc: Exception) -> bool:
+    """True when OpenAI rejected a request parameter (e.g. reasoning_effort=minimal)."""
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return False
+    if int(exc.response.status_code) != 400:
+        return False
+    detail = describe_provider_error("openai", exc)
+    msg = (detail.error_message or "").lower()
+    code = (detail.error_code or "").lower()
+    err_type = (detail.error_type or "").lower()
+    blob = f"{msg} {code} {err_type}"
+    markers = (
+        "reasoning_effort",
+        "unsupported",
+        "invalid_value",
+        "invalid parameter",
+        "unknown parameter",
+        "not supported",
+        "does not support",
+    )
+    return any(m in blob for m in markers)
+
+
+def adjust_openai_payload_after_param_error(
+    payload: dict[str, Any],
+    exc: Exception,
+) -> dict[str, Any] | None:
+    """Return a safer payload variant, or None if no adjustment applies."""
+    detail = describe_provider_error("openai", exc)
+    msg = (detail.error_message or "").lower()
+    adjusted = dict(payload)
+    effort = adjusted.get("reasoning_effort")
+    if isinstance(effort, str):
+        effort_l = effort.strip().lower()
+        # Sol/Astra reject none/minimal — bump to low.
+        if effort_l in {"none", "minimal"} or "reasoning_effort" in msg:
+            if effort_l in {"none", "minimal"}:
+                adjusted["reasoning_effort"] = "low"
+                return adjusted
+            # Unknown/unsupported effort value — drop the field and retry once.
+            adjusted.pop("reasoning_effort", None)
+            return adjusted
+    if "temperature" in msg and "temperature" in adjusted:
+        adjusted.pop("temperature", None)
+        return adjusted
+    if "max_completion_tokens" in msg or "max_tokens" in msg:
+        # Shrink to a conservative budget if the model rejected the cap.
+        current = int(adjusted.get("max_completion_tokens") or 1024)
+        adjusted["max_completion_tokens"] = max(256, min(current, 2048))
+        return adjusted
+    return None
 
 
 def format_empty_content_detail(
@@ -996,8 +1052,20 @@ class ProviderObservedStatus:
 
 
 @dataclass
+class BeatObservedStatus:
+    """Last real beat-generation / beat-model probe outcome (separate from cheap Luna ping)."""
+
+    last_ok: bool | None = None
+    last_latency_ms: int | None = None
+    last_error: str | None = None
+    last_checked_at: str | None = None
+    last_model: str | None = None
+    last_model_requested: str | None = None
+
+
+@dataclass
 class ProviderPingResult:
-    provider: ProviderKey
+    provider: ProviderKey | Literal["openai_beat"]
     configured: bool
     ok: bool
     model: str
@@ -1022,6 +1090,71 @@ class ProviderPingResult:
 
 
 _PROVIDER_KEYS: tuple[ProviderKey, ...] = ("openai", "gemini", "lyria", "elevenlabs")
+
+# Tiny structured-output schema for Test AI Keys beat-model probe (same family as production).
+_BEAT_PROBE_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["pattern_name", "swing", "parts", "arrangement"],
+    "properties": {
+        "pattern_name": {"type": "string"},
+        "swing": {"type": "number"},
+        "parts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["role", "name", "preset_id", "steps", "notes"],
+                "properties": {
+                    "role": {"type": "string"},
+                    "name": {"type": "string"},
+                    "preset_id": {"type": "string"},
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["index", "velocity", "pitch_offset"],
+                            "properties": {
+                                "index": {"type": "integer"},
+                                "velocity": {"type": "number"},
+                                "pitch_offset": {"type": "integer"},
+                            },
+                        },
+                    },
+                    "notes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["pitch", "start", "duration", "velocity"],
+                            "properties": {
+                                "pitch": {"type": "integer"},
+                                "start": {"type": "number"},
+                                "duration": {"type": "number"},
+                                "velocity": {"type": "number"},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+        "arrangement": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["name", "bars", "active_roles", "variation"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "bars": {"type": "integer"},
+                    "active_roles": {"type": "array", "items": {"type": "string"}},
+                    "variation": {"type": "string"},
+                },
+            },
+        },
+    },
+}
 
 
 def classify_openai_failure(
@@ -1127,12 +1260,14 @@ def openai_chat_completion_with_fallback(
     extra_fast_models: Iterable[str] = (),
     primary_read_timeout_s: float | None = None,
     fallback_read_timeout_s: float = 18.0,
+    allow_param_recovery: bool = True,
+    allow_non_auth_model_failover: bool = True,
 ) -> tuple[httpx.Response, str, bool]:
-    """POST chat/completions with model-access and timeout fallbacks.
+    """POST chat/completions with model-access, param-recovery, and timeout fallbacks.
 
-    Order: configured model (with one quick timeout retry) → one fast model
-    (``extra_fast_models`` / ``OPENAI_FALLBACK_MODEL``). Model-not-found keeps
-    walking the candidate list (404s are cheap); timeouts only allow **one**
+    Order: configured model (timeout retry + one unsupported-param adjust) →
+    ``extra_fast_models`` / ``OPENAI_FALLBACK_MODEL``. Model-not-found and
+    recoverable 400s walk the candidate list; timeouts only allow **one**
     faster follow-up so Render request budgets stay intact.
 
     Returns ``(response, model_used, used_fallback)``.
@@ -1151,6 +1286,8 @@ def openai_chat_completion_with_fallback(
     last_model_err: httpx.HTTPStatusError | None = None
     last_timeout: httpx.TimeoutException | None = None
     timed_out_primary = False
+    # Per-model adjusted payload after an unsupported-parameter 400.
+    payload_override: dict[str, Any] | None = None
 
     def _request_timeout(is_primary: bool) -> httpx.Timeout | None:
         if primary_read_timeout_s is None and not is_primary:
@@ -1169,13 +1306,19 @@ def openai_chat_completion_with_fallback(
         if timed_out_primary and index > 1:
             # Only one faster model after a primary timeout.
             break
+        payload_override = None
         attempts = 1 + (timeout_retries if index == 0 else 0)
-        for attempt in range(attempts):
+        param_recovery_used = False
+        attempt = 0
+        while attempt < attempts:
             req_timeout = _request_timeout(index == 0)
             try:
+                body = payload_override if payload_override is not None else make_payload(model)
+                # Ensure the model id matches the candidate even when overriding body.
+                body = {**body, "model": model}
                 post_kwargs: dict[str, Any] = {
                     "headers": headers,
-                    "json": make_payload(model),
+                    "json": body,
                 }
                 if req_timeout is not None:
                     post_kwargs["timeout"] = req_timeout
@@ -1184,17 +1327,44 @@ def openai_chat_completion_with_fallback(
             except httpx.TimeoutException as exc:
                 last_timeout = exc
                 if attempt + 1 < attempts:
+                    attempt += 1
                     time.sleep(0.15)
                     continue
                 if index == 0:
                     timed_out_primary = True
                 break
             except httpx.HTTPStatusError as exc:
+                if (
+                    allow_param_recovery
+                    and not param_recovery_used
+                    and is_openai_unsupported_parameter_error(exc)
+                ):
+                    base = payload_override if payload_override is not None else make_payload(model)
+                    adjusted = adjust_openai_payload_after_param_error(base, exc)
+                    if adjusted is not None and adjusted != base:
+                        payload_override = adjusted
+                        param_recovery_used = True
+                        logger.warning(
+                            "OpenAI %s rejected params; retrying with adjusted payload",
+                            model,
+                        )
+                        time.sleep(0.1)
+                        continue
                 if is_openai_model_access_error(exc):
+                    last_model_err = exc
+                    break
+                # Non-auth 400/403: try next OpenAI model (e.g. Luna) before Gemini.
+                if (
+                    allow_non_auth_model_failover
+                    and int(exc.response.status_code) in {400, 403}
+                    and index + 1 < len(candidates)
+                ):
                     last_model_err = exc
                     break
                 raise
             return resp, model, index > 0
+            # unreachable
+        # continue to next candidate
 
     if last_timeout is not None and last_model_err is None:
         raise last_timeout
@@ -1210,6 +1380,7 @@ class ProviderHealthStore:
         self._observed: dict[ProviderKey, ProviderObservedStatus] = {
             k: ProviderObservedStatus() for k in _PROVIDER_KEYS
         }
+        self._beat = BeatObservedStatus()
 
     def record(
         self,
@@ -1230,12 +1401,34 @@ class ProviderHealthStore:
             last_checked_at=datetime.now(UTC).isoformat(),
         )
 
+    def record_beat(
+        self,
+        *,
+        ok: bool,
+        latency_ms: int | None = None,
+        error: str | None = None,
+        model: str | None = None,
+        model_requested: str | None = None,
+    ) -> None:
+        """Persist the last beat-model probe or Generate Beat OpenAI outcome."""
+        self._beat = BeatObservedStatus(
+            last_ok=ok,
+            last_latency_ms=latency_ms,
+            last_error=sanitize_error_text(error) if error else None,
+            last_checked_at=datetime.now(UTC).isoformat(),
+            last_model=model,
+            last_model_requested=model_requested,
+        )
+
     def get(self, key: ProviderKey) -> ProviderObservedStatus:
         return self._observed[key]
 
+    def get_beat(self) -> BeatObservedStatus:
+        return self._beat
+
 
 def _failed_ping(
-    provider: ProviderKey,
+    provider: ProviderKey | Literal["openai_beat"],
     *,
     model: str,
     elapsed_ms: int,
@@ -1255,7 +1448,7 @@ def _failed_ping(
         timeout_budget_s=timeout_budget_s,
     )
     kind = failure_kind
-    if kind is None and provider == "openai":
+    if kind is None and provider in {"openai", "openai_beat"}:
         kind = classify_openai_failure(detail, models_list_ok=models_list_ok)
     return ProviderPingResult(
         provider=provider,
@@ -1623,4 +1816,134 @@ def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
             elapsed_ms=elapsed_ms,
             exc=exc,
             secret=cfg.gemini_api_key,
+        )
+
+
+def ping_openai_beat_model(cfg: Settings) -> ProviderPingResult:
+    """Probe OPENAI_BEAT_MODEL with a tiny beat-shaped structured-output request.
+
+    Cheap Test AI Keys only hits OPENAI_MODEL (Luna). This separate probe uses the
+    same json_schema family and reasoning_effort rules as production Generate Beat,
+    so a Sol param/model failure is visible before a real song request.
+    """
+    beat_model = (cfg.openai_beat_model or cfg.openai_model).strip()
+    key_shape = _openai_key_shape(cfg)
+    cleaned_key, _ = sanitize_api_secret(_raw_env_secret("OPENAI_API_KEY") or cfg.openai_api_key)
+    effective_key = cleaned_key or cfg.openai_api_key
+    timeout_s = min(max(cfg.openai_beat_timeout_s, 15.0), 35.0)
+
+    if not effective_key:
+        return ProviderPingResult(
+            provider="openai_beat",
+            configured=False,
+            ok=False,
+            model=beat_model,
+            latency_ms=0,
+            error="OPENAI_API_KEY is not configured.",
+            failure_kind="not_configured",
+            key_prefix=key_shape.prefix,
+            key_length=key_shape.length,
+            key_chars_removed=key_shape.chars_removed,
+            key_well_formed=False,
+            model_requested=beat_model,
+        )
+
+    start_ns = time.monotonic_ns()
+    try:
+        with build_provider_client(timeout_s, max_timeout_s=45.0) as client:
+
+            def _payload(model: str) -> dict[str, Any]:
+                return build_openai_chat_payload(
+                    model,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "Return tiny valid beat JSON only. One drums part with a "
+                                "single step hit; arrangement must be []."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                "Task:beat probe style=trap Key:C minor bars=1 steps=16 "
+                                "Roles:drums Arrangement:return []"
+                            ),
+                        },
+                    ],
+                    max_tokens=384,
+                    temperature=cfg.llm_temperature,
+                    response_format={
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "beat_fill_probe",
+                            "strict": True,
+                            "schema": _BEAT_PROBE_JSON_SCHEMA,
+                        },
+                    },
+                )
+
+            resp, model_used, used_fallback = openai_chat_completion_with_fallback(
+                client,
+                api_key=effective_key,
+                primary_model=beat_model,
+                make_payload=_payload,
+                fallback_model=cfg.openai_fallback_model,
+                org_id=cfg.openai_org_id,
+                project_id=cfg.openai_project_id,
+                timeout_retries=0,
+                extra_fast_models=(cfg.openai_model,),
+                primary_read_timeout_s=timeout_s,
+                fallback_read_timeout_s=min(12.0, timeout_s),
+                allow_param_recovery=True,
+                allow_non_auth_model_failover=True,
+            )
+            data = read_bounded_json(resp)
+            content = data["choices"][0]["message"]["content"]
+            if not content or not str(content).strip():
+                raise ProviderOutputError(
+                    "OpenAI beat probe returned empty content.",
+                    error_kind="empty_output",
+                    parse_error_type="EmptyContentError",
+                    finish_reason=str(data["choices"][0].get("finish_reason") or "EMPTY"),
+                )
+            elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+            ok_error = None
+            ok_hint = None
+            if used_fallback:
+                ok_error = (
+                    f"openai_beat: configured model {beat_model} unavailable; "
+                    f"used fallback {model_used}."
+                )
+                ok_hint = (
+                    f"Set OPENAI_BEAT_MODEL to a model this key can use "
+                    f"(verified fallback: {model_used})."
+                )
+            return ProviderPingResult(
+                provider="openai_beat",
+                configured=True,
+                ok=True,
+                model=model_used,
+                latency_ms=elapsed_ms,
+                error=ok_error,
+                hint=ok_hint,
+                key_prefix=key_shape.prefix,
+                key_length=key_shape.length,
+                key_chars_removed=key_shape.chars_removed,
+                key_well_formed=key_shape.well_formed,
+                model_requested=beat_model,
+                model_used=model_used,
+                model_fallback_used=used_fallback,
+            )
+    except Exception as exc:
+        elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+        return _failed_ping(
+            "openai_beat",
+            model=beat_model,
+            elapsed_ms=elapsed_ms,
+            exc=exc,
+            secret=effective_key,
+            key_shape=key_shape,
+            model_requested=beat_model,
+            timeout_budget_s=timeout_s,
         )

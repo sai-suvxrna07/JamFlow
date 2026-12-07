@@ -310,7 +310,7 @@ def test_beat_openai_success_compact_params_and_token_usage(
     assert body["response_format"]["type"] == "json_schema"
     assert body["response_format"]["json_schema"]["strict"] is True
     assert body["max_completion_tokens"] == 6144
-    assert body["reasoning_effort"] == "minimal"
+    assert body["reasoning_effort"] == "low"
     assert "max_tokens" not in body
     assert "temperature" not in body
     assert len(body["messages"][1]["content"]) < 3200
@@ -548,6 +548,8 @@ def test_ai_status_and_test_endpoints_minimal_tokens_and_redaction(
     assert results["openai"]["ok"] is True
     assert results["openai"]["model"] == "gpt-6-luna"
     assert results["openai"]["error"] is None
+    assert results["openai_beat"]["ok"] is True
+    assert results["openai_beat"]["model_requested"] == "gpt-6.2-sol"
     assert results["gemini"]["ok"] is False
     assert results["gemini"]["model"] == "gemini-3.5-flash-lite"
     assert "HTTP 403" in (results["gemini"]["error"] or "")
@@ -555,19 +557,28 @@ def test_ai_status_and_test_endpoints_minimal_tokens_and_redaction(
     assert fake_gemini not in test_resp.text
     assert fake_openai not in test_resp.text
 
-    # Verify minimal token caps on /api/ai/test pings
-    assert len(ping_payloads) == 2
-    openai_body = next(b for u, b in ping_payloads if "api.openai.com" in u)
+    # Cheap Luna ping + beat-shaped Sol probe + Gemini ping
+    assert len(ping_payloads) == 3
+    openai_bodies = [b for u, b in ping_payloads if "api.openai.com" in u]
+    assert len(openai_bodies) == 2
+    cheap_body = next(b for b in openai_bodies if b.get("max_completion_tokens") == 8)
+    beat_body = next(b for b in openai_bodies if b.get("max_completion_tokens") == 384)
     gemini_body = next(b for u, b in ping_payloads if "googleapis.com" in u)
-    assert openai_body["max_completion_tokens"] == 8
+    assert cheap_body["reasoning_effort"] == "none"
+    assert beat_body["model"] == "gpt-6.2-sol"
+    assert beat_body["reasoning_effort"] == "low"
+    assert beat_body["response_format"]["type"] == "json_schema"
+    assert beat_body["response_format"]["json_schema"]["strict"] is True
     assert gemini_body["generationConfig"]["maxOutputTokens"] == 8
 
     # /api/ai/status now reflects the test outcomes
     st1 = client.get("/api/ai/status").json()
     by_p = {p["provider"]: p for p in st1["providers"]}
     assert by_p["openai"]["last_ok"] is True
+    assert by_p["openai_beat"]["last_ok"] is True
     assert by_p["gemini"]["last_ok"] is False
     assert by_p["gemini"]["last_checked_at"] is not None
+    assert st1["last_beat_ok"] is True
 
 
 @pytest.mark.parametrize(
