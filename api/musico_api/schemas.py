@@ -295,9 +295,9 @@ class AiStatusResponse(BaseModel):
 class AiProviderTestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal[
-        "openai", "openai_beat", "gemini", "lyria", "elevenlabs", "suno", "all"
-    ] = "all"
+    provider: Literal["openai", "openai_beat", "gemini", "lyria", "elevenlabs", "suno", "all"] = (
+        "all"
+    )
 
 
 class AiProviderTestItem(BaseModel):

@@ -295,9 +295,7 @@ def _pick_ready_suno_clip(clips: list[dict[str, Any]]) -> dict[str, Any] | None:
             ready.append(clip)
     if ready:
         # Prefer complete over streaming when both exist.
-        complete = [
-            c for c in ready if str(c.get("status") or "").strip().lower() == "complete"
-        ]
+        complete = [c for c in ready if str(c.get("status") or "").strip().lower() == "complete"]
         return complete[0] if complete else ready[0]
     if clips and errors == len(clips):
         messages = [
@@ -566,9 +564,7 @@ class SunoMusicProvider:
             clips = _parse_suno_clip_list(data)
         elif isinstance(data, dict):
             if data.get("error"):
-                raise RuntimeError(
-                    sanitize_error_text(f"Suno API error: {data.get('error')}")
-                )
+                raise RuntimeError(sanitize_error_text(f"Suno API error: {data.get('error')}"))
             clips = _parse_suno_clip_list(data)
         else:
             raise ValueError("Suno API returned an unexpected generate payload.")
@@ -612,9 +608,7 @@ class SunoMusicProvider:
         )
 
     def _fetch_audio_bytes(self, client: httpx.Client, audio_url: str) -> tuple[bytes, str]:
-        safe_url = validate_suno_audio_url(
-            audio_url, allowed_hosts=self._allowed_audio_hosts
-        )
+        safe_url = validate_suno_audio_url(audio_url, allowed_hosts=self._allowed_audio_hosts)
         resp = client.get(safe_url, headers={"Accept": "audio/*,application/octet-stream,*/*"})
         resp.raise_for_status()
         audio_bytes = read_bounded_bytes(resp, max_bytes=self._max_bytes)
