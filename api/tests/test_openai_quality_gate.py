@@ -691,9 +691,10 @@ def test_beat_failure_persists_concrete_error_on_status(
     status = client.get("/api/ai/status").json()
     assert status["last_beat_ok"] is False
     assert status["last_beat_error"] is not None
-    assert "HTTP 400" in status["last_beat_error"] or "unsupported" in status[
-        "last_beat_error"
-    ].lower()
+    assert (
+        "HTTP 400" in status["last_beat_error"]
+        or "unsupported" in status["last_beat_error"].lower()
+    )
     by_p = {p["provider"]: p for p in status["providers"]}
     assert by_p["openai"]["last_ok"] is False
     assert by_p["openai_beat"]["last_ok"] is False
