@@ -73,11 +73,19 @@ class ProviderOutputError(ValueError):
         error_kind: str,
         finish_reason: str | None = None,
         parse_error_type: str | None = None,
+        detail: str | None = None,
+        max_output_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
+        completion_tokens: int | None = None,
     ) -> None:
         super().__init__(message)
         self.error_kind = error_kind
         self.finish_reason = finish_reason
         self.parse_error_type = parse_error_type
+        self.detail = detail
+        self.max_output_tokens = max_output_tokens
+        self.reasoning_tokens = reasoning_tokens
+        self.completion_tokens = completion_tokens
 
 
 _STATUS_HINTS: dict[int, str] = {
@@ -147,7 +155,8 @@ def _openai_reasoning_effort(model_lower: str) -> str | None:
     """Pick a Chat Completions reasoning_effort compatible with the model family.
 
     - gpt-6-luna supports `none` (required for predictable cheap JSON / pings).
-    - gpt-6.2-sol (and other sol/astra/terra) reject `none`; use `low`.
+    - gpt-6.2-sol (and other sol/astra/terra) reject `none`; use `minimal` so
+      reasoning tokens do not exhaust max_completion_tokens before JSON content.
       Docs: https://developers.openai.com/api/docs/models/gpt-6.2-sol
     - Legacy gpt-4o / gpt-4.1 do not take reasoning_effort.
     """
@@ -155,8 +164,33 @@ def _openai_reasoning_effort(model_lower: str) -> str | None:
         return None
     # Flagship / balanced reasoning models reject reasoning_effort=none.
     if any(tag in model_lower for tag in ("-sol", "-astra", "-terra")):
-        return "low"
+        return "minimal"
     return "none"
+
+
+def format_empty_content_detail(
+    *,
+    finish_reason: str | None,
+    reasoning_tokens: int | None,
+    completion_tokens: int | None,
+    max_output_tokens: int | None,
+    refusal: bool = False,
+) -> str:
+    """Build a compact, user-safe empty-content diagnostic fragment."""
+    parts: list[str] = []
+    if refusal:
+        parts.append("refusal")
+    if finish_reason:
+        parts.append(f"finish_reason={_normalize_safe_reason_token(finish_reason)}")
+    if reasoning_tokens is not None and max_output_tokens is not None and max_output_tokens > 0:
+        parts.append(f"reasoning_tokens={int(reasoning_tokens)}/{int(max_output_tokens)}")
+    elif reasoning_tokens is not None:
+        parts.append(f"reasoning_tokens={int(reasoning_tokens)}")
+    if completion_tokens is not None and max_output_tokens is not None:
+        parts.append(f"completion_tokens={int(completion_tokens)}/{int(max_output_tokens)}")
+    elif completion_tokens is not None:
+        parts.append(f"completion_tokens={int(completion_tokens)}")
+    return ", ".join(parts)
 
 
 def build_openai_chat_payload(
@@ -185,9 +219,15 @@ def build_openai_chat_payload(
     effort = (
         reasoning_effort if reasoning_effort is not None else _openai_reasoning_effort(model_lower)
     )
-    if effort is not None:
+    # Legacy gpt-4.x reject reasoning_effort even if a caller forces "minimal"/"low".
+    supports_reasoning_effort = model_lower.startswith(("gpt-6", "gpt-5", "o1", "o3", "o4"))
+    if effort is not None and supports_reasoning_effort:
         payload["reasoning_effort"] = effort
-    elif not model_lower.startswith(("o1", "o3", "o4")) and temperature is not None:
+    elif (
+        not supports_reasoning_effort
+        and not model_lower.startswith(("o1", "o3", "o4"))
+        and temperature is not None
+    ):
         payload["temperature"] = temperature
     return payload
 
@@ -201,19 +241,25 @@ def _normalize_safe_reason_token(raw: object, default: str = "UNKNOWN") -> str:
     return default
 
 
-def _build_gemini_thinking_config(model_lower: str) -> dict[str, Any] | None:
+def _build_gemini_thinking_config(
+    model_lower: str,
+    *,
+    prefer_minimal: bool = False,
+) -> dict[str, Any] | None:
     """Return a minimal thinkingConfig for thinking-capable Gemini models.
 
     Gemini counts thinking tokens against maxOutputTokens, so default dynamic thinking
     can truncate structured JSON output. Gemini 3.x/4.x use thinkingLevel, Gemini 2.5
     uses thinkingBudget (rejecting thinkingLevel), and older 1.5/2.0 models reject
-    thinkingConfig altogether.
+    thinkingConfig altogether. Beat/fill passes prefer_minimal=True to keep budget for JSON.
     """
     if _GEMINI_V3_MINIMAL_THINKING_RE.match(model_lower):
         return {"thinkingLevel": "MINIMAL"}
     if _GEMINI_V3_PLUS_RE.match(model_lower):
-        return {"thinkingLevel": "LOW"}
+        return {"thinkingLevel": "MINIMAL" if prefer_minimal else "LOW"}
     if _GEMINI_V25_RE.match(model_lower):
+        if prefer_minimal:
+            return {"thinkingBudget": 0}
         if "-pro" in model_lower:
             return {"thinkingBudget": 128}
         return {"thinkingBudget": 0}
@@ -226,6 +272,7 @@ def build_gemini_generation_config(
     max_output_tokens: int,
     temperature: float | None = None,
     response_mime_type: str | None = None,
+    prefer_minimal_thinking: bool = False,
 ) -> dict[str, Any]:
     """Build a Gemini generationConfig compatible with Gemini 3.x/4.x and legacy 2.x models."""
     model_lower = model.strip().lower().removeprefix("models/")
@@ -233,7 +280,9 @@ def build_gemini_generation_config(
     config: dict[str, Any] = {"maxOutputTokens": bounded_tokens}
     if response_mime_type is not None:
         config["responseMimeType"] = response_mime_type
-    thinking_cfg = _build_gemini_thinking_config(model_lower)
+    thinking_cfg = _build_gemini_thinking_config(
+        model_lower, prefer_minimal=prefer_minimal_thinking
+    )
     if thinking_cfg is not None:
         config["thinkingConfig"] = thinking_cfg
     # Gemini 3.x+ deprecates temperature/top_p/top_k and can reject them with 400 INVALID_ARGUMENT.
@@ -299,11 +348,21 @@ def extract_gemini_response_text(
 
     combined = "".join(text_chunks)
 
+    usage_meta = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+    thoughts_tokens = (
+        int(usage_meta.get("thoughtsTokenCount") or 0) if isinstance(usage_meta, dict) else 0
+    )
+    candidates_tokens = (
+        int(usage_meta.get("candidatesTokenCount") or 0) if isinstance(usage_meta, dict) else 0
+    )
+
     if require_complete and finish_reason == "MAX_TOKENS":
         raise ProviderOutputError(
             "Gemini output truncated at maxOutputTokens (finishReason=MAX_TOKENS).",
             error_kind="truncated",
             finish_reason="MAX_TOKENS",
+            reasoning_tokens=thoughts_tokens or None,
+            completion_tokens=candidates_tokens or None,
         )
 
     if not combined.strip():
@@ -312,6 +371,8 @@ def extract_gemini_response_text(
                 "Gemini output empty/truncated at maxOutputTokens (finishReason=MAX_TOKENS).",
                 error_kind="truncated",
                 finish_reason="MAX_TOKENS",
+                reasoning_tokens=thoughts_tokens or None,
+                completion_tokens=candidates_tokens or None,
             )
         if finish_reason is not None and finish_reason not in {"STOP", "FINISH_REASON_UNSPECIFIED"}:
             raise ProviderOutputError(
@@ -737,12 +798,46 @@ def describe_provider_error(
         if output_err.error_kind == "truncated":
             reason = _normalize_safe_reason_token(output_err.finish_reason, default="MAX_TOKENS")
             hint = "Response hit maxOutputTokens before completing JSON."
+            detail = output_err.detail
+            if not detail:
+                detail = format_empty_content_detail(
+                    finish_reason=reason,
+                    reasoning_tokens=output_err.reasoning_tokens,
+                    completion_tokens=output_err.completion_tokens,
+                    max_output_tokens=output_err.max_output_tokens,
+                )
+            suffix = f" ({detail})" if detail else ""
             return ProviderErrorDetail(
-                summary=f"{label}: output truncated (finishReason={reason}) — {hint}",
+                summary=f"{label}: output truncated (finishReason={reason}){suffix} — {hint}",
                 http_status=None,
                 error_type="output_truncated",
                 error_code=reason,
-                error_message=None,
+                error_message=detail or None,
+                hint=hint,
+            )
+        if output_err.error_kind in {"empty_output", "refusal"}:
+            default_reason = "EMPTY" if output_err.error_kind == "empty_output" else "REFUSAL"
+            reason = _normalize_safe_reason_token(output_err.finish_reason, default=default_reason)
+            detail = output_err.detail or format_empty_content_detail(
+                finish_reason=output_err.finish_reason,
+                reasoning_tokens=output_err.reasoning_tokens,
+                completion_tokens=output_err.completion_tokens,
+                max_output_tokens=output_err.max_output_tokens,
+                refusal=output_err.error_kind == "refusal",
+            )
+            if not detail:
+                detail = f"finish_reason={reason}"
+            hint = (
+                "Model refused to produce beat JSON."
+                if output_err.error_kind == "refusal"
+                else "Empty content (often reasoning tokens exhausted max_completion_tokens)."
+            )
+            return ProviderErrorDetail(
+                summary=f"{label}: empty content: {detail} — {hint}",
+                http_status=None,
+                error_type=output_err.error_kind,
+                error_code=reason,
+                error_message=detail,
                 hint=hint,
             )
         if output_err.error_kind == "empty_candidates":

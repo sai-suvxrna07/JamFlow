@@ -288,6 +288,7 @@ def test_beat_openai_success_compact_params_and_token_usage(
         "prompt_tokens": 295,
         "completion_tokens": 180,
         "total_tokens": 475,
+        "reasoning_tokens": 0,
     }
     assert len(data["parts"]) == 6
     preset_ids = {p["instrument_json"]["presetId"] for p in data["parts"]}
@@ -308,8 +309,8 @@ def test_beat_openai_success_compact_params_and_token_usage(
     assert body["model"] == "gpt-6.2-sol"
     assert body["response_format"]["type"] == "json_schema"
     assert body["response_format"]["json_schema"]["strict"] is True
-    assert body["max_completion_tokens"] == 2048
-    assert body["reasoning_effort"] == "low"
+    assert body["max_completion_tokens"] == 6144
+    assert body["reasoning_effort"] == "minimal"
     assert "max_tokens" not in body
     assert "temperature" not in body
     assert len(body["messages"][1]["content"]) < 3200
@@ -367,6 +368,7 @@ def test_beat_cross_provider_failover_openai_to_gemini_on_rate_limit(
         "prompt_tokens": 280,
         "completion_tokens": 190,
         "total_tokens": 470,
+        "reasoning_tokens": 0,
     }
     assert any("failed over to gemini:gemini-3.5-flash-lite" in w for w in data["warnings"])
 
@@ -374,7 +376,7 @@ def test_beat_cross_provider_failover_openai_to_gemini_on_rate_limit(
     gbody = gemini_payloads[0]
     assert "systemInstruction" in gbody
     assert gbody["generationConfig"]["responseMimeType"] == "application/json"
-    assert gbody["generationConfig"]["maxOutputTokens"] == 2048
+    assert gbody["generationConfig"]["maxOutputTokens"] == 6144
     assert gbody["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
     assert "temperature" not in gbody["generationConfig"]
 
@@ -1584,12 +1586,13 @@ def test_beat_gemini_fenced_json_and_thought_parts_parsed_reliably(
         "prompt_tokens": 310,
         "completion_tokens": 250,
         "total_tokens": 560,
+        "reasoning_tokens": 40,
     }
     assert len(data["parts"]) == 6
     assert len(captured_payloads) == 1
     gen_cfg = captured_payloads[0]["generationConfig"]
     assert gen_cfg["responseMimeType"] == "application/json"
-    assert gen_cfg["maxOutputTokens"] == 2048
+    assert gen_cfg["maxOutputTokens"] == 6144
     assert gen_cfg["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
 
 
@@ -1638,14 +1641,15 @@ def test_beat_gemini_truncated_max_tokens_falls_back_with_finish_reason(
             "genre": "trap",
             "key": "C minor",
             "bpm": 92,
-            "bars": 4,
+            "bars": 2,
+            "song_bars": 4,
             "include_bass": True,
-            "include_melody": True,
+            "include_melody": False,
         },
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert calls == 1  # Does not waste a retry when Gemini already hit MAX_TOKENS
+    assert calls == 2  # Retries once with a larger maxOutputTokens budget
     assert data["provider"] == "rule-based-fallback"
     assert data["used_fallback"] is True
     reason = data["fallback_reason"] or ""
@@ -1756,3 +1760,229 @@ def test_beat_gemini_malformed_json_reports_parse_error_type_no_leaks(
     serialized = json.dumps(data)
     assert fake_gemini not in serialized
     assert "SECRET_PROMPT_MARKER_9914" not in serialized
+
+
+def test_beat_openai_empty_content_length_retries_then_surfaces_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """finish_reason=length + reasoning tokens: empty content, retry, then fallback."""
+    fake_openai = _fake_openai_key("EmptyLength99")
+    client, _db = _make_client(
+        monkeypatch,
+        llm_provider="auto",
+        openai_api_key=fake_openai,
+        gemini_api_key=None,
+    )
+    captured_budgets: list[int] = []
+    calls = 0
+
+    def _handler(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body = kwargs.get("json") or {}
+        captured_budgets.append(int(body.get("max_completion_tokens") or 0))
+        request = httpx.Request("POST", url)
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": "", "refusal": None},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 400,
+                    "completion_tokens": 2048,
+                    "total_tokens": 2448,
+                    "completion_tokens_details": {"reasoning_tokens": 2000},
+                },
+            },
+        )
+
+    _patch_external_post(monkeypatch, _handler)
+
+    resp = client.post(
+        "/api/ai/beat",
+        json={
+            "prompt": "PRIVATE_EMPTY_MARKER dark late night trap loop",
+            "genre": "trap",
+            "key": "C minor",
+            "bpm": 92,
+            "bars": 2,
+            "song_bars": 4,
+            "include_bass": True,
+            "include_melody": False,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["provider"] == "rule-based-fallback"
+    assert data["used_fallback"] is True
+    reason = data["fallback_reason"] or ""
+    assert "openai:" in reason
+    assert "empty content" in reason
+    assert "finish_reason=LENGTH" in reason
+    assert "reasoning_tokens=2000/" in reason
+    assert calls == 2
+    assert captured_budgets[0] == 6144
+    assert captured_budgets[1] == 8192
+    assert fake_openai not in json.dumps(data)
+    assert "PRIVATE_EMPTY_MARKER" not in json.dumps(data)
+
+
+def test_beat_openai_empty_then_success_on_retry_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EmptyContentError on first call recovers when retry uses the larger token budget."""
+    client, _db = _make_client(
+        monkeypatch,
+        llm_provider="openai",
+        openai_api_key=_fake_openai_key("RetryBudget"),
+        gemini_api_key=None,
+    )
+    calls = 0
+    budgets: list[int] = []
+
+    def _handler(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body = kwargs.get("json") or {}
+        budgets.append(int(body.get("max_completion_tokens") or 0))
+        request = httpx.Request("POST", url)
+        if calls == 1:
+            return httpx.Response(
+                200,
+                request=request,
+                json={
+                    "choices": [{"finish_reason": "length", "message": {"content": ""}}],
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 2048,
+                        "total_tokens": 2058,
+                        "completion_tokens_details": {"reasoning_tokens": 2040},
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": _compact_ai_beat_json()},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 400,
+                    "total_tokens": 412,
+                    "completion_tokens_details": {"reasoning_tokens": 40},
+                },
+            },
+        )
+
+    _patch_external_post(monkeypatch, _handler)
+    resp = client.post(
+        "/api/ai/beat",
+        json={
+            "prompt": "trap drums and 808",
+            "genre": "trap",
+            "key": "C minor",
+            "bpm": 140,
+            "bars": 2,
+            "song_bars": 4,
+            "include_bass": True,
+            "include_melody": False,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["provider"].startswith("openai:")
+    assert data["used_fallback"] is False
+    assert calls == 2
+    assert budgets[0] == 6144
+    assert budgets[1] == 8192
+    assert data["usage"]["reasoning_tokens"] == 2080  # 2040 + 40 accumulated
+
+
+def test_beat_openai_refusal_surfaces_in_fallback_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _db = _make_client(
+        monkeypatch,
+        llm_provider="auto",
+        openai_api_key=_fake_openai_key("RefusalCase"),
+        gemini_api_key=None,
+    )
+
+    def _handler(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        del kwargs
+        request = httpx.Request("POST", url)
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": None, "refusal": "Can't assist with that."},
+                    }
+                ],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 12, "total_tokens": 21},
+            },
+        )
+
+    _patch_external_post(monkeypatch, _handler)
+    resp = client.post(
+        "/api/ai/beat",
+        json={"prompt": "make a beat", "genre": "trap", "key": "C minor", "bpm": 120, "bars": 2},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["used_fallback"] is True
+    reason = data["fallback_reason"] or ""
+    assert "empty content" in reason
+    assert "refusal" in reason
+    assert "Can't assist" not in reason  # never leak model refusal prose
+
+
+def test_full_song_prompt_asks_for_empty_arrangement_server_side_expand() -> None:
+    req = BeatFillRequest(
+        mode="beat",
+        prompt="late night trap song",
+        genre="trap",
+        key="C minor",
+        bpm=92,
+        bars=4,
+        time_signature="4/4",
+        scale_lock=True,
+        target_roles=["drums", "bass", "chords", "lead"],
+        song_bars=48,
+    )
+    prompt = _build_beat_fill_prompt(req)
+    assert "return []" in prompt
+    assert "server expands" in prompt.lower() or "server expands" in prompt
+
+
+def test_role_generation_chunks_split_rhythm_and_color() -> None:
+    from musico_api.providers.beat_fill import _role_generation_chunks, _should_chunk_beat_request
+
+    chunks = _role_generation_chunks(["drums", "bass", "chords", "lead", "pad"])
+    assert chunks[0] == ["drums", "bass"]
+    assert ["chords", "lead"] in chunks or chunks[1] == ["chords", "lead"]
+    req = BeatFillRequest(
+        mode="beat",
+        prompt="x",
+        genre="trap",
+        key="C minor",
+        bpm=100,
+        bars=4,
+        time_signature="4/4",
+        scale_lock=True,
+        target_roles=["drums", "bass", "chords", "lead"],
+        song_bars=48,
+    )
+    assert _should_chunk_beat_request(req) is True

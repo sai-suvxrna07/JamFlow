@@ -507,7 +507,7 @@ def test_payload_builders_support_both_current_and_legacy_models() -> None:
         temperature=0.7,
     )
     assert gpt_sol["max_completion_tokens"] == 16
-    assert gpt_sol["reasoning_effort"] == "low"
+    assert gpt_sol["reasoning_effort"] == "minimal"
     assert "temperature" not in gpt_sol
 
     gpt4 = build_openai_chat_payload(
@@ -515,6 +515,7 @@ def test_payload_builders_support_both_current_and_legacy_models() -> None:
         messages=[{"role": "user", "content": "hi"}],
         max_tokens=16,
         temperature=0.7,
+        reasoning_effort="minimal",  # forced effort must not leak onto legacy models
     )
     assert gpt4["max_completion_tokens"] == 16
     assert gpt4["temperature"] == pytest.approx(0.7)
@@ -539,6 +540,12 @@ def test_payload_builders_support_both_current_and_legacy_models() -> None:
         "maxOutputTokens": MAX_LLM_OUTPUT_TOKENS,
         "thinkingConfig": {"thinkingLevel": "LOW"},
     }
+    gem3_pro_min = build_gemini_generation_config(
+        "gemini-3.1-pro",
+        max_output_tokens=8192,
+        prefer_minimal_thinking=True,
+    )
+    assert gem3_pro_min["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
 
     gem25 = build_gemini_generation_config(
         "gemini-2.5-flash-lite", max_output_tokens=16, temperature=0.7
@@ -632,6 +639,24 @@ def test_extract_gemini_response_text_and_diagnostics() -> None:
     thought_detail = describe_provider_error("gemini", thought_exc.value)
     assert thought_detail.error_type == "no_text_part"
     assert "THOUGHT_ONLY" in thought_detail.summary
+
+
+def test_describe_provider_error_empty_content_includes_usage_detail() -> None:
+    err = ProviderOutputError(
+        "OpenAI returned empty beat JSON.",
+        error_kind="empty_output",
+        parse_error_type="EmptyContentError",
+        finish_reason="length",
+        detail="finish_reason=LENGTH, reasoning_tokens=2000/2048, completion_tokens=2048/2048",
+        max_output_tokens=2048,
+        reasoning_tokens=2000,
+        completion_tokens=2048,
+    )
+    detail = describe_provider_error("openai:gpt-6.2-sol", err)
+    assert detail.error_type == "empty_output"
+    assert "empty content:" in detail.summary
+    assert "finish_reason=LENGTH" in detail.summary
+    assert "reasoning_tokens=2000/2048" in detail.summary
 
 
 def test_describe_provider_error_additional_shapes_and_edge_cases() -> None:

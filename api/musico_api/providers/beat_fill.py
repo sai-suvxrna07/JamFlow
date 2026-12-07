@@ -30,11 +30,13 @@ from musico_api.providers.presets_catalog import (
     pick_preset_for_role,
 )
 from musico_api.providers.provider_status import (
+    MAX_LLM_OUTPUT_TOKENS,
     ProviderOutputError,
     build_gemini_generation_config,
     build_openai_chat_payload,
     build_provider_client,
     extract_gemini_response_text,
+    format_empty_content_detail,
     openai_chat_completion_with_fallback,
     read_bounded_json,
     sanitize_error_text,
@@ -747,9 +749,10 @@ def _build_beat_fill_prompt(req: BeatFillRequest, retry_feedback: str | None = N
         "[{name,bars,active_roles,variation}]."
     )
     if req.mode == "beat" and req.song_bars >= 16:
+        # Keep LLM JSON small: server expands Intro/Verse/Hook/Beat Switch/Outro from the motif.
         lines.append(
-            f"Arrangement:{req.song_bars} bars with distinct Intro/Verse/Hook/Beat Switch/Outro; "
-            "vary active_roles and variation per section."
+            f"Arrangement: return [] — server expands a {req.song_bars}-bar "
+            "Intro/Verse/Hook/Beat Switch/Outro form from this motif."
         )
     else:
         lines.append("Arrangement: return [] when not building a full-song form.")
@@ -769,12 +772,22 @@ def _extract_openai_usage(data: dict[str, Any]) -> TokenUsage | None:
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
     completion_tokens = int(usage.get("completion_tokens") or 0)
     total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
-    if prompt_tokens == 0 and completion_tokens == 0 and total_tokens == 0:
+    details = usage.get("completion_tokens_details")
+    reasoning_tokens = 0
+    if isinstance(details, dict):
+        reasoning_tokens = int(details.get("reasoning_tokens") or 0)
+    if (
+        prompt_tokens == 0
+        and completion_tokens == 0
+        and total_tokens == 0
+        and reasoning_tokens == 0
+    ):
         return None
     return TokenUsage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
+        reasoning_tokens=reasoning_tokens,
     )
 
 
@@ -793,7 +806,44 @@ def _extract_gemini_usage(data: dict[str, Any]) -> TokenUsage | None:
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
+        reasoning_tokens=thoughts_tokens,
     )
+
+
+def _beat_output_token_budget(
+    settings: Settings,
+    req: BeatFillRequest,
+    *,
+    retry: bool = False,
+) -> int:
+    """Pick max completion / output tokens for a beat or fill call."""
+    base = int(settings.llm_max_output_tokens_beat)
+    if retry:
+        return MAX_LLM_OUTPUT_TOKENS
+    if req.mode == "fill":
+        return max(1, min(base, 4096, MAX_LLM_OUTPUT_TOKENS))
+    # Full songs and dense role sets get the full configured budget (capped at hard max).
+    return max(1, min(max(base, 6144), MAX_LLM_OUTPUT_TOKENS))
+
+
+def _role_generation_chunks(roles: list[str]) -> list[list[str]]:
+    """Split dense multi-role songs into smaller LLM calls (rhythm, then color)."""
+    ordered = list(dict.fromkeys(roles))
+    if len(ordered) <= 3:
+        return [ordered]
+    rhythm = [r for r in ordered if r in ("drums", "bass")]
+    color = [r for r in ordered if r not in ("drums", "bass")]
+    chunks: list[list[str]] = []
+    if rhythm:
+        chunks.append(rhythm)
+    for idx in range(0, len(color), 2):
+        chunks.append(color[idx : idx + 2])
+    return chunks or [ordered]
+
+
+def _should_chunk_beat_request(req: BeatFillRequest) -> bool:
+    roles = list(dict.fromkeys(req.target_roles or []))
+    return req.mode == "beat" and req.song_bars >= 16 and len(roles) >= 4
 
 
 def _estimate_cost(provider_name: str, attempts: int, usage: TokenUsage | None) -> float:
@@ -810,6 +860,68 @@ def _estimate_cost(provider_name: str, attempts: int, usage: TokenUsage | None) 
 
 _NON_RETRYABLE_STATUS_CODES = frozenset({400, 401, 403, 404})
 _MAX_PROVIDER_ATTEMPTS = 2
+_RETRYABLE_OUTPUT_KINDS = frozenset({"empty_output", "refusal", "truncated"})
+
+
+def _openai_message_content_or_raise(
+    data: dict[str, Any],
+    *,
+    usage: TokenUsage | None,
+    max_output_tokens: int,
+) -> str:
+    """Return non-empty assistant content or raise a diagnostic EmptyContentError."""
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ProviderOutputError(
+            "OpenAI returned no choices.",
+            error_kind="empty_output",
+            parse_error_type="EmptyContentError",
+            finish_reason="NO_CHOICES",
+            max_output_tokens=max_output_tokens,
+        )
+    choice = choices[0] if isinstance(choices[0], dict) else {}
+    raw_finish = choice.get("finish_reason")
+    finish_reason = (
+        str(raw_finish).strip() if isinstance(raw_finish, str) and raw_finish.strip() else None
+    )
+    message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    refusal_raw = message.get("refusal") if isinstance(message, dict) else None
+    refusal = (
+        str(refusal_raw).strip() if isinstance(refusal_raw, str) and refusal_raw.strip() else None
+    )
+    content = message.get("content") if isinstance(message, dict) else None
+    reasoning_tokens = usage.reasoning_tokens if usage is not None else None
+    completion_tokens = usage.completion_tokens if usage is not None else None
+    detail = format_empty_content_detail(
+        finish_reason=finish_reason,
+        reasoning_tokens=reasoning_tokens,
+        completion_tokens=completion_tokens,
+        max_output_tokens=max_output_tokens,
+        refusal=bool(refusal),
+    )
+    if refusal:
+        raise ProviderOutputError(
+            f"OpenAI refused beat JSON ({detail or 'refusal'}).",
+            error_kind="refusal",
+            parse_error_type="EmptyContentError",
+            finish_reason=finish_reason or "REFUSAL",
+            detail=detail or "refusal",
+            max_output_tokens=max_output_tokens,
+            reasoning_tokens=reasoning_tokens,
+            completion_tokens=completion_tokens,
+        )
+    if not content or not str(content).strip():
+        raise ProviderOutputError(
+            f"OpenAI returned empty beat JSON ({detail or 'empty content'}).",
+            error_kind="empty_output",
+            parse_error_type="EmptyContentError",
+            finish_reason=finish_reason or "EMPTY",
+            detail=detail or "empty content",
+            max_output_tokens=max_output_tokens,
+            reasoning_tokens=reasoning_tokens,
+            completion_tokens=completion_tokens,
+        )
+    return str(content)
 
 
 class OpenAIBeatFillProvider:
@@ -826,25 +938,31 @@ class OpenAIBeatFillProvider:
         if not api_key:
             raise RuntimeError("OPENAI_API_KEY is not configured.")
         last_err: Exception | None = None
+        accum_usage: TokenUsage | None = None
         for attempt in range(_MAX_PROVIDER_ATTEMPTS):
+            is_retry = attempt > 0
+            max_tokens = _beat_output_token_budget(self.settings, req, retry=is_retry)
+            # Fills and empty-content retries use the lowest allowed Sol effort.
+            reasoning_effort = "minimal"
             try:
                 with build_provider_client(
                     self.settings.openai_beat_timeout_s,
                     max_timeout_s=60.0,
                 ) as client:
 
-                    def _payload(model: str) -> dict:
+                    def _payload(model: str, *, _max=max_tokens, _effort=reasoning_effort) -> dict:
                         return build_openai_chat_payload(
                             model,
                             messages=[
                                 {"role": "system", "content": _BEAT_FILL_SYSTEM_PROMPT},
                                 {"role": "user", "content": prompt},
                             ],
-                            max_tokens=self.settings.llm_max_output_tokens_beat,
+                            max_tokens=_max,
                             temperature=self.settings.llm_temperature,
                             response_format=openai_strict_response_format(
                                 "beat_fill", BEAT_FILL_JSON_SCHEMA
                             ),
+                            reasoning_effort=_effort,
                         )
 
                     # On timeout / model-not-found: retry Sol once, then Luna, then gpt-4.1-mini.
@@ -870,25 +988,40 @@ class OpenAIBeatFillProvider:
                             model_used,
                         )
                     data = read_bounded_json(resp)
-                    self.last_token_usage = _extract_openai_usage(data)
-                    if self.last_token_usage is not None:
+                    call_usage = _extract_openai_usage(data)
+                    if call_usage is not None:
+                        accum_usage = (
+                            call_usage if accum_usage is None else accum_usage + call_usage
+                        )
+                    self.last_token_usage = accum_usage
+                    if call_usage is not None:
                         logger.info(
-                            "OpenAI %s (%s) tokens: prompt=%d completion=%d total=%d",
+                            "OpenAI %s (%s) tokens: prompt=%d completion=%d reasoning=%d total=%d",
                             req.mode,
                             model_used,
-                            self.last_token_usage.prompt_tokens,
-                            self.last_token_usage.completion_tokens,
-                            self.last_token_usage.total_tokens,
+                            call_usage.prompt_tokens,
+                            call_usage.completion_tokens,
+                            call_usage.reasoning_tokens,
+                            call_usage.total_tokens,
                         )
-                    content = data["choices"][0]["message"]["content"]
-                    if not content or not str(content).strip():
-                        raise ProviderOutputError(
-                            "OpenAI returned empty beat JSON.",
-                            error_kind="empty_output",
-                            parse_error_type="EmptyContentError",
-                        )
-                    return str(content)
-            except ProviderOutputError:
+                    return _openai_message_content_or_raise(
+                        data,
+                        usage=call_usage,
+                        max_output_tokens=max_tokens,
+                    )
+            except ProviderOutputError as exc:
+                last_err = exc
+                if (
+                    exc.error_kind in _RETRYABLE_OUTPUT_KINDS
+                    and attempt < _MAX_PROVIDER_ATTEMPTS - 1
+                ):
+                    logger.warning(
+                        "OpenAI %s empty/truncated output (%s); retrying with larger budget",
+                        req.mode,
+                        exc.detail or exc.finish_reason or exc.error_kind,
+                    )
+                    time.sleep(0.2)
+                    continue
                 raise
             except httpx.TimeoutException as exc:
                 # openai_chat_completion_with_fallback already retried once + tried faster models.
@@ -904,6 +1037,8 @@ class OpenAIBeatFillProvider:
                 last_err = exc
                 if attempt < _MAX_PROVIDER_ATTEMPTS - 1:
                     time.sleep(0.25 * (2**attempt))
+        if isinstance(last_err, ProviderOutputError):
+            raise last_err
         detail = summarize_provider_error(
             self.name,
             last_err or RuntimeError("unknown OpenAI beat/fill failure"),
@@ -927,7 +1062,10 @@ class GeminiBeatFillProvider:
             f"{self.settings.gemini_model}:generateContent"
         )
         last_err: Exception | None = None
+        accum_usage: TokenUsage | None = None
         for attempt in range(_MAX_PROVIDER_ATTEMPTS):
+            is_retry = attempt > 0
+            max_tokens = _beat_output_token_budget(self.settings, req, retry=is_retry)
             try:
                 with build_provider_client(self.settings.external_request_timeout_s) as client:
                     resp = client.post(
@@ -938,26 +1076,60 @@ class GeminiBeatFillProvider:
                             "contents": [{"parts": [{"text": prompt}]}],
                             "generationConfig": build_gemini_generation_config(
                                 self.settings.gemini_model,
-                                max_output_tokens=self.settings.llm_max_output_tokens_beat,
+                                max_output_tokens=max_tokens,
                                 temperature=self.settings.llm_temperature,
                                 response_mime_type="application/json",
+                                prefer_minimal_thinking=True,
                             ),
                         },
                     )
                     resp.raise_for_status()
                     data = read_bounded_json(resp)
-                    self.last_token_usage = _extract_gemini_usage(data)
-                    if self.last_token_usage is not None:
+                    call_usage = _extract_gemini_usage(data)
+                    if call_usage is not None:
+                        accum_usage = (
+                            call_usage if accum_usage is None else accum_usage + call_usage
+                        )
+                    self.last_token_usage = accum_usage
+                    if call_usage is not None:
                         logger.info(
-                            "Gemini %s (%s) tokens: prompt=%d completion=%d total=%d",
+                            "Gemini %s (%s) tokens: prompt=%d completion=%d thoughts=%d total=%d",
                             req.mode,
                             self.settings.gemini_model,
-                            self.last_token_usage.prompt_tokens,
-                            self.last_token_usage.completion_tokens,
-                            self.last_token_usage.total_tokens,
+                            call_usage.prompt_tokens,
+                            call_usage.completion_tokens,
+                            call_usage.reasoning_tokens,
+                            call_usage.total_tokens,
                         )
-                    return extract_gemini_response_text(data, require_complete=True)
-            except ProviderOutputError:
+                    try:
+                        return extract_gemini_response_text(data, require_complete=True)
+                    except ProviderOutputError as exc:
+                        # Attach the token budget used for this attempt into diagnostics.
+                        if exc.max_output_tokens is None:
+                            exc.max_output_tokens = max_tokens
+                        if exc.detail is None and exc.error_kind == "truncated":
+                            exc.detail = format_empty_content_detail(
+                                finish_reason=exc.finish_reason,
+                                reasoning_tokens=exc.reasoning_tokens
+                                or (call_usage.reasoning_tokens if call_usage else None),
+                                completion_tokens=exc.completion_tokens
+                                or (call_usage.completion_tokens if call_usage else None),
+                                max_output_tokens=max_tokens,
+                            )
+                        raise
+            except ProviderOutputError as exc:
+                last_err = exc
+                if (
+                    exc.error_kind in _RETRYABLE_OUTPUT_KINDS
+                    and attempt < _MAX_PROVIDER_ATTEMPTS - 1
+                ):
+                    logger.warning(
+                        "Gemini %s truncated/empty (%s); retrying with larger maxOutputTokens",
+                        req.mode,
+                        exc.finish_reason or exc.error_kind,
+                    )
+                    time.sleep(0.25)
+                    continue
                 raise
             except httpx.HTTPStatusError as exc:
                 last_err = exc
@@ -969,6 +1141,8 @@ class GeminiBeatFillProvider:
                 last_err = exc
                 if attempt < _MAX_PROVIDER_ATTEMPTS - 1:
                     time.sleep(0.4 * (2**attempt))
+        if isinstance(last_err, ProviderOutputError):
+            raise last_err
         raise RuntimeError(
             f"Gemini beat/fill request failed: {sanitize_error_text(str(last_err))}"
         ) from last_err
@@ -1932,6 +2106,30 @@ class BeatFillService:
 
     def generate(self, req: BeatFillRequest) -> BeatFillResult:
         start_ns = time.monotonic_ns()
+        skip_quality_gate = _is_fallback_provider_name(self.provider.name)
+        try:
+            return self._generate_single(req, start_ns=start_ns)
+        except ProviderOutputError as exc:
+            # After provider-level empty/truncated retries, try smaller role chunks once.
+            if (
+                not skip_quality_gate
+                and exc.error_kind in _RETRYABLE_OUTPUT_KINDS
+                and _should_chunk_beat_request(req)
+            ):
+                logger.warning(
+                    "Single-call beat hit %s; retrying as role chunks",
+                    exc.error_kind,
+                )
+                return self._generate_chunked(req, start_ns=start_ns)
+            raise
+
+    def _generate_single(
+        self,
+        req: BeatFillRequest,
+        *,
+        start_ns: int | None = None,
+    ) -> BeatFillResult:
+        started = time.monotonic_ns() if start_ns is None else start_ns
         scale_pcs = _scale_pcs_for_request(req)
         feedback: str | None = None
         last_err: Exception | None = None
@@ -1939,7 +2137,10 @@ class BeatFillService:
         skip_quality_gate = _is_fallback_provider_name(self.provider.name)
 
         for attempt in range(1, self.max_attempts + 1):
-            raw = self.provider.generate_raw_json(req, retry_feedback=feedback)
+            try:
+                raw = self.provider.generate_raw_json(req, retry_feedback=feedback)
+            except ProviderOutputError:
+                raise
             call_usage = getattr(self.provider, "last_token_usage", None)
             if isinstance(call_usage, TokenUsage):
                 accum_usage = call_usage if accum_usage is None else accum_usage + call_usage
@@ -1962,7 +2163,7 @@ class BeatFillService:
                         song_bars=req.song_bars,
                         target_roles=req.target_roles,
                     )
-                latency_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+                latency_ms = int((time.monotonic_ns() - started) / 1_000_000)
                 cost = _estimate_cost(self.provider.name, attempt, accum_usage)
                 return BeatFillResult(
                     pattern_name=normalized["pattern_name"],
@@ -1989,6 +2190,132 @@ class BeatFillService:
             f"AI {req.mode} failed schema/quality validation after "
             f"{self.max_attempts} attempts: {last_err}"
         ) from last_err
+
+    def _generate_chunked(self, req: BeatFillRequest, *, start_ns: int) -> BeatFillResult:
+        """Generate long multi-role songs in role chunks, then merge + quality-gate."""
+        scale_pcs = _scale_pcs_for_request(req)
+        roles = list(dict.fromkeys(req.target_roles or ["drums", "bass"]))
+        chunks = _role_generation_chunks(roles)
+        merged_parts: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        accum_usage: TokenUsage | None = None
+        pattern_name = "AI Pattern"
+        swing = 0.0
+        step_count = 16
+        length_beats = float(req.bars * beats_per_bar_for_sig(req.time_signature))
+        style_profile: str | None = None
+        attempts = 0
+
+        for chunk_roles in chunks:
+            # Motif-only request keeps each LLM JSON small; arrangement expands later.
+            chunk_req = BeatFillRequest(
+                mode=req.mode,
+                prompt=req.prompt,
+                genre=req.genre,
+                key=req.key,
+                bpm=req.bpm,
+                bars=req.bars,
+                time_signature=req.time_signature,
+                scale_lock=req.scale_lock,
+                target_roles=chunk_roles,
+                fill_mode=req.fill_mode,
+                context=req.context,
+                song_bars=req.bars,
+            )
+            feedback: str | None = None
+            last_err: Exception | None = None
+            chunk_ok = False
+            for _attempt in range(1, self.max_attempts + 1):
+                attempts += 1
+                raw = self.provider.generate_raw_json(chunk_req, retry_feedback=feedback)
+                call_usage = getattr(self.provider, "last_token_usage", None)
+                if isinstance(call_usage, TokenUsage):
+                    accum_usage = call_usage if accum_usage is None else accum_usage + call_usage
+                try:
+                    normalized, chunk_warnings = validate_and_normalize_beat_fill(
+                        raw,
+                        bars=req.bars,
+                        time_signature=req.time_signature,
+                        scale_pcs=scale_pcs,
+                        scale_lock=req.scale_lock,
+                        genre=req.genre,
+                        prompt=req.prompt,
+                        song_bars=req.bars,
+                    )
+                    pattern_name = str(normalized.get("pattern_name") or pattern_name)
+                    swing = float(normalized.get("swing", swing))
+                    step_count = int(normalized.get("step_count") or step_count)
+                    length_beats = float(normalized.get("length_beats") or length_beats)
+                    style_profile = normalized.get("style_profile") or style_profile
+                    wanted = set(chunk_roles)
+                    # Keep only roles asked for this chunk (LLMs sometimes over-emit).
+                    filtered = [
+                        p
+                        for p in list(normalized.get("parts") or [])
+                        if str(p.get("role")) in wanted
+                    ]
+                    if not filtered:
+                        raise ValueError(
+                            f"Chunk {chunk_roles} returned no parts for the requested roles."
+                        )
+                    merged_parts.extend(filtered)
+                    warnings.extend(chunk_warnings)
+                    chunk_ok = True
+                    break
+                except ValueError as exc:
+                    last_err = exc
+                    feedback = str(exc)[:280]
+            if not chunk_ok:
+                raise ValueError(
+                    f"AI beat chunk {chunk_roles} failed after {self.max_attempts} attempts: "
+                    f"{last_err}"
+                ) from last_err
+
+        merged_payload = {
+            "pattern_name": pattern_name,
+            "swing": swing,
+            "parts": merged_parts,
+            "arrangement": [],
+        }
+        normalized, merge_warnings = validate_and_normalize_beat_fill(
+            json.dumps(merged_payload),
+            bars=req.bars,
+            time_signature=req.time_signature,
+            scale_pcs=scale_pcs,
+            scale_lock=req.scale_lock,
+            genre=req.genre,
+            prompt=req.prompt,
+            song_bars=req.song_bars,
+        )
+        warnings.extend(merge_warnings)
+        warnings.append(
+            f"Generated full-song beat in {len(chunks)} role chunks to stay within token budgets."
+        )
+        assert_beat_fill_quality(
+            normalized,
+            bars=req.bars,
+            time_signature=req.time_signature,
+            song_bars=req.song_bars,
+            target_roles=req.target_roles,
+        )
+        latency_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+        cost = _estimate_cost(self.provider.name, max(1, attempts), accum_usage)
+        return BeatFillResult(
+            pattern_name=normalized["pattern_name"],
+            step_count=normalized["step_count"],
+            length_beats=normalized["length_beats"],
+            swing=normalized["swing"],
+            parts=normalized["parts"],
+            provider=self.provider.name,
+            attempts=max(1, attempts),
+            latency_ms=latency_ms,
+            cost_estimate=cost,
+            warnings=warnings,
+            token_usage=accum_usage,
+            arrangement_sections=normalized.get("arrangement_sections", []),
+            total_bars=int(normalized.get("total_bars", req.song_bars)),
+            style_profile=normalized.get("style_profile") or style_profile,
+        )
 
 
 def _is_fallback_provider_name(provider_name: str) -> bool:
