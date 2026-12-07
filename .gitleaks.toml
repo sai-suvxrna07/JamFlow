@@ -1,0 +1,17 @@
+# JamFlow gitleaks config.
+# Extends the default rule set; does not disable real secret detection.
+# Path allowlist is limited to unit-test files that historically embedded
+# obvious fake provider-shaped fixtures (needed because CI scans full git history).
+
+title = "JamFlow"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Fake key-shaped unit-test fixtures only (api/worker tests); not live credentials"
+paths = [
+  '''(^|/)api/tests/test_ai_provider_diagnostics\.py$''',
+  '''(^|/)api/tests/test_music_gen_routing\.py$''',
+  '''(^|/)worker/tests/test_worker_security\.py$''',
+]
