@@ -17,13 +17,14 @@ def test_owned_storage_path_rejects_foreign_or_traversal_paths() -> None:
 
 
 def test_public_job_error_is_redacted_and_truncated() -> None:
+    replicate_token = "r8_" + "abcdefghijklmnopqrstuvwxyz"
     exc = RuntimeError(
-        "upstream 401 for https://api.replicate.com/v1/x?token=r8_abcdefghijklmnopqrstuvwxyz "
+        f"upstream 401 for https://api.replicate.com/v1/x?token={replicate_token} "
         "Authorization: Bearer secret-token " + "x" * 500
     )
     message = public_job_error(exc)
     assert message.startswith("RuntimeError: ")
-    assert "r8_abcdefghijklmnop" not in message
+    assert replicate_token[:18] not in message
     assert "secret-token" not in message
     assert "api.replicate.com" not in message
     assert len(message) <= 300
