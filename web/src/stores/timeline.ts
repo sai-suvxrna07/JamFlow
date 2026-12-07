@@ -4,6 +4,7 @@ import { computed, ref } from "vue";
 import {
   getTimeline,
   saveTimeline as apiSaveTimeline,
+  type AssetRecord,
   type Clip,
   type MidiNote,
   type PlaybackMode,
@@ -162,6 +163,7 @@ export const useTimelineStore = defineStore("timeline", () => {
         bpm: project.value.bpm,
         key: project.value.key,
         time_signature: project.value.time_signature,
+        lyrics: project.value.lyrics ?? null,
         workspace_json: serializedWorkspace,
         swing: swing.value,
         playback_mode: playbackMode.value,
@@ -519,6 +521,59 @@ export const useTimelineStore = defineStore("timeline", () => {
     return created;
   }
 
+  function updateProjectLyrics(lyrics: string | null): void {
+    if (!project.value) return;
+    const next = (lyrics ?? "").trim().slice(0, 10_000) || null;
+    if ((project.value.lyrics ?? null) === next) return;
+    recordHistory("Edit lyrics");
+    project.value.lyrics = next;
+    dirty.value = true;
+  }
+
+  function addVocalTrackToTimeline(
+    asset: AssetRecord,
+    options?: { name?: string; localObjectUrl?: string },
+  ): Track {
+    recordHistory("Add vocal track");
+    const bpm = project.value?.bpm ?? 120;
+    const durationS = Math.max(0.1, asset.duration_s || 1);
+    const lengthBeats = Math.max(4, Math.round((durationS * bpm) / 60));
+    const trackId = createLocalId();
+    const clipId = createLocalId();
+    const label = (options?.name ?? "Vocals").slice(0, 120);
+    const remoteUrl = asset.download_url || asset.storage_path;
+    const track: Track = {
+      id: trackId,
+      project_id: project.value?.id ?? "",
+      kind: "audio",
+      name: label,
+      gain: 0.95,
+      muted: false,
+      solo: false,
+      order: tracks.value.length,
+      clips: [
+        {
+          id: clipId,
+          track_id: trackId,
+          name: `${label} (${durationS.toFixed(1)}s)`,
+          start_beat: 0,
+          length_beats: lengthBeats,
+          midi_json: null,
+          storage_path: remoteUrl,
+        },
+      ],
+    };
+    tracks.value.push(track);
+    selectedClipId.value = clipId;
+    if (options?.localObjectUrl) {
+      const prev = localAudioUrls.value[clipId];
+      if (prev) URL.revokeObjectURL(prev);
+      localAudioUrls.value = { ...localAudioUrls.value, [clipId]: options.localObjectUrl };
+    }
+    dirty.value = true;
+    return track;
+  }
+
   function exportMidi(): Uint8Array | null {
     if (!project.value) return null;
     return downloadProjectMidi(
@@ -581,6 +636,8 @@ export const useTimelineStore = defineStore("timeline", () => {
     stopPlayback,
     addGeneratedMidiTrack,
     addStemTracksToTimeline,
+    addVocalTrackToTimeline,
+    updateProjectLyrics,
     exportMidi,
     undo,
     redo,

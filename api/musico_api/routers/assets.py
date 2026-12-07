@@ -48,6 +48,9 @@ def list_assets(
     return results
 
 
+_ALLOWED_UPLOAD_SOURCES = frozenset({"upload", "vocal"})
+
+
 @router.post("/upload", response_model=AssetRead, status_code=status.HTTP_201_CREATED)
 async def upload_audio_asset(
     request: Request,
@@ -56,6 +59,7 @@ async def upload_audio_asset(
     file: Annotated[UploadFile, File(...)],
     project_id: Annotated[uuid.UUID | None, Form()] = None,
     duration_s: Annotated[float | None, Form()] = None,
+    source: Annotated[str, Form()] = "upload",
 ) -> AssetRead:
     if project_id is not None:
         owned = db.scalar(
@@ -64,14 +68,22 @@ async def upload_audio_asset(
         if owned is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
 
+    source_value = (source or "upload").strip().lower()
+    if source_value not in _ALLOWED_UPLOAD_SOURCES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="source must be 'upload' or 'vocal'.",
+        )
+
     raw_bytes = await file.read()
     validated = validate_uploaded_audio(raw_bytes, declared_duration_s=duration_s)
 
     storage = StorageService(request.app.state.settings)
+    prefix = "vocals" if source_value == "vocal" else "uploads"
     storage_path = storage.build_object_path(
         user.id,
-        "uploads",
-        file.filename or "upload",
+        prefix,
+        file.filename or ("vocal" if source_value == "vocal" else "upload"),
         validated.extension,
     )
     storage.put_bytes(storage_path, raw_bytes, validated.mime_type)
@@ -83,7 +95,8 @@ async def upload_audio_asset(
         type=validated.mime_type,
         size_bytes=validated.size_bytes,
         duration_s=validated.duration_s,
-        source="upload",
+        source=source_value,
+        metadata_json={"kind": "vocal_take"} if source_value == "vocal" else None,
     )
     db.add(asset)
     db.flush()

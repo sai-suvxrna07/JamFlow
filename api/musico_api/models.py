@@ -47,6 +47,10 @@ class Project(Base):
         CheckConstraint("bpm >= 20 AND bpm <= 300", name="ck_projects_bpm_range"),
         CheckConstraint("swing >= 0.0 AND swing <= 1.0", name="ck_projects_swing_range"),
         CheckConstraint("playback_mode IN ('pat', 'song')", name="ck_projects_playback_mode"),
+        CheckConstraint(
+            "lyrics IS NULL OR char_length(lyrics) <= 10000",
+            name="ck_projects_lyrics_length",
+        ),
         Index("ix_projects_owner_updated", "owner_id", "updated_at"),
     )
 
@@ -71,6 +75,7 @@ class Project(Base):
         default="4/4",
         server_default="'4/4'",
     )
+    lyrics: Mapped[str | None] = mapped_column(Text, nullable=True)
     workspace_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     swing: Mapped[float] = mapped_column(Float, nullable=False, default=0.0, server_default="0.0")
     playback_mode: Mapped[str] = mapped_column(
@@ -267,7 +272,7 @@ class Asset(Base):
     __tablename__ = "assets"
     __table_args__ = (
         CheckConstraint(
-            "source IN ('upload', 'generated', 'stem', 'render')",
+            "source IN ('upload', 'generated', 'stem', 'render', 'vocal')",
             name="ck_assets_source",
         ),
         CheckConstraint(
@@ -774,7 +779,7 @@ class AiGeneration(Base):
     __tablename__ = "ai_generations"
     __table_args__ = (
         CheckConstraint(
-            "kind IN ('melody', 'chords', 'beat', 'fill')",
+            "kind IN ('melody', 'chords', 'beat', 'fill', 'transcribe')",
             name="ck_ai_generations_kind",
         ),
         CheckConstraint("attempts >= 1", name="ck_ai_generations_attempts"),
