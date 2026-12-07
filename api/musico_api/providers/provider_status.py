@@ -40,7 +40,7 @@ FailureKind = Literal[
     "request_failed",
 ]
 
-ProviderKey = Literal["openai", "gemini", "lyria", "elevenlabs"]
+ProviderKey = Literal["openai", "gemini", "lyria", "elevenlabs", "suno"]
 
 MAX_PROVIDER_RESPONSE_BYTES = 512 * 1024  # 512 KiB cap on outbound LLM JSON responses
 MAX_MUSIC_RESPONSE_BYTES = 12 * 1024 * 1024  # 12 MiB cap on outbound stereo audio payloads
@@ -1089,7 +1089,7 @@ class ProviderPingResult:
     timeout_budget_s: float | None = None
 
 
-_PROVIDER_KEYS: tuple[ProviderKey, ...] = ("openai", "gemini", "lyria", "elevenlabs")
+_PROVIDER_KEYS: tuple[ProviderKey, ...] = ("openai", "gemini", "lyria", "elevenlabs", "suno")
 
 # Tiny structured-output schema for Test AI Keys beat-model probe (same family as production).
 _BEAT_PROBE_JSON_SCHEMA: dict[str, Any] = {
@@ -1683,6 +1683,58 @@ def ping_provider(key: ProviderKey, cfg: Settings) -> ProviderPingResult:
                 model_requested=model,
                 models_list_ok=models_list_ok,
                 timeout_budget_s=timeout_s,
+            )
+
+    if key == "suno":
+        from musico_api.providers.music_audio import (
+            build_suno_auth_headers,
+            suno_configured,
+        )
+
+        model = cfg.suno_model
+        if not suno_configured(cfg):
+            return ProviderPingResult(
+                provider="suno",
+                configured=False,
+                ok=False,
+                model=model,
+                latency_ms=0,
+                error="SUNO_API_BASE_URL is not configured.",
+            )
+        # Lightweight quota check (never calls paid/credit-burning generate).
+        base = str(cfg.suno_api_base_url).rstrip("/")
+        url = f"{base}/api/get_limit"
+        start_ns = time.monotonic_ns()
+        try:
+            with build_provider_client(timeout_s) as client:
+                resp = client.get(url, headers=build_suno_auth_headers(cfg))
+                resp.raise_for_status()
+                data = read_bounded_json(resp)
+            elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+            credits_left = data.get("credits_left")
+            period = data.get("period")
+            ok_error = None
+            if isinstance(credits_left, (int, float)):
+                period_label = str(period).strip() if isinstance(period, str) and period else "day"
+                ok_error = f"suno: {int(credits_left)} credits left ({period_label})"
+            elif data.get("error"):
+                raise ValueError(str(data.get("error")))
+            return ProviderPingResult(
+                provider="suno",
+                configured=True,
+                ok=True,
+                model=model,
+                latency_ms=elapsed_ms,
+                error=ok_error,
+            )
+        except Exception as exc:
+            elapsed_ms = int((time.monotonic_ns() - start_ns) / 1_000_000)
+            return _failed_ping(
+                "suno",
+                model=model,
+                elapsed_ms=elapsed_ms,
+                exc=exc,
+                secret=cfg.suno_api_key,
             )
 
     if key == "lyria":

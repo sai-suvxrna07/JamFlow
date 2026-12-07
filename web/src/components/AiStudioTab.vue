@@ -73,11 +73,14 @@ const beatPlaceOnPlaylist = ref(true);
 const beatLoading = ref(false);
 const beatApplying = ref(false);
 const beatApplyProgress = ref<{ done: number; total: number } | null>(null);
+const beatProgress = ref<string | null>(null);
 const beatError = ref<string | null>(null);
 const beatResult = createGenerationResultRef<BeatGenerateResponse>();
 const beatAudioUrl = ref<string | null>(null);
 const beatAppliedNotice = ref<string | null>(null);
 let beatAudioDecodeCancel: { cancel: () => void } | null = null;
+let beatAbortController: AbortController | null = null;
+let beatProgressTimer: number | null = null;
 
 // Context Fill state
 const fillMode = ref<AiFillMode>("vertical");
@@ -129,9 +132,26 @@ function providerDisplayName(provider: string): string {
   if (head === "openai_beat") return "OpenAI Beat";
   if (head === "openai") return "OpenAI";
   if (head === "gemini") return "Gemini";
+  if (head === "suno") return "Suno";
   if (head === "lyria") return "Lyria";
   if (head === "elevenlabs") return "ElevenLabs";
   return provider;
+}
+
+function clearBeatProgressTimer(): void {
+  if (beatProgressTimer !== null) {
+    window.clearInterval(beatProgressTimer);
+    beatProgressTimer = null;
+  }
+}
+
+function cancelBeatGeneration(): void {
+  beatAbortController?.abort();
+  beatAbortController = null;
+  clearBeatProgressTimer();
+  beatProgress.value = null;
+  beatLoading.value = false;
+  revokeBeatAudioUrl();
 }
 
 function formatTestModel(res: AiProviderTestItem): string {
@@ -242,11 +262,28 @@ function activeStepCount(part: AiGeneratedPart): number {
 }
 
 async function onGenerateBeat(): Promise<void> {
-  if (!auth.accessToken) return;
+  if (!auth.accessToken || beatLoading.value) return;
+  cancelBeatGeneration();
+  const controller = new AbortController();
+  beatAbortController = controller;
   beatLoading.value = true;
   beatError.value = null;
   beatAppliedNotice.value = null;
+  beatProgress.value = "Submitting beat job…";
   daw.stopAiPreview();
+
+  const startedAt = Date.now();
+  clearBeatProgressTimer();
+  beatProgressTimer = window.setInterval(() => {
+    const elapsedS = Math.floor((Date.now() - startedAt) / 1000);
+    if (elapsedS < 8) {
+      beatProgress.value = `Waiting for music provider… ${elapsedS}s`;
+    } else if (elapsedS < 40) {
+      beatProgress.value = `Polling / generating audio… ${elapsedS}s (Suno can take up to ~90s)`;
+    } else {
+      beatProgress.value = `Still working… ${elapsedS}s — you can Cancel anytime`;
+    }
+  }, 1000);
 
   const motifBars = computeBeatMotifBars(beatSongBars.value);
   const projectLyrics = includeProjectLyrics.value ? (timeline.project?.lyrics ?? "").trim() : "";
@@ -255,22 +292,27 @@ async function onGenerateBeat(): Promise<void> {
     MAX_AI_PROMPT_CHARS,
   );
   try {
-    const res = await generateBeat(auth.accessToken, {
-      project_id: daw.projectId,
-      prompt: cleanedPrompt,
-      genre: beatGenre.value,
-      key: projectKey.value,
-      bpm: projectBpm.value,
-      bars: motifBars,
-      song_bars: beatSongBars.value,
-      auto_style_tempo_key: beatAutoStyleTempoKey.value,
-      time_signature: projectTimeSignature.value,
-      include_bass: beatIncludeBass.value,
-      include_melody: beatIncludeMelody.value,
-      scale_lock: beatScaleLock.value,
-      lyrics: projectLyrics || null,
-      instrumental: !projectLyrics,
-    });
+    const res = await generateBeat(
+      auth.accessToken,
+      {
+        project_id: daw.projectId,
+        prompt: cleanedPrompt,
+        genre: beatGenre.value,
+        key: projectKey.value,
+        bpm: projectBpm.value,
+        bars: motifBars,
+        song_bars: beatSongBars.value,
+        auto_style_tempo_key: beatAutoStyleTempoKey.value,
+        time_signature: projectTimeSignature.value,
+        include_bass: beatIncludeBass.value,
+        include_melody: beatIncludeMelody.value,
+        scale_lock: beatScaleLock.value,
+        lyrics: projectLyrics || null,
+        instrumental: !projectLyrics,
+      },
+      { signal: controller.signal },
+    );
+    if (controller.signal.aborted) return;
     // shallowRef + markRaw: a 48-bar response has thousands of nested notes/steps;
     // deep reactivity previously froze the tab the moment generation finished.
     storeGenerationResult(beatResult, res);
@@ -282,8 +324,22 @@ async function onGenerateBeat(): Promise<void> {
     latestQuota.value = res.quota;
     void refreshAiStatus();
   } catch (err) {
-    beatError.value = err instanceof Error ? err.message : "Beat generation failed.";
+    if (controller.signal.aborted) {
+      beatError.value = null;
+      return;
+    }
+    const message = err instanceof Error ? err.message : "Beat generation failed.";
+    if (/cancelled|canceled|aborted/i.test(message)) {
+      beatError.value = null;
+      return;
+    }
+    beatError.value = message;
   } finally {
+    clearBeatProgressTimer();
+    if (beatAbortController === controller) {
+      beatAbortController = null;
+    }
+    beatProgress.value = null;
     beatLoading.value = false;
   }
 }
@@ -465,6 +521,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener("musico:use-lyrics-in-prompt", onUseLyricsInPrompt);
+  cancelBeatGeneration();
   daw.stopAiPreview();
   revokeBeatAudioUrl();
 });
@@ -605,6 +662,13 @@ onUnmounted(() => {
         <span v-else-if="!res.configured" class="test-status">Not configured</span>
         <span v-else class="test-status">FAIL · {{ res.latency_ms }}ms</span>
         <span
+          v-if="res.ok && res.provider === 'suno' && res.error"
+          class="test-diag"
+          data-testid="ai-test-suno-credits"
+        >
+          {{ res.error }}
+        </span>
+        <span
           v-if="res.provider === 'openai' && res.key_length != null"
           class="test-diag"
           data-testid="ai-test-key-shape"
@@ -713,8 +777,20 @@ onUnmounted(() => {
         >
           {{ beatLoading ? "Generating..." : "Generate Beat" }}
         </button>
+        <button
+          v-if="beatLoading"
+          type="button"
+          class="ghost-btn"
+          data-testid="beat-cancel-btn"
+          @click="cancelBeatGeneration"
+        >
+          Cancel
+        </button>
       </div>
 
+      <p v-if="beatProgress" class="progress-banner" data-testid="beat-progress" aria-live="polite">
+        {{ beatProgress }}
+      </p>
       <p v-if="beatError" class="error-banner" role="alert">{{ beatError }}</p>
       <p v-if="beatAppliedNotice" class="success-banner" data-testid="beat-applied-notice">
         {{ beatAppliedNotice }}
@@ -1538,6 +1614,16 @@ onUnmounted(() => {
   border: 1px solid rgba(239, 68, 68, 0.5);
   background: rgba(239, 68, 68, 0.12);
   color: #fecaca;
+  font-size: 0.78rem;
+}
+
+.progress-banner {
+  margin: 0;
+  padding: 0.45rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  background: rgba(56, 189, 248, 0.1);
+  color: #bae6fd;
   font-size: 0.78rem;
 }
 
