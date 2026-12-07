@@ -46,7 +46,9 @@ from musico_api.providers.music_audio import (
 from musico_api.providers.provider_status import (
     ProviderHealthStore,
     ProviderKey,
+    ProviderPingResult,
     extract_model_name,
+    ping_openai_beat_model,
     ping_provider,
     sanitize_error_text,
     short_provider_name,
@@ -257,6 +259,14 @@ def _run_beat_fill_with_failover(
             elapsed_ms = int((time.monotonic_ns() - attempt_start_ns) / 1_000_000)
             if not _is_fallback_provider(res.provider):
                 health.record(res.provider, ok=True, latency_ms=elapsed_ms, error=None)
+                if short_provider_name(res.provider) == "openai":
+                    health.record_beat(
+                        ok=True,
+                        latency_ms=elapsed_ms,
+                        error=None,
+                        model=extract_model_name(res.provider) or res.provider,
+                        model_requested=cfg.openai_beat_model,
+                    )
 
             used_fallback = _is_fallback_provider(res.provider)
             warnings = list(res.warnings)
@@ -298,6 +308,14 @@ def _run_beat_fill_with_failover(
             elapsed_ms = int((time.monotonic_ns() - attempt_start_ns) / 1_000_000)
             reason = summarize_provider_error(provider.name, exc)
             health.record(provider.name, ok=False, latency_ms=elapsed_ms, error=reason)
+            if short_provider_name(provider.name) == "openai":
+                health.record_beat(
+                    ok=False,
+                    latency_ms=elapsed_ms,
+                    error=reason,
+                    model=extract_model_name(provider.name),
+                    model_requested=cfg.openai_beat_model,
+                )
             logger.warning(
                 "AI %s provider '%s' failed (mode=%s): %s",
                 kind_label,
@@ -314,6 +332,14 @@ def _run_beat_fill_with_failover(
             elapsed_ms = int((time.monotonic_ns() - attempt_start_ns) / 1_000_000)
             reason = summarize_provider_error(provider.name, exc)
             health.record(provider.name, ok=False, latency_ms=elapsed_ms, error=reason)
+            if short_provider_name(provider.name) == "openai":
+                health.record_beat(
+                    ok=False,
+                    latency_ms=elapsed_ms,
+                    error=reason,
+                    model=extract_model_name(provider.name),
+                    model_requested=cfg.openai_beat_model,
+                )
             logger.warning(
                 "AI %s provider '%s' returned invalid output (mode=%s): %s",
                 kind_label,
@@ -403,6 +429,7 @@ def read_ai_status(
     gemini_configured = bool(cfg.gemini_api_key)
     lyria_configured = bool(cfg.lyria_api_key)
     elevenlabs_configured = bool(cfg.elevenlabs_api_key)
+    beat_obs = health.get_beat()
 
     return AiStatusResponse(
         llm_provider=cfg.llm_provider.strip().lower(),
@@ -420,6 +447,15 @@ def read_ai_status(
                 last_latency_ms=openai_obs.last_latency_ms,
                 last_error=openai_obs.last_error,
                 last_checked_at=openai_obs.last_checked_at,
+            ),
+            AiProviderStatusItem(
+                provider="openai_beat",
+                configured=openai_configured,
+                model=cfg.openai_beat_model,
+                last_ok=beat_obs.last_ok,
+                last_latency_ms=beat_obs.last_latency_ms,
+                last_error=beat_obs.last_error,
+                last_checked_at=beat_obs.last_checked_at,
             ),
             AiProviderStatusItem(
                 provider="gemini",
@@ -449,6 +485,12 @@ def read_ai_status(
                 last_checked_at=elevenlabs_obs.last_checked_at,
             ),
         ],
+        last_beat_ok=beat_obs.last_ok,
+        last_beat_error=beat_obs.last_error,
+        last_beat_model=beat_obs.last_model,
+        last_beat_model_requested=beat_obs.last_model_requested,
+        last_beat_latency_ms=beat_obs.last_latency_ms,
+        last_beat_checked_at=beat_obs.last_checked_at,
     )
 
 
@@ -462,43 +504,57 @@ def test_ai_providers(
     effective_payload = payload or AiProviderTestRequest()
     cfg = _get_settings(request)
     health = _get_health_store(request)
-    targets: list[ProviderKey] = (
-        ["openai", "gemini", "lyria", "elevenlabs"]
-        if effective_payload.provider == "all"
+    run_all = effective_payload.provider == "all"
+    targets: list[ProviderKey | str] = (
+        ["openai", "openai_beat", "gemini", "lyria", "elevenlabs"]
+        if run_all
         else [effective_payload.provider]
     )
 
+    def _to_test_item(res: ProviderPingResult) -> AiProviderTestItem:
+        return AiProviderTestItem(
+            provider=res.provider,  # type: ignore[arg-type]
+            configured=res.configured,
+            ok=res.ok,
+            model=res.model,
+            latency_ms=res.latency_ms,
+            error=res.error,
+            http_status=res.http_status,
+            error_type=res.error_type,
+            error_code=res.error_code,
+            error_message=res.error_message,
+            hint=res.hint,
+            failure_kind=res.failure_kind,
+            key_prefix=res.key_prefix,
+            key_length=res.key_length,
+            key_chars_removed=res.key_chars_removed,
+            key_well_formed=res.key_well_formed,
+            model_requested=res.model_requested,
+            model_used=res.model_used,
+            model_fallback_used=res.model_fallback_used,
+            models_list_ok=res.models_list_ok,
+            timeout_stage=res.timeout_stage,
+            timeout_budget_s=res.timeout_budget_s,
+        )
+
     items: list[AiProviderTestItem] = []
     for target in targets:
-        res = ping_provider(target, cfg)
+        if target == "openai_beat":
+            res = ping_openai_beat_model(cfg)
+            if res.configured:
+                health.record_beat(
+                    ok=res.ok,
+                    latency_ms=res.latency_ms,
+                    error=res.error,
+                    model=res.model_used or res.model,
+                    model_requested=res.model_requested or cfg.openai_beat_model,
+                )
+            items.append(_to_test_item(res))
+            continue
+        res = ping_provider(target, cfg)  # type: ignore[arg-type]
         if res.configured:
             health.record(target, ok=res.ok, latency_ms=res.latency_ms, error=res.error)
-        items.append(
-            AiProviderTestItem(
-                provider=res.provider,
-                configured=res.configured,
-                ok=res.ok,
-                model=res.model,
-                latency_ms=res.latency_ms,
-                error=res.error,
-                http_status=res.http_status,
-                error_type=res.error_type,
-                error_code=res.error_code,
-                error_message=res.error_message,
-                hint=res.hint,
-                failure_kind=res.failure_kind,
-                key_prefix=res.key_prefix,
-                key_length=res.key_length,
-                key_chars_removed=res.key_chars_removed,
-                key_well_formed=res.key_well_formed,
-                model_requested=res.model_requested,
-                model_used=res.model_used,
-                model_fallback_used=res.model_fallback_used,
-                models_list_ok=res.models_list_ok,
-                timeout_stage=res.timeout_stage,
-                timeout_budget_s=res.timeout_budget_s,
-            )
-        )
+        items.append(_to_test_item(res))
 
     return AiProviderTestResponse(results=items)
 

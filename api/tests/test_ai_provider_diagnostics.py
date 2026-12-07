@@ -15,10 +15,12 @@ from musico_api.providers.provider_status import (
     MAX_ERROR_BODY_BYTES,
     MAX_LLM_OUTPUT_TOKENS,
     ProviderOutputError,
+    adjust_openai_payload_after_param_error,
     build_gemini_generation_config,
     build_openai_chat_payload,
     describe_provider_error,
     extract_gemini_response_text,
+    is_openai_unsupported_parameter_error,
 )
 
 
@@ -424,26 +426,90 @@ def test_ai_test_success_returns_ok_and_minimal_token_payloads(
     assert gemini_key not in resp.text
 
     by_provider = {r["provider"]: r for r in resp.json()["results"]}
-    for key in ("openai", "gemini"):
+    for key in ("openai", "openai_beat", "gemini"):
         assert by_provider[key]["configured"] is True
         assert by_provider[key]["ok"] is True
-        assert by_provider[key]["error"] is None
         assert by_provider[key]["http_status"] is None
         assert by_provider[key]["error_type"] is None
         assert by_provider[key]["error_code"] is None
         assert by_provider[key]["error_message"] is None
-        assert by_provider[key]["hint"] is None
+
+    assert by_provider["openai"]["error"] is None
+    assert by_provider["gemini"]["error"] is None
+    assert by_provider["openai_beat"]["model_requested"] == "gpt-6.2-sol"
+    assert by_provider["openai_beat"]["hint"] is None
 
     assert by_provider["lyria"]["configured"] is False
     assert by_provider["elevenlabs"]["configured"] is False
 
-    oa_payload = next(b for u, b in seen_payloads if "api.openai.com" in u)
+    openai_bodies = [b for u, b in seen_payloads if "api.openai.com" in u]
+    cheap = next(b for b in openai_bodies if b.get("max_completion_tokens") == 8)
+    beat = next(b for b in openai_bodies if b.get("max_completion_tokens") == 384)
     gem_payload = next(b for u, b in seen_payloads if "googleapis.com" in u)
-    assert oa_payload["max_completion_tokens"] == 8
-    assert oa_payload["reasoning_effort"] == "none"
-    assert "max_tokens" not in oa_payload
+    assert cheap["reasoning_effort"] == "none"
+    assert "max_tokens" not in cheap
+    assert beat["model"] == "gpt-6.2-sol"
+    assert beat["reasoning_effort"] == "low"
+    assert beat["response_format"]["json_schema"]["strict"] is True
     assert gem_payload["generationConfig"]["maxOutputTokens"] == 8
     assert "temperature" not in gem_payload["generationConfig"]
+
+
+def test_adjust_openai_payload_bumps_minimal_effort_to_low() -> None:
+    req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    resp = httpx.Response(
+        400,
+        request=req,
+        json={
+            "error": {
+                "message": "Unsupported value: 'minimal' is not supported for reasoning_effort.",
+                "type": "invalid_request_error",
+                "code": "unsupported_value",
+                "param": "reasoning_effort",
+            }
+        },
+    )
+    exc = httpx.HTTPStatusError("400", request=req, response=resp)
+    assert is_openai_unsupported_parameter_error(exc) is True
+    adjusted = adjust_openai_payload_after_param_error(
+        {"model": "gpt-6.2-sol", "reasoning_effort": "minimal", "max_completion_tokens": 6144},
+        exc,
+    )
+    assert adjusted is not None
+    assert adjusted["reasoning_effort"] == "low"
+
+
+def test_ai_test_openai_beat_probe_reports_separate_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    openai_key = _fake_openai_key("beatprobe")
+    client = _make_test_client(openai_api_key=openai_key)
+    seen: list[dict[str, Any]] = []
+
+    def _post(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        del url
+        seen.append(kwargs["json"])
+        req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+        return httpx.Response(
+            200, request=req, json={"choices": [{"message": {"content": '{"ok":true}'}}]}
+        )
+
+    _patch_httpx(monkeypatch, on_post=_post)
+    resp = client.post("/api/ai/test", json={"provider": "openai_beat"})
+    assert resp.status_code == 200
+    item = resp.json()["results"][0]
+    assert item["provider"] == "openai_beat"
+    assert item["ok"] is True
+    assert item["model_requested"] == "gpt-6.2-sol"
+    assert seen[0]["model"] == "gpt-6.2-sol"
+    assert seen[0]["reasoning_effort"] == "low"
+    assert seen[0]["response_format"]["type"] == "json_schema"
+    assert seen[0]["max_completion_tokens"] == 384
+
+    status = client.get("/api/ai/status").json()
+    assert status["last_beat_ok"] is True
+    by_p = {p["provider"]: p for p in status["providers"]}
+    assert by_p["openai_beat"]["last_ok"] is True
 
 
 def test_error_body_size_cap_and_arbitrary_secret_redaction() -> None:
@@ -515,7 +581,7 @@ def test_payload_builders_support_both_current_and_legacy_models() -> None:
         temperature=0.7,
     )
     assert gpt_sol["max_completion_tokens"] == 16
-    assert gpt_sol["reasoning_effort"] == "minimal"
+    assert gpt_sol["reasoning_effort"] == "low"
     assert "temperature" not in gpt_sol
 
     gpt4 = build_openai_chat_payload(
@@ -523,7 +589,7 @@ def test_payload_builders_support_both_current_and_legacy_models() -> None:
         messages=[{"role": "user", "content": "hi"}],
         max_tokens=16,
         temperature=0.7,
-        reasoning_effort="minimal",  # forced effort must not leak onto legacy models
+        reasoning_effort="low",  # forced effort must not leak onto legacy models
     )
     assert gpt4["max_completion_tokens"] == 16
     assert gpt4["temperature"] == pytest.approx(0.7)

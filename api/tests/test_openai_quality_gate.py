@@ -131,7 +131,7 @@ def test_auto_chain_uses_openai_beat_model_then_gemini() -> None:
     ]
 
 
-def test_openai_beat_payload_uses_strict_schema_and_minimal_reasoning(
+def test_openai_beat_payload_uses_strict_schema_and_low_reasoning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = _make_client(
@@ -180,7 +180,7 @@ def test_openai_beat_payload_uses_strict_schema_and_minimal_reasoning(
     assert body["model"] == "gpt-6.2-sol"
     assert body["max_completion_tokens"] == 6144
     assert "max_tokens" not in body
-    assert body["reasoning_effort"] == "minimal"
+    assert body["reasoning_effort"] == "low"
     assert body["response_format"]["type"] == "json_schema"
     assert body["response_format"]["json_schema"]["strict"] is True
     assert body["response_format"]["json_schema"]["name"] == "beat_fill"
@@ -423,3 +423,279 @@ def test_openai_provider_records_token_usage(monkeypatch: pytest.MonkeyPatch) ->
     assert json.loads(raw)["pattern_name"] == "Heavy Trap 808"
     assert provider.last_token_usage is not None
     assert provider.last_token_usage.total_tokens == 333
+
+
+def test_openai_retries_after_unsupported_reasoning_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sol rejects none|minimal; recovery bumps to low and stays on Sol."""
+    client = _make_client(
+        monkeypatch,
+        openai_api_key=_fake_openai_key("effort"),
+        gemini_api_key=_fake_gemini_key("effort"),
+    )
+    efforts: list[str | None] = []
+
+    # Force the first payload to use the historically-broken "minimal" effort.
+    real_build = __import__(
+        "musico_api.providers.provider_status", fromlist=["build_openai_chat_payload"]
+    ).build_openai_chat_payload
+
+    def _forced_minimal(model: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        body = real_build(model, *args, **kwargs)
+        if "sol" in model.lower():
+            body["reasoning_effort"] = "minimal"
+        return body
+
+    monkeypatch.setattr(
+        "musico_api.providers.beat_fill.build_openai_chat_payload",
+        _forced_minimal,
+    )
+
+    def _handler(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        request = httpx.Request("POST", url)
+        if "api.openai.com" not in url:
+            raise AssertionError("Gemini must not be called when Sol recovers")
+        body = kwargs["json"]
+        efforts.append(body.get("reasoning_effort"))
+        if body.get("reasoning_effort") == "minimal":
+            return httpx.Response(
+                400,
+                request=request,
+                json={
+                    "error": {
+                        "message": (
+                            "Unsupported value: 'minimal' is not supported "
+                            "with the 'gpt-6.2-sol' model for reasoning_effort."
+                        ),
+                        "type": "invalid_request_error",
+                        "code": "unsupported_value",
+                        "param": "reasoning_effort",
+                    }
+                },
+            )
+        fixture = (FIXTURES / "trap_808_good.json").read_text(encoding="utf-8")
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [{"message": {"content": fixture}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+            },
+        )
+
+    _patch_external_post(monkeypatch, _handler)
+    resp = client.post(
+        "/api/ai/beat",
+        json={
+            "prompt": "heavy trap beat with 808s",
+            "genre": "trap",
+            "key": "C minor",
+            "bpm": 140,
+            "bars": 2,
+            "include_bass": True,
+            "include_melody": False,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["provider"] == "openai:gpt-6.2-sol"
+    assert data["used_fallback"] is False
+    assert efforts == ["minimal", "low"]
+
+    status = client.get("/api/ai/status").json()
+    assert status["last_beat_ok"] is True
+    by_p = {p["provider"]: p for p in status["providers"]}
+    assert by_p["openai_beat"]["last_ok"] is True
+
+
+def test_openai_sol_param_fail_falls_back_to_luna_before_gemini(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unrecoverable Sol 400 → Luna (OPENAI_MODEL) before Gemini."""
+    client = _make_client(
+        monkeypatch,
+        openai_api_key=_fake_openai_key("luna"),
+        gemini_api_key=_fake_gemini_key("luna"),
+    )
+    models_seen: list[str] = []
+
+    def _handler(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        request = httpx.Request("POST", url)
+        if "googleapis.com" in url:
+            raise AssertionError("Gemini must not run when Luna succeeds")
+        body = kwargs["json"]
+        model = str(body.get("model"))
+        models_seen.append(model)
+        if "sol" in model:
+            return httpx.Response(
+                400,
+                request=request,
+                json={
+                    "error": {
+                        "message": "Unsupported parameter: foo_bar is not permitted.",
+                        "type": "invalid_request_error",
+                        "code": "unsupported_parameter",
+                    }
+                },
+            )
+        fixture = (FIXTURES / "trap_808_good.json").read_text(encoding="utf-8")
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [{"message": {"content": fixture}}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 22, "total_tokens": 33},
+            },
+        )
+
+    _patch_external_post(monkeypatch, _handler)
+    resp = client.post(
+        "/api/ai/beat",
+        json={
+            "prompt": "heavy trap beat with 808s",
+            "genre": "trap",
+            "key": "C minor",
+            "bpm": 140,
+            "bars": 2,
+            "include_bass": True,
+            "include_melody": False,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["provider"].startswith("openai:")
+    assert "gpt-6-luna" in data["provider"]
+    assert data["used_fallback"] is False
+    assert any("sol" in m for m in models_seen)
+    assert any("luna" in m for m in models_seen)
+    assert not any("gemini" in m for m in models_seen)
+
+
+def test_openai_empty_sol_content_retries_on_luna(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _make_client(
+        monkeypatch,
+        openai_api_key=_fake_openai_key("empty"),
+        gemini_api_key=_fake_gemini_key("empty"),
+    )
+    models_seen: list[str] = []
+
+    def _handler(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        request = httpx.Request("POST", url)
+        if "googleapis.com" in url:
+            raise AssertionError("Gemini must not run when Luna succeeds")
+        body = kwargs["json"]
+        model = str(body.get("model"))
+        models_seen.append(model)
+        if "sol" in model:
+            return httpx.Response(
+                200,
+                request=request,
+                json={
+                    "choices": [
+                        {
+                            "message": {"content": ""},
+                            "finish_reason": "length",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 0,
+                        "total_tokens": 10,
+                        "completion_tokens_details": {"reasoning_tokens": 2048},
+                    },
+                },
+            )
+        fixture = (FIXTURES / "trap_808_good.json").read_text(encoding="utf-8")
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [{"message": {"content": fixture}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 24, "total_tokens": 36},
+            },
+        )
+
+    _patch_external_post(monkeypatch, _handler)
+    resp = client.post(
+        "/api/ai/beat",
+        json={
+            "prompt": "heavy trap beat with 808s",
+            "genre": "trap",
+            "key": "C minor",
+            "bpm": 140,
+            "bars": 2,
+            "include_bass": True,
+            "include_melody": False,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "gpt-6-luna" in data["provider"]
+    assert any("sol" in m for m in models_seen)
+    assert any("luna" in m for m in models_seen)
+
+
+def test_beat_failure_persists_concrete_error_on_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _make_client(
+        monkeypatch,
+        openai_api_key=_fake_openai_key("persist"),
+        gemini_api_key=_fake_gemini_key("persist"),
+    )
+
+    def _handler(url: str, kwargs: dict[str, Any]) -> httpx.Response:
+        request = httpx.Request("POST", url)
+        if "api.openai.com" in url:
+            return httpx.Response(
+                400,
+                request=request,
+                json={
+                    "error": {
+                        "message": "Unsupported value: 'minimal' is not supported.",
+                        "type": "invalid_request_error",
+                        "code": "unsupported_value",
+                        "param": "reasoning_effort",
+                    }
+                },
+            )
+        fixture = (FIXTURES / "lofi_good.json").read_text(encoding="utf-8")
+        return httpx.Response(
+            200,
+            request=request,
+            json={"candidates": [{"content": {"parts": [{"text": fixture}]}}]},
+        )
+
+    _patch_external_post(monkeypatch, _handler)
+    resp = client.post(
+        "/api/ai/beat",
+        json={
+            "prompt": "lofi chill",
+            "genre": "lofi",
+            "key": "A minor",
+            "bpm": 84,
+            "bars": 2,
+            "include_bass": True,
+            "include_melody": True,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["provider"].startswith("gemini:")
+    assert data["fallback_reason"] is not None
+    assert "HTTP 400" in data["fallback_reason"] or "unsupported" in data["fallback_reason"].lower()
+
+    status = client.get("/api/ai/status").json()
+    assert status["last_beat_ok"] is False
+    assert status["last_beat_error"] is not None
+    assert "HTTP 400" in status["last_beat_error"] or "unsupported" in status[
+        "last_beat_error"
+    ].lower()
+    by_p = {p["provider"]: p for p in status["providers"]}
+    assert by_p["openai"]["last_ok"] is False
+    assert by_p["openai_beat"]["last_ok"] is False
+    assert by_p["openai"]["last_error"] is not None
+    assert by_p["openai_beat"]["last_error"] is not None

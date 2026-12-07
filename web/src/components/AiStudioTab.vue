@@ -114,6 +114,7 @@ async function onTestAiKeys(): Promise<void> {
 
 function providerDisplayName(provider: string): string {
   const head = provider.split(":")[0]?.toLowerCase() ?? provider.toLowerCase();
+  if (head === "openai_beat") return "OpenAI Beat";
   if (head === "openai") return "OpenAI";
   if (head === "gemini") return "Gemini";
   if (head === "lyria") return "Lyria";
@@ -193,6 +194,13 @@ function providerChipClass(item: AiProviderStatusItem): string {
   return "provider-ready";
 }
 
+function truncateChipError(err: string | null | undefined, max = 72): string {
+  if (!err) return "Failed";
+  const cleaned = err.replace(/\s+/g, " ").trim();
+  if (cleaned.length <= max) return cleaned;
+  return `${cleaned.slice(0, max - 1)}…`;
+}
+
 function providerChipLabel(item: AiProviderStatusItem): string {
   const name = providerDisplayName(item.provider);
   if (!item.configured) return `${name}: not set`;
@@ -201,7 +209,7 @@ function providerChipLabel(item: AiProviderStatusItem): string {
     return `${name} · OK${ms}`;
   }
   if (item.last_ok === false) {
-    return `${name} · Failed`;
+    return `${name} · ${truncateChipError(item.last_error)}`;
   }
   return `${name} · Set (${item.model})`;
 }
@@ -497,6 +505,28 @@ onUnmounted(() => {
       >
         {{ testingProviders ? "Testing..." : "Test AI Keys" }}
       </button>
+    </div>
+    <div
+      v-if="aiStatus?.last_beat_error"
+      class="provider-test-banner provider-test-err"
+      role="status"
+      data-testid="ai-last-beat-error"
+    >
+      Last beat
+      <template v-if="aiStatus.last_beat_model_requested || aiStatus.last_beat_model">
+        ({{ aiStatus.last_beat_model_requested || aiStatus.last_beat_model
+        }}<template
+          v-if="
+            aiStatus.last_beat_model &&
+            aiStatus.last_beat_model_requested &&
+            aiStatus.last_beat_model !== aiStatus.last_beat_model_requested
+          "
+        >
+          → {{ aiStatus.last_beat_model }}</template
+        >)
+      </template>
+      :
+      {{ aiStatus.last_beat_error }}
     </div>
 
     <div v-if="testError" class="provider-test-banner provider-test-err" role="alert">

@@ -39,7 +39,7 @@ class Settings(BaseSettings):
     openai_model: str = "gpt-6-luna"
     # Stronger structured-JSON beat/fill model. Verified ID:
     # https://developers.openai.com/api/docs/models/gpt-6.2-sol
-    # (rejects reasoning_effort=none; beat/fill payload uses "minimal".)
+    # (rejects reasoning_effort=none|minimal; beat/fill payload uses "low".)
     # On Render free tier this can exceed short read timeouts; we retry once, then
     # fall back to OPENAI_MODEL / OPENAI_FALLBACK_MODEL before Gemini.
     openai_beat_model: str = "gpt-6.2-sol"
