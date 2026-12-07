@@ -72,7 +72,6 @@ class MusicAudioRequest:
     song_bars: int
     time_signature: str = "4/4"
     instrumental: bool = True
-    lyrics: str | None = None
     style_label: str | None = None
     sections: tuple[MusicSectionCue, ...] = ()
     output_format: Literal["mp3", "wav"] = "mp3"
