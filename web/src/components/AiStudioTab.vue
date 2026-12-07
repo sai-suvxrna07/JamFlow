@@ -533,11 +533,7 @@ onUnmounted(() => {
           <template v-if="res.error_type"> · {{ res.error_type }}</template>
           <template v-if="res.error_code"> / {{ res.error_code }}</template>
         </span>
-        <span
-          v-if="res.timeout_stage"
-          class="test-diag test-timeout"
-          data-testid="ai-test-timeout"
-        >
+        <span v-if="res.timeout_stage" class="test-diag test-timeout" data-testid="ai-test-timeout">
           timed out after {{ res.timeout_budget_s ?? "?" }}s at stage {{ res.timeout_stage }}
         </span>
         <span v-if="res.failure_kind" class="test-diag">kind={{ res.failure_kind }}</span>
