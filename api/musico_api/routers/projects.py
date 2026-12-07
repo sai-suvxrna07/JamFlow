@@ -77,7 +77,8 @@ def update_project(
     project = _get_owned_project_or_404(db, project_id=project_id, owner_id=current_user.id)
     updates = payload.model_dump(exclude_unset=True)
     for field, value in updates.items():
-        if value is not None:
+        # Lyrics may be explicitly cleared to None; other nullable clears stay unused.
+        if field == "lyrics" or value is not None:
             setattr(project, field, value)
     if updates:
         project.updated_at = datetime.now(UTC)

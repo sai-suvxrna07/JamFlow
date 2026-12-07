@@ -6,6 +6,7 @@ import AiAssistantPanel from "./AiAssistantPanel.vue";
 import AudioWaveform from "./AudioWaveform.vue";
 import PianoRoll from "./PianoRoll.vue";
 import StemsPanel from "./StemsPanel.vue";
+import VocalRecorderPanel from "./VocalRecorderPanel.vue";
 
 const props = withDefaults(
   defineProps<{
@@ -126,6 +127,8 @@ function handleBack(): void {
     <AiAssistantPanel v-if="!props.docked" />
 
     <StemsPanel v-if="!props.docked" />
+
+    <VocalRecorderPanel v-if="!props.docked" />
 
     <div class="card tracks-card">
       <div class="tracks-toolbar">

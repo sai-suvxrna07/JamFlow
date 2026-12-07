@@ -94,8 +94,8 @@ onUnmounted(() => {
       <div>
         <h3>Stem Separation (Demucs) &amp; Async Jobs</h3>
         <p class="muted">
-          Upload only audio you have rights to process (WAV, MP3, OGG, FLAC, M4A · max 20 MB / 5
-          min).
+          Upload only audio you have rights to process (WAV, MP3, OGG, FLAC, M4A, WebM · max 20 MB /
+          5 min). For mic vocals, use the Vocals tab.
         </p>
       </div>
       <span class="notice-pill">MusicGen text-to-audio: CC-BY-NC 4.0 (disabled by default)</span>

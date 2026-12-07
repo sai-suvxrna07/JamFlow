@@ -58,6 +58,7 @@ class MusicAudioRequest:
     song_bars: int
     time_signature: str = "4/4"
     instrumental: bool = True
+    lyrics: str | None = None
     style_label: str | None = None
     sections: tuple[MusicSectionCue, ...] = ()
     output_format: Literal["mp3", "wav"] = "mp3"
@@ -117,6 +118,11 @@ def build_lyria_music_prompt(req: MusicAudioRequest) -> str:
     ]
     if req.instrumental:
         parts.append("Instrumental only, no vocals, no lyrics, no singing.")
+    elif req.lyrics and req.lyrics.strip():
+        parts.append("Include natural lead vocals singing these lyrics:")
+        parts.append(req.lyrics.strip()[:4000])
+    else:
+        parts.append("Include natural lead vocals that fit the creative direction.")
 
     if len(req.sections) > 1:
         beats_per_bar = beats_per_bar_for_sig(req.time_signature)
@@ -191,6 +197,8 @@ def build_elevenlabs_payload(req: MusicAudioRequest, model_id: str) -> dict[str,
             chunk_text = f"{section_header}\n{req.prompt.strip()}"
             if req.instrumental:
                 chunk_text = f"{chunk_text} (instrumental)"
+            elif req.lyrics and req.lyrics.strip():
+                chunk_text = f"{chunk_text}\nLyrics: {req.lyrics.strip()[:400]}"
 
             chunk: dict[str, Any] = {
                 "text": chunk_text[:600],
@@ -215,9 +223,12 @@ def build_elevenlabs_payload(req: MusicAudioRequest, model_id: str) -> dict[str,
         round(estimate_duration_seconds(req.song_bars, req.bpm, req.time_signature) * 1000)
     )
     clamped_ms = max(ELEVENLABS_MIN_TOTAL_MS, min(duration_ms, ELEVENLABS_MAX_TOTAL_MS))
+    lyrics_clause = ""
+    if not req.instrumental and req.lyrics and req.lyrics.strip():
+        lyrics_clause = f" Vocals sing: {req.lyrics.strip()[:800]}"
     prompt_text = (
         f"High-fidelity stereo {style_desc} loop at {req.bpm} BPM in {req.key} "
-        f"({req.time_signature}). {req.prompt.strip()}."
+        f"({req.time_signature}). {req.prompt.strip()}.{lyrics_clause}"
     )[:ELEVENLABS_MAX_PROMPT_CHARS]
 
     return {

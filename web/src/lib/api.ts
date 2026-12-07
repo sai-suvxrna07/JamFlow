@@ -7,6 +7,7 @@ export interface Project {
   bpm: number;
   key: string;
   time_signature: string;
+  lyrics?: string | null;
   workspace_json?: Record<string, unknown> | null;
   swing?: number;
   playback_mode?: PlaybackMode;
@@ -26,6 +27,7 @@ export interface ProjectUpdateInput {
   bpm?: number;
   key?: string;
   time_signature?: string;
+  lyrics?: string | null;
   workspace_json?: Record<string, unknown> | null;
   swing?: number;
   playback_mode?: PlaybackMode;
@@ -74,6 +76,7 @@ export interface TimelineSaveInput {
   bpm?: number;
   key?: string;
   time_signature?: string;
+  lyrics?: string | null;
   workspace_json?: Record<string, unknown> | null;
   swing?: number;
   playback_mode?: PlaybackMode;
@@ -438,9 +441,23 @@ export interface AssetRecord {
   type: string;
   size_bytes: number;
   duration_s: number;
-  source: "upload" | "generated" | "stem";
+  source: "upload" | "generated" | "stem" | "render" | "vocal";
+  metadata_json?: Record<string, unknown> | null;
   created_at: string;
   download_url: string | null;
+}
+
+export interface TranscribeAudioResponse {
+  text: string;
+  language: string | null;
+  provider: string;
+  model: string;
+  duration_s: number | null;
+  latency_ms: number;
+  cost_estimate: number;
+  available: boolean;
+  quota: QuotaInfo | null;
+  warnings: string[];
 }
 
 export interface StemOutputItem {
@@ -472,15 +489,38 @@ export function uploadAudioAsset(
   accessToken: string,
   file: File,
   projectId?: string,
+  options?: { durationS?: number; source?: "upload" | "vocal" },
 ): Promise<AssetRecord> {
   const form = new FormData();
   form.append("file", file);
   if (projectId) {
     form.append("project_id", projectId);
   }
+  if (options?.durationS != null && Number.isFinite(options.durationS)) {
+    form.append("duration_s", String(options.durationS));
+  }
+  if (options?.source) {
+    form.append("source", options.source);
+  }
   return apiRequest<AssetRecord>("/api/assets/upload", accessToken, {
     method: "POST",
     body: form,
+  });
+}
+
+export function transcribeAudioAsset(
+  accessToken: string,
+  assetId: string,
+  projectId?: string,
+  language?: string,
+): Promise<TranscribeAudioResponse> {
+  return apiRequest<TranscribeAudioResponse>("/api/ai/transcribe", accessToken, {
+    method: "POST",
+    body: JSON.stringify({
+      asset_id: assetId,
+      project_id: projectId ?? null,
+      language: language ?? null,
+    }),
   });
 }
 
@@ -881,6 +921,8 @@ export interface BeatGenerateInput {
   include_melody?: boolean;
   scale_lock?: boolean;
   generate_audio?: boolean;
+  lyrics?: string | null;
+  instrumental?: boolean;
 }
 
 export interface BeatGenerateResponse {

@@ -27,10 +27,12 @@ import { useDawStore } from "../stores/daw";
 import { useTimelineStore } from "../stores/timeline";
 import AiAssistantPanel from "./AiAssistantPanel.vue";
 import StemsPanel from "./StemsPanel.vue";
+import VocalRecorderPanel from "./VocalRecorderPanel.vue";
 
-type SubTab = "beat" | "fill" | "melody" | "stems";
+type SubTab = "beat" | "fill" | "melody" | "stems" | "vocals";
 
 const activeSubTab = ref<SubTab>("beat");
+const includeProjectLyrics = ref(true);
 
 const auth = useAuthStore();
 const timeline = useTimelineStore();
@@ -241,6 +243,7 @@ async function onGenerateBeat(): Promise<void> {
   daw.stopAiPreview();
 
   const motifBars = computeBeatMotifBars(beatSongBars.value);
+  const projectLyrics = includeProjectLyrics.value ? (timeline.project?.lyrics ?? "").trim() : "";
   const cleanedPrompt = (beatPrompt.value.trim() || `${beatGenre.value} groove`).slice(
     0,
     MAX_AI_PROMPT_CHARS,
@@ -259,6 +262,8 @@ async function onGenerateBeat(): Promise<void> {
       include_bass: beatIncludeBass.value,
       include_melody: beatIncludeMelody.value,
       scale_lock: beatScaleLock.value,
+      lyrics: projectLyrics || null,
+      instrumental: !projectLyrics,
     });
     beatResult.value = res;
     revokeBeatAudioUrl();
@@ -412,11 +417,26 @@ function onDiscardFill(): void {
   fillAppliedNotice.value = null;
 }
 
+function onUseLyricsInPrompt(event: Event): void {
+  const detail = (event as CustomEvent<{ lyrics?: string }>).detail;
+  const lyrics = detail?.lyrics?.trim();
+  if (!lyrics) return;
+  activeSubTab.value = "beat";
+  const marker = "\n\nCustom lyrics:\n";
+  const withoutOld = beatPrompt.value.includes(marker)
+    ? beatPrompt.value.slice(0, beatPrompt.value.indexOf(marker)).trimEnd()
+    : beatPrompt.value.trimEnd();
+  beatPrompt.value = `${withoutOld}${marker}${lyrics}`.slice(0, MAX_AI_PROMPT_CHARS);
+  includeProjectLyrics.value = true;
+}
+
 onMounted(() => {
   void refreshAiStatus();
+  window.addEventListener("musico:use-lyrics-in-prompt", onUseLyricsInPrompt);
 });
 
 onUnmounted(() => {
+  window.removeEventListener("musico:use-lyrics-in-prompt", onUseLyricsInPrompt);
   daw.stopAiPreview();
   revokeBeatAudioUrl();
 });
@@ -469,6 +489,17 @@ onUnmounted(() => {
           @click="activeSubTab = 'stems'"
         >
           Stems
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="subtab-btn"
+          :class="{ active: activeSubTab === 'vocals' }"
+          :aria-selected="activeSubTab === 'vocals'"
+          data-testid="ai-subtab-vocals"
+          @click="activeSubTab = 'vocals'"
+        >
+          Vocals
         </button>
       </div>
       <div class="studio-meta">
@@ -637,6 +668,10 @@ onUnmounted(() => {
         <label class="check-field">
           <input v-model="beatPlaceOnPlaylist" type="checkbox" />
           <span>Place on Playlist</span>
+        </label>
+        <label class="check-field">
+          <input v-model="includeProjectLyrics" type="checkbox" data-testid="beat-include-lyrics" />
+          <span>Include project lyrics in audio prompt</span>
         </label>
       </div>
 
@@ -992,8 +1027,13 @@ onUnmounted(() => {
     </div>
 
     <!-- STEMS -->
-    <div v-else class="studio-body">
+    <div v-else-if="activeSubTab === 'stems'" class="studio-body">
       <StemsPanel />
+    </div>
+
+    <!-- VOCALS -->
+    <div v-else class="studio-body" data-testid="vocals-panel">
+      <VocalRecorderPanel />
     </div>
   </section>
 </template>

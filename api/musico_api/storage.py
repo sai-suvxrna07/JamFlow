@@ -22,6 +22,7 @@ MIME_EXTENSION = {
     "audio/ogg": ".ogg",
     "audio/flac": ".flac",
     "audio/mp4": ".m4a",
+    "audio/webm": ".webm",
 }
 
 
@@ -47,6 +48,9 @@ def sniff_audio_mime(data: bytes) -> str | None:
         return "audio/flac"
     if data[4:8] == b"ftyp":
         return "audio/mp4"
+    # EBML / Matroska header used by browser MediaRecorder (audio/webm;codecs=opus).
+    if data[:4] == b"\x1a\x45\xdf\xa3":
+        return "audio/webm"
     return None
 
 
@@ -98,7 +102,9 @@ def validate_uploaded_audio(
     if mime_type is None:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail="Unsupported audio format. Upload a valid WAV, MP3, OGG, FLAC, or M4A file.",
+            detail=(
+                "Unsupported audio format. Upload a valid WAV, MP3, OGG, FLAC, M4A, or WebM file."
+            ),
         )
 
     duration_s = measure_audio_duration(data, mime_type, declared_duration_s)

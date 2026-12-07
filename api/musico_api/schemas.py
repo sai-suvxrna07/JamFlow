@@ -10,6 +10,7 @@ MAX_INSTRUMENT_JSON_BYTES = 64_000
 MAX_EFFECT_PARAMS_BYTES = 8_000
 MAX_NOTES_PER_CLIP = 4096
 MAX_AI_PROMPT_CHARS = 4000
+MAX_LYRICS_CHARS = 10_000
 _ALLOWED_URL_SCHEMES = {"http", "https", "blob", "local"}
 
 
@@ -86,6 +87,7 @@ class ProjectUpdate(BaseModel):
     bpm: int | None = Field(default=None, ge=20, le=300)
     key: str | None = Field(default=None, min_length=1, max_length=32)
     time_signature: str | None = Field(default=None, pattern=r"^\d{1,2}/\d{1,2}$")
+    lyrics: str | None = Field(default=None, max_length=MAX_LYRICS_CHARS)
     workspace_json: WorkspaceJson = None
     swing: float | None = Field(default=None, ge=0.0, le=1.0)
     playback_mode: Literal["pat", "song"] | None = None
@@ -100,6 +102,13 @@ class ProjectUpdate(BaseModel):
             raise ValueError("Must not be blank.")
         return cleaned
 
+    @field_validator("lyrics")
+    @classmethod
+    def normalize_lyrics(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip()[:MAX_LYRICS_CHARS] or None
+
 
 class ProjectRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -110,6 +119,7 @@ class ProjectRead(BaseModel):
     bpm: int
     key: str
     time_signature: str
+    lyrics: str | None = None
     workspace_json: dict[str, object] | None = None
     swing: float = 0.0
     playback_mode: Literal["pat", "song"] = "song"
@@ -203,10 +213,18 @@ class TimelineSaveRequest(BaseModel):
     bpm: int | None = Field(default=None, ge=20, le=300)
     key: str | None = Field(default=None, min_length=1, max_length=32)
     time_signature: str | None = Field(default=None, pattern=r"^\d{1,2}/\d{1,2}$")
+    lyrics: str | None = Field(default=None, max_length=MAX_LYRICS_CHARS)
     workspace_json: WorkspaceJson = None
     swing: float | None = Field(default=None, ge=0.0, le=1.0)
     playback_mode: Literal["pat", "song"] | None = None
     tracks: list[TrackWrite] = Field(default_factory=list, max_length=64)
+
+    @field_validator("lyrics")
+    @classmethod
+    def normalize_timeline_lyrics(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip()[:MAX_LYRICS_CHARS] or None
 
 
 class TimelineRead(BaseModel):
@@ -362,10 +380,31 @@ class AssetRead(BaseModel):
     type: str
     size_bytes: int
     duration_s: float
-    source: Literal["upload", "generated", "stem", "render"]
+    source: Literal["upload", "generated", "stem", "render", "vocal"]
     metadata_json: dict[str, object] | None = None
     created_at: datetime
     download_url: str | None = None
+
+
+class TranscribeAudioRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    asset_id: uuid.UUID
+    project_id: uuid.UUID | None = None
+    language: str | None = Field(default=None, min_length=2, max_length=16)
+
+
+class TranscribeAudioResponse(BaseModel):
+    text: str
+    language: str | None = None
+    provider: str
+    model: str
+    duration_s: float | None = None
+    latency_ms: int
+    cost_estimate: float
+    available: bool = True
+    quota: QuotaRead | None = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 class StemJobCreate(BaseModel):
@@ -911,6 +950,9 @@ class BeatGenerateRequest(BaseModel):
     include_melody: bool = True
     scale_lock: bool = True
     generate_audio: bool = True
+    # Optional custom lyrics for vocal-aware music providers (Lyria / ElevenLabs / future Suno).
+    lyrics: str | None = Field(default=None, max_length=MAX_LYRICS_CHARS)
+    instrumental: bool = True
 
     @field_validator("prompt", "key", mode="before")
     @classmethod
@@ -921,6 +963,21 @@ class BeatGenerateRequest(BaseModel):
                 raise ValueError("Must not be blank.")
             return cleaned
         return value
+
+    @field_validator("lyrics")
+    @classmethod
+    def normalize_beat_lyrics(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned[:MAX_LYRICS_CHARS] or None
+
+    @model_validator(mode="after")
+    def lyrics_imply_vocals(self) -> "BeatGenerateRequest":
+        if self.lyrics and self.instrumental:
+            # Custom lyrics always request a vocal-capable generation path.
+            self.instrumental = False
+        return self
 
 
 class BeatGenerateResponse(BaseModel):

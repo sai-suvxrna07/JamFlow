@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from musico_api.auth import AuthenticatedUser, get_authed_db, get_current_user
 from musico_api.config import Settings
 from musico_api.db import open_rls_session
-from musico_api.models import AiGeneration, Channel, Pattern, PlaylistLane, Project
+from musico_api.models import AiGeneration, Asset, Channel, Pattern, PlaylistLane, Project
 from musico_api.providers.arrangement import default_arrangement_plan
 from musico_api.providers.base import ChordRequest, MelodyRequest, MelodyResult, TokenUsage
 from musico_api.providers.beat_fill import (
@@ -55,6 +55,10 @@ from musico_api.providers.provider_status import (
     summarize_provider_error,
 )
 from musico_api.providers.style_engine import parse_prompt_music_plan
+from musico_api.providers.transcription import (
+    describe_transcription_error,
+    select_transcription_provider,
+)
 from musico_api.quota import QuotaStatus, consume_generation_quota, get_quota_status
 from musico_api.schemas import (
     AiArrangementSectionRead,
@@ -78,7 +82,10 @@ from musico_api.schemas import (
     MelodyGenerateResponse,
     QuotaRead,
     TokenUsageRead,
+    TranscribeAudioRequest,
+    TranscribeAudioResponse,
 )
+from musico_api.storage import StorageService, storage_path_belongs_to
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/ai", tags=["ai"])
@@ -411,6 +418,135 @@ def read_quota(
     cfg = _get_settings(request)
     qs = get_quota_status(db, user.id, daily_limit=cfg.daily_generation_limit)
     return QuotaRead(date=qs.date, used=qs.used, limit=qs.limit, remaining=qs.remaining)
+
+
+@router.post("/transcribe", response_model=TranscribeAudioResponse)
+def transcribe_audio(
+    request: Request,
+    payload: TranscribeAudioRequest,
+    user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_authed_db)],
+) -> TranscribeAudioResponse:
+    """Transcribe an owned audio asset via OpenAI Whisper when configured.
+
+    Gracefully returns HTTP 503 when no transcription provider/key is available.
+    Uses the same daily generation quota as other AI endpoints.
+    """
+    cfg = _get_settings(request)
+    provider = select_transcription_provider(cfg)
+    if provider is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Speech transcription is unavailable. Configure OPENAI_API_KEY to enable "
+                "automatic lyrics transcription, or enter lyrics manually."
+            ),
+        )
+
+    asset = db.scalar(select(Asset).where(Asset.id == payload.asset_id, Asset.owner_id == user.id))
+    if asset is None or not storage_path_belongs_to(asset.storage_path, user.id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found.")
+
+    if payload.project_id is not None:
+        owned = db.scalar(
+            select(Project.id).where(
+                Project.id == payload.project_id,
+                Project.owner_id == user.id,
+            )
+        )
+        if owned is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
+        if asset.project_id is not None and asset.project_id != payload.project_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Asset does not belong to the requested project.",
+            )
+
+    # Cap transcription to the same upload duration guardrail (5 min / 20 MB).
+    if asset.duration_s > 300.0 or asset.size_bytes > 20 * 1024 * 1024:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Audio exceeds transcription size/duration limits (20 MB / 5 min).",
+        )
+
+    quota = consume_generation_quota(db, user.id, daily_limit=cfg.daily_generation_limit)
+    storage = StorageService(cfg)
+    try:
+        audio_bytes = storage.get_bytes(asset.storage_path)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Stored audio file not found.",
+        ) from exc
+
+    filename = asset.storage_path.rsplit("/", 1)[-1] or "vocal.webm"
+    try:
+        result = provider.transcribe(
+            audio_bytes=audio_bytes,
+            filename=filename,
+            mime_type=asset.type,
+            duration_s=asset.duration_s,
+            language=payload.language,
+        )
+    except Exception as exc:
+        detail = describe_transcription_error(exc)
+        db.add(
+            AiGeneration(
+                owner_id=user.id,
+                project_id=payload.project_id or asset.project_id,
+                kind="transcribe",
+                provider=provider.name[:64],
+                prompt="",
+                attempts=1,
+                valid=False,
+                latency_ms=0,
+                cost_estimate=0.0,
+                metadata_json={"error": detail[:500], "asset_id": str(asset.id)},
+            )
+        )
+        db.flush()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Transcription failed: {detail}",
+        ) from exc
+
+    db.add(
+        AiGeneration(
+            owner_id=user.id,
+            project_id=payload.project_id or asset.project_id,
+            kind="transcribe",
+            provider=result.provider[:64],
+            prompt=result.text[:500],
+            attempts=1,
+            valid=True,
+            latency_ms=result.latency_ms,
+            cost_estimate=result.cost_estimate,
+            metadata_json={
+                "asset_id": str(asset.id),
+                "model": result.model,
+                "language": result.language,
+            },
+        )
+    )
+    db.flush()
+
+    return TranscribeAudioResponse(
+        text=result.text,
+        language=result.language,
+        provider=result.provider,
+        model=result.model,
+        duration_s=result.duration_s,
+        latency_ms=result.latency_ms,
+        cost_estimate=result.cost_estimate,
+        available=True,
+        quota=QuotaRead(
+            date=quota.date,
+            used=quota.used,
+            limit=quota.limit,
+            remaining=quota.remaining,
+        ),
+        warnings=[],
+    )
 
 
 @router.get("/status", response_model=AiStatusResponse)
@@ -964,7 +1100,8 @@ def generate_beat(
             bars=payload.bars,
             song_bars=payload.song_bars,
             time_signature=payload.time_signature,
-            instrumental=True,
+            instrumental=payload.instrumental,
+            lyrics=payload.lyrics,
             style_label=plan.style.label,
             sections=tuple(
                 MusicSectionCue(

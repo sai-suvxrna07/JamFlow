@@ -71,6 +71,8 @@ def save_timeline(
         project.time_signature = payload.time_signature
     if payload.workspace_json is not None:
         project.workspace_json = payload.workspace_json
+    if "lyrics" in payload.model_fields_set:
+        project.lyrics = payload.lyrics
     if payload.swing is not None:
         project.swing = payload.swing
     if payload.playback_mode is not None:
