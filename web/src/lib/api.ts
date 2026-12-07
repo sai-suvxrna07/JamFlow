@@ -313,13 +313,7 @@ export interface TokenUsage {
   total_tokens: number;
 }
 
-export type AiProviderKey =
-  | "openai"
-  | "openai_beat"
-  | "gemini"
-  | "lyria"
-  | "elevenlabs"
-  | "suno";
+export type AiProviderKey = "openai" | "openai_beat" | "gemini" | "lyria" | "elevenlabs" | "suno";
 
 export interface AiProviderStatusItem {
   provider: AiProviderKey;
