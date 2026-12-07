@@ -213,6 +213,4 @@ def test_transcription_helpers_without_key() -> None:
     )
 
     assert select_transcription_provider(Settings(openai_api_key=None)) is None
-    assert "timed out" in describe_transcription_error(
-        __import__("httpx").TimeoutException("boom")
-    )
+    assert "timed out" in describe_transcription_error(__import__("httpx").TimeoutException("boom"))
