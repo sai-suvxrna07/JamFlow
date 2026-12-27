@@ -13,6 +13,7 @@ import {
   type PolyLayeredEngineSpec,
 } from "./presets";
 import { getChannelRootNote } from "./scheduler";
+import { fallbackSynthCutoffHz } from "./warmth";
 
 interface VoiceTriggerFn {
   (pitch: number, durationSec: number, time: number | undefined, velocity: number): void;
@@ -336,7 +337,7 @@ function buildMonoSubVoice(
   }
 
   const oscOpts = buildOscillatorOptions({
-    type: spec.oscillatorType ?? "sawtooth",
+    type: spec.oscillatorType ?? "triangle",
     count: spec.oscCount,
     spread: spec.oscSpread,
   });
@@ -735,7 +736,7 @@ export class ChannelVoicePool {
         ? channel.instrument_json.waveform
         : channel.kind === "fm_synth"
           ? "sine"
-          : "sawtooth";
+          : "triangle";
 
     const preset = getChannelPreset(channel);
     if (preset) {
@@ -801,16 +802,22 @@ export class ChannelVoicePool {
       const harmonicity =
         typeof channel.instrument_json?.harmonicity === "number"
           ? channel.instrument_json.harmonicity
-          : 2.5;
+          : 2;
       const modulationIndex =
         typeof channel.instrument_json?.modulationIndex === "number"
           ? channel.instrument_json.modulationIndex
-          : 6;
+          : 3.4;
+      const tone = new Tone.Filter({
+        type: "lowpass",
+        frequency: 2800,
+        Q: 0.75,
+        rolloff: -12,
+      }).connect(panner);
       const fm = new Tone.PolySynth(Tone.FMSynth, {
         harmonicity,
         modulationIndex,
-        envelope: { attack: 0.01, decay: 0.25, sustain: 0.35, release: 0.35 },
-      }).connect(panner);
+        envelope: { attack: 0.022, decay: 0.45, sustain: 0.32, release: 0.55 },
+      }).connect(tone);
       fm.maxPolyphony = MAX_POLYPHONY;
       return {
         channelId: channel.id,
@@ -824,18 +831,24 @@ export class ChannelVoicePool {
         },
         panner,
         gain,
-        disposables: [fm],
+        disposables: [fm, tone],
       };
     }
 
     const oscType = (
-      ["sine", "triangle", "sawtooth", "square"].includes(waveform) ? waveform : "sawtooth"
+      ["sine", "triangle", "sawtooth", "square"].includes(waveform) ? waveform : "triangle"
     ) as "sine" | "triangle" | "sawtooth" | "square";
 
+    const tone = new Tone.Filter({
+      type: "lowpass",
+      frequency: fallbackSynthCutoffHz(oscType),
+      Q: 0.75,
+      rolloff: -12,
+    }).connect(panner);
     const synth = new Tone.PolySynth(Tone.Synth, {
       oscillator: { type: oscType },
-      envelope: { attack: 0.012, decay: 0.22, sustain: 0.4, release: 0.3 },
-    }).connect(panner);
+      envelope: { attack: 0.028, decay: 0.28, sustain: 0.42, release: 0.45 },
+    }).connect(tone);
     synth.maxPolyphony = MAX_POLYPHONY;
 
     return {
@@ -850,7 +863,7 @@ export class ChannelVoicePool {
       },
       panner,
       gain,
-      disposables: [synth],
+      disposables: [synth, tone],
     };
   }
 
@@ -870,7 +883,7 @@ export class ChannelVoicePool {
           ? channel.instrument_json.waveform
           : channel.kind === "fm_synth"
             ? "sine"
-            : "sawtooth";
+            : "triangle";
       const presetId = getChannelPreset(channel)?.id ?? null;
 
       const existing = this.voices.get(channel.id);

@@ -19,7 +19,7 @@ STARTER_TRACKS: list[dict[str, Any]] = [
         "bpm": 118,
         "key": "F# minor",
         "time_signature": "4/4",
-        "blurb": "Synthwave pulse with a bright lead and four-on-the-floor kick.",
+        "blurb": "Synthwave pulse with a warm lead and four-on-the-floor kick.",
         "swing": 0.04,
     },
     {
@@ -78,7 +78,7 @@ def starter_daw_payload(preset_id: str, project_id: uuid.UUID) -> dict[str, Any]
         lead_notes = _notes([(72, 0.5, 0.5, 0.74), (71, 1.5, 0.5, 0.7), (69, 2.5, 1.0, 0.76)])
         keys_kind, keys_inst = (
             "fm_synth",
-            {"harmonicity": 2.0, "modulationIndex": 3.2, "rootNote": 60},
+            {"harmonicity": 1.0, "modulationIndex": 2.8, "rootNote": 60},
         )
         lead_inst = {"waveform": "triangle", "rootNote": 60}
     elif preset_id == "neon-drive":
@@ -97,8 +97,8 @@ def starter_daw_payload(preset_id: str, project_id: uuid.UUID) -> dict[str, Any]
                 (64, 3, 1, 0.8),
             ]
         )
-        keys_kind, keys_inst = "synth", {"waveform": "sawtooth", "rootNote": 60}
-        lead_inst = {"waveform": "square", "rootNote": 60}
+        keys_kind, keys_inst = "synth", {"waveform": "triangle", "rootNote": 60}
+        lead_inst = {"waveform": "triangle", "rootNote": 60}
     else:
         kick_hits, snare_hits, hat_hits = {0, 6, 10}, {4, 12}, {0, 2, 3, 4, 6, 8, 10, 11, 12, 14}
         bass_notes = _notes([(36, 0, 1.5, 0.88), (36, 2, 0.5, 0.8), (43, 2.5, 1.5, 0.84)])
@@ -114,7 +114,7 @@ def starter_daw_payload(preset_id: str, project_id: uuid.UUID) -> dict[str, Any]
         )
         lead_notes = _notes([(76, 1, 0.5, 0.7), (74, 1.5, 0.5, 0.68), (72, 3, 1, 0.74)])
         keys_kind, keys_inst = "synth", {"waveform": "triangle", "rootNote": 60}
-        lead_inst = {"waveform": "sawtooth", "rootNote": 60}
+        lead_inst = {"waveform": "triangle", "rootNote": 60}
 
     channels = [
         {

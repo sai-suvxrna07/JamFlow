@@ -221,7 +221,7 @@ export function createDefaultMixerInserts(pid: string): MixerInsert[] {
           type: "reverb",
           enabled: true,
           wet: 1.0,
-          params: { decay: 2.8, preDelay: 0.02 },
+          params: { roomSize: 0.62, dampening: 2600 },
         },
       ];
     } else if (i === 16) {
@@ -586,7 +586,7 @@ export const useDawStore = defineStore("daw", () => {
         name: "Lead Synth",
         kind: "synth",
         color: "#38bdf8",
-        instrument_json: { waveform: "sawtooth", rootNote: 60 },
+        instrument_json: { waveform: "triangle", rootNote: 60 },
         asset_id: null,
         volume: 0.7,
         pan: 0,
@@ -859,8 +859,8 @@ export const useDawStore = defineStore("daw", () => {
     const defaultInstrument: Record<ChannelKind, Record<string, unknown>> = {
       sampler: { sampleUrl: "/samples/kick-punch.wav", rootNote: 60 },
       drum_kit: { sampleUrl: "/samples/snare-crisp.wav", rootNote: 60 },
-      synth: { waveform: "sawtooth", rootNote: 60 },
-      fm_synth: { waveform: "sine", harmonicity: 2.5, modulationIndex: 6, rootNote: 48 },
+      synth: { waveform: "triangle", rootNote: 60 },
+      fm_synth: { waveform: "sine", harmonicity: 2, modulationIndex: 3.4, rootNote: 48 },
     };
 
     const channel: Channel = {
@@ -1954,6 +1954,10 @@ export const useDawStore = defineStore("daw", () => {
 
     const timeline = useTimelineStore();
     const bpm = options.bpm ?? timeline.project?.bpm ?? 120;
+    // Yield so the Preview click can paint before the heavier Tone graph sync.
+    await new Promise<void>((resolve) => {
+      window.setTimeout(resolve, 0);
+    });
     dawAudioEngine.syncMixerInserts(previewInserts);
     dawAudioEngine.syncChannels(previewChannels);
     dawAudioEngine.setBpm(bpm);

@@ -78,6 +78,10 @@ def test_guest_session_can_seed_starters_export_and_serve_frontend(tmp_path: Pat
         body = daw.json()
         assert len(body["channels"]) >= 4
         assert len(body["patterns"]) >= 1
+        for channel in body["channels"]:
+            waveform = (channel.get("instrument_json") or {}).get("waveform")
+            if waveform is not None:
+                assert waveform in {"sine", "triangle"}
 
         chords = client.post(
             "/api/ai/chords",

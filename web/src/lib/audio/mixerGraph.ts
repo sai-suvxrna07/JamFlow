@@ -2,6 +2,12 @@ import * as Tone from "tone";
 
 import type { MixerEffectSlot, MixerEffectType, MixerInsert, MixerSendRoute } from "../api";
 import { SILENT_METER, StereoMeterTap, type StereoMeterReading } from "./meterWorklet";
+import {
+  createFxReturnDamper,
+  createMasterWarmthChain,
+  createTrackToneFilter,
+  type MasterWarmthChain,
+} from "./warmth";
 
 export const MAX_FX_SLOTS = 6;
 
@@ -290,16 +296,16 @@ export const FX_CATALOG: FxCatalogEntry[] = [
     label: "Lush Reverb",
     category: "Space",
     defaultWet: 0.35,
-    defaultParams: { roomSize: 0.72, dampening: 3200 },
+    defaultParams: { roomSize: 0.64, dampening: 2600 },
     paramSpecs: [
-      { key: "roomSize", label: "Size", min: 0.05, max: 0.98, step: 0.02, defaultValue: 0.72 },
+      { key: "roomSize", label: "Size", min: 0.05, max: 0.98, step: 0.02, defaultValue: 0.64 },
       {
         key: "dampening",
         label: "Damp",
         min: 400,
         max: 10000,
         step: 100,
-        defaultValue: 3200,
+        defaultValue: 2600,
         unit: "Hz",
       },
     ],
@@ -436,6 +442,7 @@ interface InsertBusNodes {
   fxChain: FxNodeHandle[];
   fxSlotIds: string[];
   fxSignature: string;
+  trackTone: Tone.Filter | null;
   widener: Tone.StereoWidener;
   panner: Tone.Panner;
   fader: Tone.Gain;
@@ -457,6 +464,35 @@ function buildQuantizerCurve(bits: number): Float32Array {
     curve[i] = Math.round(x * steps) / steps;
   }
   return curve;
+}
+
+function wrapSpaceEffect(
+  node: Tone.ToneAudioNode,
+  kind: "reverb" | "delay",
+  update: (slot: MixerEffectSlot) => void,
+): FxNodeHandle {
+  const damper = createFxReturnDamper(kind);
+  node.connect(damper);
+  return {
+    input: node,
+    output: damper,
+    primaryNode: node as unknown as Record<string, unknown>,
+    update,
+    dispose: () => {
+      try {
+        node.disconnect();
+        node.dispose();
+      } catch {
+        // ignore
+      }
+      try {
+        damper.disconnect();
+        damper.dispose();
+      } catch {
+        // ignore
+      }
+    },
+  };
 }
 
 function wrapSingleNode(
@@ -607,14 +643,14 @@ function createToneEffectHandle(slot: MixerEffectSlot): FxNodeHandle {
     }
     case "reverb": {
       const verb = new Tone.Freeverb({
-        roomSize: Math.max(0.05, Math.min(0.98, Number(p.roomSize ?? 0.72))),
-        dampening: Math.max(400, Math.min(12000, Number(p.dampening ?? 3200))),
+        roomSize: Math.max(0.05, Math.min(0.98, Number(p.roomSize ?? 0.64))),
+        dampening: Math.max(400, Math.min(12000, Number(p.dampening ?? 2600))),
         wet: Math.max(0, Math.min(1, slot.wet)),
       });
-      return wrapSingleNode(verb, (s) => {
+      return wrapSpaceEffect(verb, "reverb", (s) => {
         const sp = s.params ?? {};
-        verb.roomSize.value = Math.max(0.05, Math.min(0.98, Number(sp.roomSize ?? 0.72)));
-        verb.dampening = Math.max(400, Math.min(12000, Number(sp.dampening ?? 3200)));
+        verb.roomSize.value = Math.max(0.05, Math.min(0.98, Number(sp.roomSize ?? 0.64)));
+        verb.dampening = Math.max(400, Math.min(12000, Number(sp.dampening ?? 2600)));
         verb.wet.value = Math.max(0, Math.min(1, s.wet));
       });
     }
@@ -624,7 +660,7 @@ function createToneEffectHandle(slot: MixerEffectSlot): FxNodeHandle {
         feedback: Math.max(0, Math.min(0.9, Number(p.feedback ?? 0.35))),
         wet: Math.max(0, Math.min(1, slot.wet)),
       });
-      return wrapSingleNode(del, (s) => {
+      return wrapSpaceEffect(del, "delay", (s) => {
         const sp = s.params ?? {};
         del.delayTime.value = Math.max(0.02, Math.min(1, Number(sp.delayTime ?? 0.25)));
         del.feedback.value = Math.max(0, Math.min(0.9, Number(sp.feedback ?? 0.35)));
@@ -707,36 +743,47 @@ function createToneEffectHandle(slot: MixerEffectSlot): FxNodeHandle {
 
 export class MixerGraph {
   private readonly buses = new Map<number, InsertBusNodes>();
-  private masterSafetyLimiter: Tone.Limiter | null = null;
+  private masterWarmth: MasterWarmthChain | null = null;
   private initialized = false;
 
   private ensureInitialized(): void {
     if (this.initialized || typeof window === "undefined") return;
     this.initialized = true;
-    this.masterSafetyLimiter = new Tone.Limiter(-0.3).toDestination();
+    this.masterWarmth = createMasterWarmthChain();
+    this.masterWarmth.output.toDestination();
     for (let i = 0; i <= 16; i++) {
       this.createBus(i);
     }
   }
 
+  private masterDestination(): Tone.ToneAudioNode {
+    return this.masterWarmth?.input ?? Tone.getDestination();
+  }
+
   private createBus(insertIndex: number): InsertBusNodes {
     const input = new Tone.Gain(1);
+    const trackTone = insertIndex === 0 ? null : createTrackToneFilter();
     const widener = new Tone.StereoWidener(0.5); // 0.5 = normal 1.0 stereo width
     const panner = new Tone.Panner(0);
     const fader = new Tone.Gain(0.85);
 
-    input.connect(widener);
+    if (trackTone) {
+      input.connect(trackTone);
+      trackTone.connect(widener);
+    } else {
+      input.connect(widener);
+    }
     widener.connect(panner);
     panner.connect(fader);
 
     if (insertIndex === 0) {
-      fader.connect(this.masterSafetyLimiter ?? Tone.getDestination());
+      fader.connect(this.masterDestination());
     } else {
       const master = this.buses.get(0);
       if (master) {
         fader.connect(master.input);
       } else {
-        fader.connect(this.masterSafetyLimiter ?? Tone.getDestination());
+        fader.connect(this.masterDestination());
       }
     }
 
@@ -756,6 +803,7 @@ export class MixerGraph {
       fxChain: [],
       fxSlotIds: [],
       fxSignature: "",
+      trackTone,
       widener,
       panner,
       fader,
@@ -844,7 +892,11 @@ export class MixerGraph {
         // Skip effect if WebAudio node fails in headless environment
       }
     }
-    cursor.connect(bus.widener);
+    if (bus.trackTone) {
+      cursor.connect(bus.trackTone);
+    } else {
+      cursor.connect(bus.widener);
+    }
   }
 
   private syncBusSends(sourceIndex: number, bus: InsertBusNodes, sends: MixerSendRoute[]): void {
