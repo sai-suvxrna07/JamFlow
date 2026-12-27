@@ -1,8 +1,9 @@
-from fastapi import APIRouter, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from google.genai import errors as genai_errors
 
 from app.gemini_client import analyze_recording
 from app.schemas import AnalyzeResponse
+from app.security import require_legacy_api_token
 
 router = APIRouter()
 
@@ -10,7 +11,10 @@ ALLOWED_MIME_TYPES = {"audio/webm", "audio/wav", "audio/mpeg", "audio/mp4", "aud
 
 
 @router.post("/analyze", response_model=AnalyzeResponse)
-async def analyze(audio: UploadFile) -> AnalyzeResponse:
+async def analyze(
+    audio: UploadFile,
+    _: None = Depends(require_legacy_api_token),
+) -> AnalyzeResponse:
     mime_type = audio.content_type or "audio/webm"
     if mime_type not in ALLOWED_MIME_TYPES:
         raise HTTPException(status_code=400, detail=f"Unsupported audio type: {mime_type}")

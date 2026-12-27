@@ -1,14 +1,18 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from google.genai import errors as genai_errors
 
 from app.gemini_client import interpret_command
 from app.schemas import CommandRequest, CommandResponse
+from app.security import require_legacy_api_token
 
 router = APIRouter()
 
 
 @router.post("/command", response_model=CommandResponse)
-async def command(request: CommandRequest) -> CommandResponse:
+async def command(
+    request: CommandRequest,
+    _: None = Depends(require_legacy_api_token),
+) -> CommandResponse:
     try:
         arrangement = interpret_command(
             request.instruction, request.arrangement, request.song_length_bars
