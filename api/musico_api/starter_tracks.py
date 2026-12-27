@@ -129,12 +129,15 @@ def starter_daw_payload(preset_id: str, project_id: uuid.UUID) -> dict[str, Any]
             "halfTimeMix": 0.28,
             "lofi": 0.16,
         }
-        keys_kind, keys_inst = "fm_synth", {
-            "harmonicity": 1.0,
-            "modulationIndex": 2.4,
-            "rootNote": 60,
-            "darkTone": {**dark_melody, "subMix": 0.0, "halfTimeMix": 0.0},
-        }
+        keys_kind, keys_inst = (
+            "fm_synth",
+            {
+                "harmonicity": 1.0,
+                "modulationIndex": 2.4,
+                "rootNote": 60,
+                "darkTone": {**dark_melody, "subMix": 0.0, "halfTimeMix": 0.0},
+            },
+        )
         lead_inst = {"waveform": "triangle", "rootNote": 60, "darkTone": dark_melody}
     else:
         kick_hits, snare_hits, hat_hits = {0, 6, 10}, {4, 12}, {0, 2, 3, 4, 6, 8, 10, 11, 12, 14}
