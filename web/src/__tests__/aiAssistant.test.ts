@@ -128,7 +128,7 @@ describe("Phase 3 AI melody and chords client flow", () => {
     ).rejects.toMatchObject({
       name: "ApiError",
       status: 0,
-      message: expect.stringContaining("Could not reach the Musico API server"),
+      message: expect.stringContaining("Could not reach the Musicly API server"),
     });
     expect(new ApiError(0, "x").status).toBe(0);
   });

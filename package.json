@@ -1,0 +1,11 @@
+{
+  "name": "musicly",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Musicly browser music studio",
+  "scripts": {
+    "install:all": "npm --prefix web ci && python3 -m pip install -e ./api",
+    "build": "npm --prefix web ci && npm --prefix web run build && python3 -m pip install -e ./api",
+    "start": "python3 -m musico_api.serve"
+  }
+}

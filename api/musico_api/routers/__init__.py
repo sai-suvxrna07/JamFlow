@@ -1,1 +1,1 @@
-"""Musico API route modules."""
+"""Musicly API route modules."""

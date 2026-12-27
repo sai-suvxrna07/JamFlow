@@ -3,6 +3,7 @@ from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     CheckConstraint,
     Date,
@@ -13,19 +14,22 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    Uuid,
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from musico_api.db import Base
+
+PortableJSON = JSON().with_variant(JSONB(), "postgresql")
 
 
 class Profile(Base):
     __tablename__ = "profiles"
 
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
     email: Mapped[str | None] = mapped_column(Text, nullable=True)
     display_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -48,19 +52,18 @@ class Project(Base):
         CheckConstraint("swing >= 0.0 AND swing <= 1.0", name="ck_projects_swing_range"),
         CheckConstraint("playback_mode IN ('pat', 'song')", name="ck_projects_playback_mode"),
         CheckConstraint(
-            "lyrics IS NULL OR char_length(lyrics) <= 10000",
+            "lyrics IS NULL OR length(lyrics) <= 10000",
             name="ck_projects_lyrics_length",
         ),
         Index("ix_projects_owner_updated", "owner_id", "updated_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        server_default=text("gen_random_uuid()"),
     )
-    owner_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    owner_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     title: Mapped[str] = mapped_column(String(120), nullable=False)
     bpm: Mapped[int] = mapped_column(Integer, nullable=False, default=120, server_default="120")
     key: Mapped[str] = mapped_column(
@@ -76,7 +79,7 @@ class Project(Base):
         server_default="'4/4'",
     )
     lyrics: Mapped[str | None] = mapped_column(Text, nullable=True)
-    workspace_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    workspace_json: Mapped[dict[str, Any] | None] = mapped_column(PortableJSON, nullable=True)
     swing: Mapped[float] = mapped_column(Float, nullable=False, default=0.0, server_default="0.0")
     playback_mode: Mapped[str] = mapped_column(
         String(8),
@@ -137,13 +140,12 @@ class Track(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        server_default=text("gen_random_uuid()"),
     )
     project_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         ForeignKey("projects.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -203,13 +205,12 @@ class Clip(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        server_default=text("gen_random_uuid()"),
     )
     track_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         ForeignKey("tracks.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -231,7 +232,7 @@ class Clip(Base):
         default=4.0,
         server_default="4.0",
     )
-    midi_json: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB, nullable=True)
+    midi_json: Mapped[list[dict[str, Any]] | None] = mapped_column(PortableJSON, nullable=True)
     storage_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -252,7 +253,7 @@ class UsageQuota(Base):
     __tablename__ = "usage_quota"
     __table_args__ = (CheckConstraint("generations_used >= 0", name="ck_usage_quota_non_negative"),)
 
-    owner_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    owner_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
     date: Mapped[date] = mapped_column(Date, primary_key=True)
     generations_used: Mapped[int] = mapped_column(
         Integer,
@@ -287,14 +288,13 @@ class Asset(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        server_default=text("gen_random_uuid()"),
     )
-    owner_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    owner_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     project_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         ForeignKey("projects.id", ondelete="SET NULL"),
         nullable=True,
     )
@@ -305,7 +305,7 @@ class Asset(Base):
         Float, nullable=False, default=0.0, server_default="0"
     )
     source: Mapped[str] = mapped_column(String(16), nullable=False)
-    metadata_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    metadata_json: Mapped[dict[str, Any] | None] = mapped_column(PortableJSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -329,14 +329,13 @@ class Job(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        server_default=text("gen_random_uuid()"),
     )
-    owner_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    owner_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     project_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         ForeignKey("projects.id", ondelete="SET NULL"),
         nullable=True,
     )
@@ -347,8 +346,8 @@ class Job(Base):
         default="queued",
         server_default="'queued'",
     )
-    input: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
-    output: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    input: Mapped[dict[str, Any]] = mapped_column(PortableJSON, nullable=False)
+    output: Mapped[dict[str, Any] | None] = mapped_column(PortableJSON, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
     cost_estimate: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -379,13 +378,12 @@ class Channel(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        server_default=text("gen_random_uuid()"),
     )
     project_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         ForeignKey("projects.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -398,13 +396,13 @@ class Channel(Base):
         server_default=text("'#38bdf8'"),
     )
     instrument_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONB,
+        PortableJSON,
         nullable=False,
         default=dict,
-        server_default=text("'{}'::jsonb"),
+        server_default=text("'{}'"),
     )
     asset_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         ForeignKey("assets.id", ondelete="SET NULL"),
         nullable=True,
     )
@@ -470,13 +468,12 @@ class Pattern(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        server_default=text("gen_random_uuid()"),
     )
     project_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         ForeignKey("projects.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -506,10 +503,10 @@ class Pattern(Base):
         server_default=text("0.0"),
     )
     channel_data: Mapped[dict[str, Any]] = mapped_column(
-        JSONB,
+        PortableJSON,
         nullable=False,
         default=dict,
-        server_default=text("'{}'::jsonb"),
+        server_default=text("'{}'"),
     )
     order: Mapped[int] = mapped_column(
         "order",
@@ -544,13 +541,12 @@ class PlaylistLane(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        server_default=text("gen_random_uuid()"),
     )
     project_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         ForeignKey("projects.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -625,13 +621,12 @@ class PlaylistItem(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        server_default=text("gen_random_uuid()"),
     )
     lane_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         ForeignKey("playlist_lanes.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -662,17 +657,17 @@ class PlaylistItem(Base):
         server_default=text("0.0"),
     )
     pattern_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         ForeignKey("patterns.id", ondelete="CASCADE"),
         nullable=True,
     )
     asset_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         ForeignKey("assets.id", ondelete="SET NULL"),
         nullable=True,
     )
     automation_clip_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         ForeignKey("automation_clips.id", ondelete="CASCADE"),
         nullable=True,
     )
@@ -695,9 +690,9 @@ class PlaylistItem(Base):
 class MixerInsert(Base):
     __tablename__ = "mixer_inserts"
 
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     project_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         ForeignKey("projects.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
@@ -710,8 +705,12 @@ class MixerInsert(Base):
     stereo_width: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
     muted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     solo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    effects_json: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
-    sends_json: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    effects_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        PortableJSON, nullable=False, default=list
+    )
+    sends_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        PortableJSON, nullable=False, default=list
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -740,13 +739,12 @@ class AutomationClip(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        server_default=text("gen_random_uuid()"),
     )
     project_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         ForeignKey("projects.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -760,7 +758,10 @@ class AutomationClip(Base):
         String(24), nullable=False, default="#fb7185", server_default="'#fb7185'"
     )
     points_json: Mapped[list[dict[str, Any]]] = mapped_column(
-        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+        PortableJSON,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -790,14 +791,13 @@ class AiGeneration(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        server_default=text("gen_random_uuid()"),
     )
-    owner_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    owner_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     project_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True),
+        Uuid(as_uuid=True),
         ForeignKey("projects.id", ondelete="SET NULL"),
         nullable=True,
     )
@@ -812,7 +812,7 @@ class AiGeneration(Base):
     cost_estimate: Mapped[float] = mapped_column(
         Float, nullable=False, default=0.0, server_default="0.0"
     )
-    metadata_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    metadata_json: Mapped[dict[str, Any] | None] = mapped_column(PortableJSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

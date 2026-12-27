@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { reactive, ref } from "vue";
+import { onMounted, reactive, ref } from "vue";
 
-import type { Project } from "../lib/api";
+import { listStarterTracks, type Project, type StarterTrack } from "../lib/api";
 import { useProjectsStore } from "../stores/projects";
 
 const MUSICAL_KEYS = [
@@ -28,8 +28,41 @@ const TIME_SIGNATURES = ["4/4", "3/4", "6/8", "5/4", "7/8"];
 const store = useProjectsStore();
 
 const emit = defineEmits<{
-  (e: "open-project", projectId: string): void;
+  (e: "open-project", projectId: string, autoplay?: boolean): void;
 }>();
+
+const starters = ref<StarterTrack[]>([]);
+
+onMounted(() => {
+  void listStarterTracks()
+    .then((items) => {
+      starters.value = items;
+    })
+    .catch(() => {
+      starters.value = [];
+    });
+});
+
+function projectForStarter(starter: StarterTrack): Project | undefined {
+  return store.projects.find((project) => project.title === starter.title);
+}
+
+async function playStarter(starter: StarterTrack): Promise<void> {
+  const existing = projectForStarter(starter);
+  if (existing) {
+    emit("open-project", existing.id, true);
+    return;
+  }
+  const created = await store.createProject({
+    title: starter.title,
+    bpm: starter.bpm,
+    key: starter.key,
+    time_signature: starter.time_signature,
+  });
+  if (created) {
+    emit("open-project", created.id, true);
+  }
+}
 
 const newProject = reactive({
   title: "",
@@ -95,6 +128,37 @@ async function handleDelete(projectId: string): Promise<void> {
 
 <template>
   <section class="workspace">
+    <div class="hero card">
+      <p class="eyebrow">Start in seconds</p>
+      <h2>Play a starter track, then make it yours.</h2>
+      <p class="muted">
+        Musicly opens with three arranged sketches. Hit Play to hear Tone.js playback immediately,
+        then edit drums, piano roll notes, and harmony with the built-in theory tools.
+      </p>
+    </div>
+
+    <div v-if="starters.length > 0" class="starter-grid">
+      <article v-for="starter in starters" :key="starter.id" class="card starter-card">
+        <p class="eyebrow">{{ starter.key }} · {{ starter.bpm }} BPM</p>
+        <h3>{{ starter.title }}</h3>
+        <p class="muted">{{ starter.blurb }}</p>
+        <div class="item-actions">
+          <button type="button" class="btn primary" @click="playStarter(starter)">Play</button>
+          <button
+            type="button"
+            class="btn secondary"
+            @click="
+              projectForStarter(starter)
+                ? emit('open-project', projectForStarter(starter)!.id)
+                : playStarter(starter)
+            "
+          >
+            Open
+          </button>
+        </div>
+      </article>
+    </div>
+
     <div class="card">
       <h2>New project</h2>
       <form class="project-form" @submit.prevent="handleCreate">
@@ -205,7 +269,14 @@ async function handleDelete(projectId: string): Promise<void> {
               </p>
             </div>
             <div class="item-actions">
-              <button type="button" class="btn primary" @click="emit('open-project', project.id)">
+              <button
+                type="button"
+                class="btn primary"
+                @click="emit('open-project', project.id, true)"
+              >
+                Play
+              </button>
+              <button type="button" class="btn secondary" @click="emit('open-project', project.id)">
                 Open Studio
               </button>
               <button type="button" class="btn secondary" @click="startEdit(project)">Edit</button>
@@ -229,6 +300,31 @@ async function handleDelete(projectId: string): Promise<void> {
 .workspace {
   display: grid;
   gap: 1.25rem;
+}
+
+.hero h2,
+.starter-card h3 {
+  margin: 0.2rem 0 0.45rem;
+}
+
+.eyebrow {
+  margin: 0;
+  color: var(--daw-teal);
+  font-size: 0.75rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.starter-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.9rem;
+}
+
+.starter-card {
+  display: grid;
+  gap: 0.55rem;
+  align-content: start;
 }
 
 h2 {
@@ -305,6 +401,10 @@ h2 {
   .title-field,
   .submit-btn {
     grid-column: 1 / -1;
+  }
+
+  .starter-grid {
+    grid-template-columns: 1fr;
   }
 }
 </style>

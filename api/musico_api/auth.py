@@ -12,10 +12,13 @@ from sqlalchemy.orm import Session
 from musico_api import audit as audit_events
 from musico_api.config import Settings, get_settings
 from musico_api.db import open_rls_session
+from musico_api.identity import identity_user_from_request
 from musico_api.security import SecurityState, enforce_user_rate_limits
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 _ASYMMETRIC_ALGS = {"ES256", "RS256"}
+GUEST_AUDIENCE = "musicly-guest"
+GUEST_ISSUER = "musicly"
 
 
 class AuthenticatedUser(BaseModel):
@@ -34,6 +37,54 @@ def _unauthorized(detail: str) -> HTTPException:
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail=detail,
         headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def supabase_auth_configured(settings: Settings) -> bool:
+    return bool(settings.supabase_jwt_secret or settings.resolved_jwks_url)
+
+
+def resolved_auth_mode(settings: Settings) -> str:
+    mode = (settings.auth_mode or "auto").strip().lower()
+    if mode in {"supabase", "guest", "cursor"}:
+        return mode
+    if settings.cursor_app_id:
+        return "cursor"
+    if supabase_auth_configured(settings):
+        return "supabase"
+    return "guest"
+
+
+def verify_guest_jwt(token: str, settings: Settings) -> AuthenticatedUser:
+    secret = settings.guest_jwt_secret
+    if not secret:
+        raise _unauthorized("Guest sessions are not configured.")
+    try:
+        payload = jwt.decode(
+            token,
+            secret,
+            algorithms=["HS256"],
+            audience=GUEST_AUDIENCE,
+            issuer=GUEST_ISSUER,
+            options={"require": ["exp", "sub"]},
+        )
+    except jwt.ExpiredSignatureError as exc:
+        raise _unauthorized("Token has expired.") from exc
+    except jwt.PyJWTError as exc:
+        raise _unauthorized("Could not validate credentials.") from exc
+
+    raw_sub = payload.get("sub")
+    if not isinstance(raw_sub, str):
+        raise _unauthorized("Token subject is missing.")
+    try:
+        user_id = uuid.UUID(raw_sub)
+    except ValueError as exc:
+        raise _unauthorized("Token subject must be a valid UUID.") from exc
+    email = payload.get("email")
+    return AuthenticatedUser(
+        id=user_id,
+        email=email if isinstance(email, str) else None,
+        role="authenticated",
     )
 
 
@@ -112,15 +163,48 @@ def get_app_settings(request: Request) -> Settings:
     return get_settings()
 
 
+def _user_from_bearer(token: str, settings: Settings) -> AuthenticatedUser:
+    mode = resolved_auth_mode(settings)
+    errors: list[HTTPException] = []
+    if mode in {"guest", "auto"} or settings.guest_jwt_secret:
+        try:
+            header = jwt.get_unverified_header(token)
+            if header.get("alg") == "HS256":
+                try:
+                    return verify_guest_jwt(token, settings)
+                except HTTPException as exc:
+                    errors.append(exc)
+        except jwt.InvalidTokenError:
+            pass
+    if mode in {"supabase", "auto"} or supabase_auth_configured(settings):
+        try:
+            return verify_supabase_jwt(token, settings)
+        except HTTPException as exc:
+            errors.append(exc)
+    if errors:
+        raise errors[-1]
+    raise _unauthorized("Could not validate credentials.")
+
+
 def get_current_user(
     request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)],
     settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> AuthenticatedUser:
     try:
-        if credentials is None or credentials.scheme.lower() != "bearer":
-            raise _unauthorized("Missing bearer token.")
-        user = verify_supabase_jwt(credentials.credentials, settings)
+        user: AuthenticatedUser | None = None
+        bearer_error: HTTPException | None = None
+        if credentials is not None and credentials.scheme.lower() == "bearer":
+            try:
+                user = _user_from_bearer(credentials.credentials, settings)
+            except HTTPException as exc:
+                bearer_error = exc
+        if user is None:
+            identity_user = identity_user_from_request(request, settings)
+            if identity_user is not None:
+                user = identity_user
+        if user is None:
+            raise bearer_error or _unauthorized("Missing bearer token.")
     except HTTPException as exc:
         audit_events.audit(
             audit_events.AUTH_FAILURE, status_code=exc.status_code, detail={"reason": exc.detail}

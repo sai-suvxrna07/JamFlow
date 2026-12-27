@@ -8,7 +8,9 @@ import {
   isWebMidiSupported,
   webMidiController,
 } from "../lib/audio/webMidi";
+import { exportMusicXml, type MidiNote } from "../lib/api";
 import { downloadSongMidi } from "../lib/midiExport";
+import { useAuthStore } from "../stores/auth";
 import { useDawStore } from "../stores/daw";
 import { useTimelineStore } from "../stores/timeline";
 import {
@@ -26,6 +28,7 @@ const emit = defineEmits<{
 const store = useTimelineStore();
 const daw = useDawStore();
 const workspace = useWorkspaceStore();
+const auth = useAuthStore();
 
 const panelOrder: WorkspacePanelId[] = [
   "browser",
@@ -140,6 +143,57 @@ function handleExportMidi(): void {
     return;
   }
   store.exportMidi();
+}
+
+function downloadTextFile(filename: string, content: string, mime: string): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+function collectProjectNotes(): MidiNote[] {
+  const notes: MidiNote[] = [];
+  for (const pattern of daw.patterns) {
+    for (const data of Object.values(pattern.channel_data)) {
+      notes.push(...(data.notes ?? []));
+    }
+  }
+  return notes;
+}
+
+function handleExportJson(): void {
+  if (!store.project) return;
+  const payload = {
+    product: "Musicly",
+    project: store.project,
+    channels: daw.channels,
+    patterns: daw.patterns,
+    playlist_lanes: daw.playlistLanes,
+    mixer_inserts: daw.mixerInserts,
+    automation_clips: daw.automationClips,
+  };
+  const safe = store.project.title.replace(/[^\w.-]+/g, "-") || "musicly-project";
+  downloadTextFile(`${safe}.json`, JSON.stringify(payload, null, 2), "application/json");
+}
+
+async function handleExportMusicXml(): Promise<void> {
+  if (!store.project) return;
+  try {
+    const result = await exportMusicXml(auth.accessToken ?? "", {
+      title: store.project.title,
+      bpm: store.project.bpm,
+      key: store.project.key,
+      time_signature: store.project.time_signature,
+      notes: collectProjectNotes(),
+    });
+    downloadTextFile(result.filename, result.musicxml, "application/vnd.recordare.musicxml+xml");
+  } catch (err) {
+    store.error = err instanceof Error ? err.message : "Failed to export MusicXML.";
+  }
 }
 
 async function handleExportWav(): Promise<void> {
@@ -394,6 +448,22 @@ function handleSnapChange(event: Event): void {
 
       <button type="button" class="btn secondary compact" @click="handleExportMidi">
         Export .mid
+      </button>
+      <button
+        type="button"
+        class="btn secondary compact"
+        data-testid="export-musicxml-btn"
+        @click="handleExportMusicXml"
+      >
+        MusicXML
+      </button>
+      <button
+        type="button"
+        class="btn secondary compact"
+        data-testid="export-json-btn"
+        @click="handleExportJson"
+      >
+        JSON
       </button>
       <button
         type="button"

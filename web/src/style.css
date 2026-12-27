@@ -8,7 +8,7 @@
     sans-serif;
   line-height: 1.5;
 
-  /* Original Musico Dark DAW Design Tokens */
+  /* Musicly studio design tokens */
   --daw-bg: #0d1016;
   --daw-bg-deep: #0b0e14;
   --daw-surface: #11141b;
@@ -172,4 +172,11 @@ code {
   border: 1px solid #5b2626;
   background: #241215;
   color: #fecaca;
+}
+
+@media (max-width: 420px) {
+  .btn,
+  button.btn {
+    min-height: 40px;
+  }
 }

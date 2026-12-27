@@ -34,10 +34,20 @@ _BASE_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
     (b"x-frame-options", b"DENY"),
     (b"referrer-policy", b"no-referrer"),
     (b"cross-origin-opener-policy", b"same-origin"),
-    (b"permissions-policy", b"camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
+    (
+        b"permissions-policy",
+        b"camera=(), microphone=(self), midi=(self), geolocation=(), payment=(), usb=()",
+    ),
     (b"x-permitted-cross-domain-policies", b"none"),
 )
 _API_CSP = (b"content-security-policy", b"default-src 'none'; frame-ancestors 'none'")
+_SPA_CSP = (
+    b"content-security-policy",
+    b"default-src 'self'; script-src 'self' blob:; worker-src 'self' blob:; "
+    b"style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+    b"media-src 'self' data: blob:; connect-src 'self' blob: data:; font-src 'self' data:; "
+    b"object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+)
 _HSTS = (b"strict-transport-security", b"max-age=63072000; includeSubDomains")
 _NO_STORE = (b"cache-control", b"no-store")
 
@@ -178,8 +188,12 @@ class SecurityMiddleware:
                 headers = list(message.get("headers") or [])
                 existing = {k.lower() for k, _ in headers}
                 extra: list[tuple[bytes, bytes]] = list(_BASE_SECURITY_HEADERS)
-                if not path.startswith(_DOCS_PATHS):
+                if path.startswith(_DOCS_PATHS):
+                    pass
+                elif path.startswith("/api/") or path in {"/healthz", "/readyz"}:
                     extra.append(_API_CSP)
+                else:
+                    extra.append(_SPA_CSP)
                 if path.startswith("/api/"):
                     extra.append(_NO_STORE)
                 if settings.is_production:

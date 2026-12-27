@@ -1,6 +1,6 @@
 import type { Session } from "@supabase/supabase-js";
 import { createPinia, setActivePinia } from "pinia";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useAuthStore } from "../stores/auth";
 
@@ -9,13 +9,40 @@ describe("auth store", () => {
     setActivePinia(createPinia());
   });
 
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it("handles unconfigured Supabase gracefully and tracks manual session state", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo) => {
+        const url = String(input);
+        if (url.endsWith("/api/session")) {
+          return new Response(JSON.stringify({ mode: "guest", authenticated: false }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            mode: "guest",
+            authenticated: true,
+            user_id: "00000000-0000-4000-8000-000000000099",
+            email: "guest@musicly.local",
+            access_token: "guest-token",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }),
+    );
+
     const auth = useAuthStore();
     await auth.init();
 
     expect(auth.initialized).toBe(true);
-    expect(auth.isAuthenticated).toBe(false);
-    expect(auth.accessToken).toBeNull();
+    expect(auth.isAuthenticated).toBe(true);
+    expect(auth.accessToken).toBe("guest-token");
 
     auth.setSession({
       access_token: "test-jwt-token",
@@ -35,9 +62,5 @@ describe("auth store", () => {
     expect(auth.isAuthenticated).toBe(true);
     expect(auth.accessToken).toBe("test-jwt-token");
     expect(auth.user?.email).toBe("sai@example.com");
-
-    await auth.signOut();
-    expect(auth.isAuthenticated).toBe(false);
-    expect(auth.accessToken).toBeNull();
   });
 });

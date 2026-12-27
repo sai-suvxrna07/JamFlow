@@ -13,7 +13,7 @@ async function handleMagicLink(): Promise<void> {
 
 <template>
   <section class="card auth-card">
-    <h2>Sign in to Musico</h2>
+    <h2>Sign in to Musicly</h2>
     <p class="muted">
       Use a one-time email magic link or your GitHub account to access your private projects.
     </p>

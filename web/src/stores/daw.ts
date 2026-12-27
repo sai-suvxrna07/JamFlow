@@ -649,9 +649,9 @@ export const useDawStore = defineStore("daw", () => {
 
   async function refreshAssets(pid?: string): Promise<void> {
     const auth = useAuthStore();
-    if (!auth.accessToken) return;
+    if (!auth.isAuthenticated) return;
     try {
-      assets.value = await listAssets(auth.accessToken, pid ?? projectId.value ?? undefined);
+      assets.value = await listAssets(auth.accessToken ?? "", pid ?? projectId.value ?? undefined);
     } catch {
       // Non-fatal; assets remain empty
     }
@@ -659,7 +659,7 @@ export const useDawStore = defineStore("daw", () => {
 
   async function loadProjectDaw(pid: string): Promise<void> {
     const auth = useAuthStore();
-    if (!auth.accessToken) return;
+    if (!auth.isAuthenticated) return;
 
     stopPatternPlayback();
     loading.value = true;
@@ -670,7 +670,7 @@ export const useDawStore = defineStore("daw", () => {
 
     try {
       const [data] = await Promise.all([
-        getDawProject(auth.accessToken, pid),
+        getDawProject(auth.accessToken ?? "", pid),
         loadStarterManifest(),
         refreshAssets(pid),
       ]);
@@ -730,12 +730,12 @@ export const useDawStore = defineStore("daw", () => {
     const auth = useAuthStore();
     const timeline = useTimelineStore();
     const workspace = useWorkspaceStore();
-    if (!auth.accessToken || !projectId.value) return;
+    if (!auth.isAuthenticated || !projectId.value) return;
 
     saving.value = true;
     error.value = null;
     try {
-      const saved = await saveDawProject(auth.accessToken, projectId.value, {
+      const saved = await saveDawProject(auth.accessToken ?? "", projectId.value, {
         title: timeline.project?.title,
         bpm: timeline.project?.bpm,
         key: timeline.project?.key,
