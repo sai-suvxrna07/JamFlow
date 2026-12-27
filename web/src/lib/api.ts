@@ -667,7 +667,8 @@ export type MixerEffectType =
   | "phaser"
   | "tremolo"
   | "distortion"
-  | "bitcrusher";
+  | "bitcrusher"
+  | "darktone";
 
 export interface MixerEffectSlot {
   id: string;

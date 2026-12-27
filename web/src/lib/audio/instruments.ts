@@ -12,6 +12,7 @@ import {
   type PolyFmEngineSpec,
   type PolyLayeredEngineSpec,
 } from "./presets";
+import { channelDarkSignature, readChannelDarkTone } from "./darkTone";
 import { getChannelRootNote } from "./scheduler";
 import { fallbackSynthCutoffHz } from "./warmth";
 
@@ -26,6 +27,7 @@ interface VoiceRecord {
   waveform: string;
   presetId: string | null;
   mixerInsertIndex: number;
+  darkSignature: string;
   trigger: VoiceTriggerFn;
   panner: Tone.Panner;
   gain: Tone.Gain;
@@ -726,6 +728,7 @@ export class ChannelVoicePool {
     const output = this.getOutput(insertIdx);
     const gain = new Tone.Gain(channel.muted ? 0 : channel.volume).connect(output);
     const panner = new Tone.Panner(channel.pan).connect(gain);
+    const finish = (record: VoiceRecord): VoiceRecord => this.attachDarkStage(channel, record);
 
     const sampleUrl =
       typeof channel.instrument_json?.sampleUrl === "string"
@@ -741,18 +744,19 @@ export class ChannelVoicePool {
     const preset = getChannelPreset(channel);
     if (preset) {
       const built = buildPresetVoice(preset, panner);
-      return {
+      return finish({
         channelId: channel.id,
         kind: channel.kind,
         sampleUrl: null,
         waveform,
         presetId: preset.id,
         mixerInsertIndex: insertIdx,
+        darkSignature: "",
         trigger: built.trigger,
         panner,
         gain,
         disposables: built.disposables,
-      };
+      });
     }
 
     if ((channel.kind === "sampler" || channel.kind === "drum_kit") && sampleUrl) {
@@ -773,13 +777,14 @@ export class ChannelVoicePool {
         },
       }).connect(panner);
 
-      return {
+      return finish({
         channelId: channel.id,
         kind: channel.kind,
         sampleUrl,
         waveform,
         presetId: null,
         mixerInsertIndex: insertIdx,
+        darkSignature: "",
         trigger: (pitch, durationSec, time, velocity) => {
           if (samplerLoaded) {
             sampler.triggerAttackRelease(midiToNoteName(pitch), durationSec, time, velocity);
@@ -795,7 +800,7 @@ export class ChannelVoicePool {
         panner,
         gain,
         disposables: [sampler, fallbackSynth],
-      };
+      });
     }
 
     if (channel.kind === "fm_synth") {
@@ -819,20 +824,21 @@ export class ChannelVoicePool {
         envelope: { attack: 0.022, decay: 0.45, sustain: 0.32, release: 0.55 },
       }).connect(tone);
       fm.maxPolyphony = MAX_POLYPHONY;
-      return {
+      return finish({
         channelId: channel.id,
         kind: channel.kind,
         sampleUrl: null,
         waveform,
         presetId: null,
         mixerInsertIndex: insertIdx,
+        darkSignature: "",
         trigger: (pitch, durationSec, time, velocity) => {
           fm.triggerAttackRelease(midiToFreq(pitch), durationSec, time, velocity);
         },
         panner,
         gain,
         disposables: [fm, tone],
-      };
+      });
     }
 
     const oscType = (
@@ -851,20 +857,61 @@ export class ChannelVoicePool {
     }).connect(tone);
     synth.maxPolyphony = MAX_POLYPHONY;
 
-    return {
+    return finish({
       channelId: channel.id,
       kind: channel.kind,
       sampleUrl: null,
       waveform: oscType,
       presetId: null,
       mixerInsertIndex: insertIdx,
+      darkSignature: "",
       trigger: (pitch, durationSec, time, velocity) => {
         synth.triggerAttackRelease(midiToFreq(pitch), durationSec, time, velocity);
       },
       panner,
       gain,
       disposables: [synth, tone],
-    };
+    });
+  }
+
+  private attachDarkStage(channel: Channel, record: VoiceRecord): VoiceRecord {
+    const dark = readChannelDarkTone(channel);
+    record.darkSignature = channelDarkSignature(channel);
+    const melody = channel.kind === "synth" || channel.kind === "fm_synth";
+    const needsStage = dark.filterEnabled || dark.lofi > 0.01 || (melody && dark.subMix > 0.01);
+    if (!needsStage) return record;
+
+    try {
+      record.panner.disconnect();
+    } catch {
+      // ignore
+    }
+    let cursor: Tone.ToneAudioNode = record.panner;
+    if (dark.filterEnabled) {
+      const filter = new Tone.Filter({
+        type: "lowpass",
+        frequency: dark.filterCutoffHz,
+        rolloff: -12,
+        Q: 0.8,
+      });
+      cursor.connect(filter);
+      cursor = filter;
+      record.disposables.push(filter);
+    }
+    if (dark.lofi > 0.01) {
+      const grit = new Tone.Filter({
+        type: "lowpass",
+        frequency: Math.max(1400, 9000 - dark.lofi * 7000),
+        rolloff: -12,
+        Q: 0.7,
+      });
+      cursor.connect(grit);
+      cursor = grit;
+      record.disposables.push(grit);
+    }
+    cursor.connect(record.gain);
+
+    return record;
   }
 
   syncChannels(channels: Channel[]): void {
@@ -892,7 +939,8 @@ export class ChannelVoicePool {
         existing.kind !== channel.kind ||
         existing.sampleUrl !== sampleUrl ||
         existing.presetId !== presetId ||
-        (!presetId && channel.kind === "synth" && existing.waveform !== waveform);
+        (!presetId && channel.kind === "synth" && existing.waveform !== waveform) ||
+        existing.darkSignature !== channelDarkSignature(channel);
 
       let voice: VoiceRecord;
       if (needsRebuild) {

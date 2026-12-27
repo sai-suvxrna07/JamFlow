@@ -88,6 +88,8 @@ def _create_from_preset(
             "channels": payload["channels"],
             "patterns": payload["patterns"],
             "playlist_lanes": payload["playlist_lanes"],
+            "mixer_inserts": payload.get("mixer_inserts"),
+            "automation_clips": payload.get("automation_clips"),
         }
     )
     save_daw_project(project.id, save_payload, current_user, db)

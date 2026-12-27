@@ -64,13 +64,13 @@ def test_guest_session_can_seed_starters_export_and_serve_frontend(tmp_path: Pat
 
         starters = client.get("/api/studio/starters")
         assert starters.status_code == 200
-        assert len(starters.json()) == 3
+        assert len(starters.json()) == len(STARTER_TRACKS)
         assert {item["id"] for item in starters.json()} == {item["id"] for item in STARTER_TRACKS}
 
         seeded = client.post("/api/studio/seed", headers=headers)
         assert seeded.status_code == 200
         projects = seeded.json()
-        assert len(projects) == 3
+        assert len(projects) == len(STARTER_TRACKS)
 
         project_id = projects[0]["id"]
         daw = client.get(f"/api/projects/{project_id}/daw", headers=headers)

@@ -2,6 +2,12 @@ import * as Tone from "tone";
 
 import type { AutomationClip, Channel, MixerInsert, Pattern, PlaylistLane } from "../api";
 import { compileSongAutomationEvents, resolveAutomatedParamAtBeat } from "./automationScheduler";
+import {
+  expandHalfTimeEvents,
+  expandSubOctaveEvents,
+  readChannelDarkTone,
+  readMasterDarkTone,
+} from "./darkTone";
 import { getChannelPreset } from "./presets";
 import { createMasterWarmthChain, fallbackSynthCutoffHz } from "./warmth";
 import {
@@ -230,6 +236,7 @@ export function synthesizeEventsToStereoPcm(
         : isPadOrStrings
           ? Math.min(1, t / 0.08) * Math.min(1, (endFrame - f) / (sampleRate * 0.04 + 1))
           : Math.min(1, t / 0.01) * Math.min(1, (endFrame - f) / (sampleRate * 0.02 + 1));
+      const darkCh = ch ? readChannelDarkTone(ch) : null;
       const sample = isPerc
         ? Math.sin(2 * Math.PI * (freq * 0.35 * Math.exp(-t * 10) + 45) * t) * env
         : isSub
@@ -239,8 +246,13 @@ export function synthesizeEventsToStereoPcm(
               Math.sin(4 * Math.PI * freq * t) * 0.25 +
               Math.sin(6 * Math.PI * freq * t) * 0.1) *
             env;
-      left[f] = (left[f] ?? 0) + sample * gainL;
-      right[f] = (right[f] ?? 0) + sample * gainR;
+      const subSample =
+        darkCh && darkCh.subMix > 0.01 && !isPerc
+          ? Math.sin(2 * Math.PI * (freq * 0.5) * t) * env * darkCh.subMix * 0.7
+          : 0;
+      const voiced = sample + subSample;
+      left[f] = (left[f] ?? 0) + voiced * gainL;
+      right[f] = (right[f] ?? 0) + voiced * gainR;
     }
   }
 
@@ -251,6 +263,11 @@ export function synthesizeEventsToStereoPcm(
   }
   applyWarmTopEnd(left, sampleRate);
   applyWarmTopEnd(right, sampleRate);
+  const dark = readMasterDarkTone(mixerInserts);
+  if (dark.enabled) {
+    applyWarmTopEnd(left, sampleRate, dark.cutoffHz);
+    applyWarmTopEnd(right, sampleRate, dark.cutoffHz);
+  }
   return { left, right };
 }
 
@@ -298,6 +315,13 @@ export async function renderDawToWavBytes(options: BounceWavOptions): Promise<Ui
     }
   }
 
+  const baseEvents = events;
+  events = [
+    ...expandSubOctaveEvents(baseEvents, options.channels),
+    ...expandHalfTimeEvents(baseEvents, options.channels, totalBeats).filter(
+      (ev) => !baseEvents.includes(ev),
+    ),
+  ];
   const durationSec = Math.min(180, Math.max(1, totalBeats * secPerBeat + 0.35));
 
   // Attempt Tone.Offline rendering first in real browser environments
@@ -312,7 +336,21 @@ export async function renderDawToWavBytes(options: BounceWavOptions): Promise<Ui
         ({ transport }) => {
           const warmth = createMasterWarmthChain();
           warmth.output.toDestination();
-          const masterGain = new Tone.Gain(masterVol).connect(warmth.input);
+          const dark = readMasterDarkTone(options.mixerInserts);
+          const darkFilter = new Tone.Filter({
+            type: "lowpass",
+            frequency: dark.enabled ? dark.cutoffHz : 12000,
+            rolloff: -24,
+            Q: 0.7,
+          }).connect(warmth.input);
+          const lowMid = new Tone.Filter({
+            type: "lowshelf",
+            frequency: 320,
+            gain: dark.enabled ? dark.lowMidDb : 0,
+          }).connect(darkFilter);
+          const masterGain = new Tone.Gain(masterVol).connect(lowMid);
+          void darkFilter;
+          void lowMid;
           const insertGainByIdx = new Map<number, Tone.Gain>();
           const insertPanByIdx = new Map<number, Tone.Panner>();
           const channelGainById = new Map<string, Tone.Gain>();
@@ -398,6 +436,11 @@ export async function renderDawToWavBytes(options: BounceWavOptions): Promise<Ui
                 } | null = null;
                 if (aev.targetType === "master" && aev.paramPath === "volume") {
                   param = masterGain.gain;
+                } else if (
+                  aev.targetType === "master" &&
+                  (aev.paramPath === "filterCutoff" || aev.paramPath === "cutoffHz")
+                ) {
+                  param = darkFilter.frequency;
                 } else if (aev.targetType === "mixer_insert") {
                   const idx = Number.parseInt(aev.targetId, 10);
                   if (aev.paramPath === "volume") param = insertGainByIdx.get(idx)?.gain ?? null;

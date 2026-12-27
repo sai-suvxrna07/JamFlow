@@ -25,6 +25,16 @@ import {
 } from "../lib/api";
 import { markPatternEventsRaw, yieldToMain } from "../lib/aiGenerationPerf";
 import { sortAndClampPoints } from "../lib/audio/automationScheduler";
+import {
+  DARK_MODE_MASTER,
+  masterDarkParams,
+  readChannelDarkTone,
+  readMasterDarkTone,
+  sweepPoints,
+  type ChannelDarkTone,
+  type DarkSweepPreset,
+  type MasterDarkTone,
+} from "../lib/audio/darkTone";
 import { dawAudioEngine } from "../lib/audio/dawEngine";
 import {
   createDefaultEffectSlot,
@@ -2326,6 +2336,107 @@ export const useDawStore = defineStore("daw", () => {
     };
   }
 
+  function ensureMasterDarkSlot(): MixerEffectSlot | null {
+    ensureMixerInserts();
+    const master = mixerInserts.value.find((item) => item.insert_index === 0);
+    if (!master) return null;
+    const existing = master.effects_json.find((fx) => fx.type === "darktone");
+    if (existing) return existing;
+    if (master.effects_json.length >= MAX_FX_SLOTS) return null;
+    const slot = createDefaultEffectSlot("darktone", "fx-darktone-master");
+    master.effects_json = [...master.effects_json, slot];
+    return slot;
+  }
+
+  function updateMasterDarkTone(patch: Partial<MasterDarkTone>): void {
+    const slot = ensureMasterDarkSlot();
+    if (!slot) return;
+    recordUndoCheckpoint();
+    const current = readMasterDarkTone(mixerInserts.value);
+    const next: MasterDarkTone = { ...current, ...patch, enabled: true };
+    slot.enabled = true;
+    slot.wet = next.lofi;
+    slot.params = masterDarkParams(next);
+    const reverb = mixerInserts.value.find((item) => item.insert_index === 15);
+    const verb = reverb?.effects_json.find((fx) => fx.type === "reverb");
+    if (verb) {
+      verb.params = { ...verb.params, dampening: next.reverbDampHz, roomSize: 0.78 };
+    }
+    markDirtyAndSync();
+  }
+
+  function updateChannelDarkTone(channelId: string, patch: Partial<ChannelDarkTone>): void {
+    const channel = channels.value.find((item) => item.id === channelId);
+    if (!channel) return;
+    recordUndoCheckpoint();
+    const next = { ...readChannelDarkTone(channel), ...patch };
+    channel.instrument_json = { ...channel.instrument_json, darkTone: next };
+    markDirtyAndSync();
+  }
+
+  function applyDarkSweepPreset(preset: DarkSweepPreset): void {
+    updateMasterDarkTone({ sweepPreset: preset });
+    const lengthBeats = Math.max(8, activePattern.value?.length_beats ?? 16);
+    const points = sweepPoints(preset, lengthBeats).map((point) => ({
+      beat: point.beat,
+      value: point.value,
+      curve: "linear" as const,
+      tension: 0,
+    }));
+    const existing = automationClips.value.find(
+      (clip) => clip.target_type === "master" && clip.param_path === "filterCutoff",
+    );
+    if (existing) {
+      existing.points_json = points;
+      existing.name = `Dark Sweep · ${preset}`;
+    } else {
+      const clip = createAutomationClipForTarget({
+        name: `Dark Sweep · ${preset}`,
+        targetType: "master",
+        targetId: "0",
+        paramPath: "filterCutoff",
+        minVal: 400,
+        maxVal: 12000,
+        initialValue: points[0]?.value ?? 720,
+        lengthBeats,
+      });
+      if (clip) clip.points_json = points;
+    }
+    markDirtyAndSync();
+  }
+
+  function applyDarkModeTone(): void {
+    recordUndoCheckpoint();
+    updateMasterDarkTone({ ...DARK_MODE_MASTER });
+    for (const channel of channels.value) {
+      if (channel.kind !== "synth" && channel.kind !== "fm_synth") continue;
+      channel.instrument_json = {
+        ...channel.instrument_json,
+        darkTone: {
+          filterEnabled: true,
+          filterCutoffHz: 1800,
+          subMix: 0.42,
+          halfTimeMix: 0.35,
+          lofi: 0.18,
+        },
+      };
+      const insert = mixerInserts.value.find(
+        (item) => item.insert_index === channel.mixer_insert_index,
+      );
+      if (insert && insert.insert_index > 0 && insert.insert_index < 15) {
+        const hasSend = insert.sends_json.some((send) => send.target_insert_index === 15);
+        if (!hasSend) {
+          insert.sends_json = [
+            ...insert.sends_json,
+            { target_insert_index: 15, amount: 0.32, pre_fader: false },
+          ];
+        }
+      }
+    }
+    applyDarkSweepPreset("underwater-drop");
+    markDirtyAndSync();
+  }
+
   function createAutomationClipForTarget(options: {
     name: string;
     targetType: AutomationTargetType;
@@ -2567,6 +2678,10 @@ export const useDawStore = defineStore("daw", () => {
     moveInsertEffect,
     setInsertSend,
     removeInsertSend,
+    applyDarkModeTone,
+    applyDarkSweepPreset,
+    updateMasterDarkTone,
+    updateChannelDarkTone,
     createAutomationClipForTarget,
     getAutomationClip,
     setAutomationClipPoints,

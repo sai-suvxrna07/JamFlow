@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
 
-import { listStarterTracks, type Project, type StarterTrack } from "../lib/api";
+import {
+  createStarterProject,
+  listStarterTracks,
+  type Project,
+  type StarterTrack,
+} from "../lib/api";
+import { useAuthStore } from "../stores/auth";
 import { useProjectsStore } from "../stores/projects";
 
 const MUSICAL_KEYS = [
@@ -53,15 +59,11 @@ async function playStarter(starter: StarterTrack): Promise<void> {
     emit("open-project", existing.id, true);
     return;
   }
-  const created = await store.createProject({
-    title: starter.title,
-    bpm: starter.bpm,
-    key: starter.key,
-    time_signature: starter.time_signature,
-  });
-  if (created) {
-    emit("open-project", created.id, true);
-  }
+  const auth = useAuthStore();
+  if (!auth.accessToken) return;
+  const created = await createStarterProject(auth.accessToken, starter.id);
+  store.projects = [created, ...store.projects];
+  emit("open-project", created.id, true);
 }
 
 const newProject = reactive({
@@ -317,7 +319,7 @@ async function handleDelete(projectId: string): Promise<void> {
 
 .starter-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 0.9rem;
 }
 

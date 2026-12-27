@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 
 import type { AssetRecord, AutomationTargetType, Channel, ChannelKind } from "../lib/api";
+import { readChannelDarkTone } from "../lib/audio/darkTone";
 import {
   BUILTIN_INSTRUMENT_PRESETS,
   filterInstrumentPresets,
@@ -17,6 +18,10 @@ import { useTimelineStore } from "../stores/timeline";
 
 const daw = useDawStore();
 const timeline = useTimelineStore();
+
+function channelDark(channel: Channel) {
+  return readChannelDarkTone(channel);
+}
 
 interface ChannelAutoMenuTarget {
   name: string;
@@ -515,6 +520,48 @@ function handleTogglePatPlay(): void {
             "
           />
 
+          <label
+            v-if="channel.kind === 'synth' || channel.kind === 'fm_synth'"
+            class="dark-mini"
+            :title="`${channel.name} sub-octave mix`"
+          >
+            Sub
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.05"
+              :value="channelDark(channel).subMix"
+              :aria-label="`${channel.name} sub octave`"
+              @input="
+                daw.updateChannelDarkTone(channel.id, {
+                  subMix: Number(($event.target as HTMLInputElement).value),
+                })
+              "
+            />
+          </label>
+          <label
+            v-if="channel.kind === 'synth' || channel.kind === 'fm_synth'"
+            class="dark-mini"
+            :title="`${channel.name} half-time mix`"
+          >
+            1/2
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.05"
+              :data-testid="`half-time-${channel.id}`"
+              :value="channelDark(channel).halfTimeMix"
+              :aria-label="`${channel.name} half time`"
+              @input="
+                daw.updateChannelDarkTone(channel.id, {
+                  halfTimeMix: Number(($event.target as HTMLInputElement).value),
+                })
+              "
+            />
+          </label>
+
           <button
             type="button"
             class="insert-badge"
@@ -1002,6 +1049,19 @@ function handleTogglePatPlay(): void {
 .mini-slider.pan {
   width: 36px;
   accent-color: var(--daw-sky);
+}
+
+.dark-mini {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 9px;
+  color: #c4b5d8;
+}
+
+.dark-mini input {
+  width: 36px;
+  accent-color: #a78bfa;
 }
 
 .insert-badge {
