@@ -43,6 +43,22 @@ test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll
     });
   });
 
+  await page.route("http://127.0.0.1:8000/api/studio/starters", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify([]),
+    });
+  });
+
+  await page.route("http://127.0.0.1:8000/api/studio/seed", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(projects),
+    });
+  });
+
   await page.route("http://127.0.0.1:8000/api/projects", async (route) => {
     if (route.request().method() === "GET") {
       await route.fulfill({
@@ -311,7 +327,7 @@ test("log in -> create project -> AI melody -> Channel Rack -> Canvas Piano Roll
 
   // 1. Log in via magic link flow.
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Sign in to Musico" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Sign in to Musicly" })).toBeVisible();
   await page.fill('input[name="email"]', "sai@example.com");
   await page.getByRole("button", { name: "Send magic link" }).click();
   await expect(page.getByText("Magic link sent to")).toBeVisible();

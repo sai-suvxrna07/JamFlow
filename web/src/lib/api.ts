@@ -115,7 +115,14 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
 const MUSIC_BEAT_REQUEST_TIMEOUT_MS = 120_000;
 
 export function getApiBaseUrl(): string {
-  return (import.meta.env.VITE_API_URL || DEFAULT_API_URL).replace(/\/+$/, "");
+  const configured = import.meta.env.VITE_API_URL?.trim();
+  if (configured) {
+    return configured.replace(/\/+$/, "");
+  }
+  if (import.meta.env.PROD) {
+    return "";
+  }
+  return DEFAULT_API_URL;
 }
 
 const VALIDATION_LOC_PREFIXES = new Set(["body", "query", "path", "header", "cookie"]);
@@ -170,7 +177,9 @@ export async function apiRequest<T>(
 ): Promise<T> {
   const { timeoutMs, ...fetchOptions } = options;
   const headers = new Headers(fetchOptions.headers);
-  headers.set("Authorization", `Bearer ${accessToken}`);
+  if (accessToken && accessToken !== "cursor-session") {
+    headers.set("Authorization", `Bearer ${accessToken}`);
+  }
   if (
     fetchOptions.body &&
     !(fetchOptions.body instanceof FormData) &&
@@ -216,7 +225,7 @@ export async function apiRequest<T>(
     ) {
       throw new ApiError(
         0,
-        "Could not reach the Musico API server (network interruption or server timeout). Please try again.",
+        "Could not reach the Musicly API server (network interruption or server timeout). Please try again.",
       );
     }
     throw err;
@@ -658,7 +667,8 @@ export type MixerEffectType =
   | "phaser"
   | "tremolo"
   | "distortion"
-  | "bitcrusher";
+  | "bitcrusher"
+  | "darktone";
 
 export interface MixerEffectSlot {
   id: string;
@@ -1023,6 +1033,50 @@ export function generateContextFill(
   payload: FillGenerateInput,
 ): Promise<FillGenerateResponse> {
   return apiRequest<FillGenerateResponse>("/api/ai/fill", accessToken, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface StarterTrack {
+  id: string;
+  title: string;
+  bpm: number;
+  key: string;
+  time_signature: string;
+  blurb: string;
+}
+
+export function listStarterTracks(): Promise<StarterTrack[]> {
+  return fetch(`${getApiBaseUrl()}/api/studio/starters`).then(async (response) => {
+    if (!response.ok) {
+      throw new ApiError(response.status, "Could not load starter tracks.");
+    }
+    return (await response.json()) as StarterTrack[];
+  });
+}
+
+export function seedStarterProjects(accessToken: string): Promise<Project[]> {
+  return apiRequest<Project[]>("/api/studio/seed", accessToken, { method: "POST" });
+}
+
+export function createStarterProject(accessToken: string, presetId: string): Promise<Project> {
+  return apiRequest<Project>(`/api/studio/starters/${encodeURIComponent(presetId)}`, accessToken, {
+    method: "POST",
+  });
+}
+
+export function exportMusicXml(
+  accessToken: string,
+  payload: {
+    title: string;
+    bpm: number;
+    key: string;
+    time_signature: string;
+    notes: MidiNote[];
+  },
+): Promise<{ filename: string; musicxml: string; provider: string }> {
+  return apiRequest("/api/studio/export/musicxml", accessToken, {
     method: "POST",
     body: JSON.stringify(payload),
   });

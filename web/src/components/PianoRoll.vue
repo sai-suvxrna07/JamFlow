@@ -1056,6 +1056,8 @@ onUnmounted(() => {
   border: 1px solid var(--daw-border);
   border-radius: 6px;
   background: var(--daw-bg-surface);
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .pr-group {
@@ -1073,6 +1075,20 @@ onUnmounted(() => {
   border-radius: 4px;
   background: rgba(45, 212, 191, 0.12);
   border: 1px solid rgba(45, 212, 191, 0.35);
+}
+
+@media (max-width: 420px) {
+  .pr-toolbar,
+  .pr-group,
+  .tool-seg {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .pr-field,
+  .pr-field select {
+    max-width: 100%;
+  }
 }
 
 .pr-field {

@@ -50,6 +50,17 @@ test("large mocked Generate Beat response stays interactive then Apply completes
     });
   });
 
+  await page.route("http://127.0.0.1:8000/api/studio/starters", async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
+  });
+  await page.route("http://127.0.0.1:8000/api/studio/seed", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(projects),
+    });
+  });
+
   await page.route("http://127.0.0.1:8000/api/projects", async (route) => {
     if (route.request().method() === "GET") {
       await route.fulfill({

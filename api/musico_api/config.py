@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -17,6 +18,13 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173"
     database_url: str | None = None
     db_rls_role: str | None = "authenticated"
+    sqlite_fallback: bool = False
+    sqlite_path: str = "data/musicly.sqlite"
+    auth_mode: str = "auto"  # auto | supabase | guest | cursor
+    guest_jwt_secret: str | None = None
+    frontend_dist_dir: str | None = None
+    cursor_app_id: str | None = None
+    cursor_app_identity_issuer: str | None = None
 
     supabase_url: str | None = None
     supabase_service_role_key: str | None = None
@@ -212,6 +220,11 @@ class Settings(BaseSettings):
         return url
 
     @property
+    def is_sqlite(self) -> bool:
+        url = (self.database_url or "").strip().lower()
+        return url.startswith("sqlite:")
+
+    @property
     def resolved_jwks_url(self) -> str | None:
         if self.supabase_jwks_url:
             return self.supabase_jwks_url
@@ -220,6 +233,64 @@ class Settings(BaseSettings):
         return None
 
 
+def default_sqlite_url(path: str | None = None) -> str:
+    raw = (path or "data/musicly.sqlite").strip() or "data/musicly.sqlite"
+    if raw.startswith("sqlite:"):
+        return raw
+    resolved = Path(raw).expanduser()
+    if not resolved.is_absolute():
+        resolved = Path.cwd() / resolved
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    return "sqlite:///" + str(resolved)
+
+
+def apply_runtime_defaults(settings: Settings) -> Settings:
+    """Fill publish/local defaults without changing explicit test Settings objects."""
+    import os
+    import secrets
+
+    updates: dict[str, object] = {}
+    database_url = (settings.database_url or "").strip() or None
+    if not database_url:
+        for key in ("DATABASE_URL", "DATABASE_URL_UNPOOLED", "POSTGRES_URL"):
+            candidate = (os.environ.get(key) or "").strip()
+            if candidate:
+                database_url = candidate
+                break
+    if not database_url:
+        updates["database_url"] = default_sqlite_url(settings.sqlite_path)
+        updates["db_rls_role"] = None
+        updates["audit_db_enabled"] = False
+        updates["sqlite_fallback"] = True
+    elif database_url != settings.database_url:
+        updates["database_url"] = database_url
+
+    cursor_app_id = (
+        settings.cursor_app_id or (os.environ.get("CURSOR_APP_ID") or "").strip() or None
+    )
+    if not settings.guest_jwt_secret and not cursor_app_id:
+        updates["guest_jwt_secret"] = secrets.token_urlsafe(32)
+    cursor_issuer = (
+        settings.cursor_app_identity_issuer
+        or (os.environ.get("CURSOR_APP_IDENTITY_ISSUER") or "").strip()
+        or None
+    )
+    if cursor_app_id:
+        updates["cursor_app_id"] = cursor_app_id
+    if cursor_issuer:
+        updates["cursor_app_identity_issuer"] = cursor_issuer
+
+    if not settings.frontend_dist_dir:
+        repo_root = Path(__file__).resolve().parents[2]
+        dist = repo_root / "web" / "dist"
+        if dist.is_dir():
+            updates["frontend_dist_dir"] = str(dist)
+
+    if updates:
+        return settings.model_copy(update=updates)
+    return settings
+
+
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    return apply_runtime_defaults(Settings())

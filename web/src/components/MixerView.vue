@@ -8,6 +8,14 @@
           <span class="mixer-meta">Master + 16 Inserts · 6 FX Slots · DAG Sends</span>
         </div>
         <div class="mixer-toolbar-right">
+          <button
+            type="button"
+            class="dark-mode-btn"
+            data-testid="dark-mode-tone-btn"
+            @click="daw.applyDarkModeTone()"
+          >
+            Dark Mode Tone
+          </button>
           <span class="meter-legend">
             <span class="dot dot-rms"></span>RMS <span class="dot dot-peak"></span>Peak
           </span>
@@ -293,6 +301,138 @@
           />
         </div>
       </div>
+
+      <section
+        v-if="selectedInsert.insert_index === 0"
+        class="inspector-section"
+        data-testid="dark-tone-panel"
+      >
+        <div class="section-head">
+          <span class="section-title">Dark Tone</span>
+        </div>
+        <label class="inspector-small-label">
+          Cutoff
+          <span class="mono-val">{{ Math.round(masterDark.cutoffHz) }} Hz</span>
+        </label>
+        <input
+          type="range"
+          min="400"
+          max="12000"
+          step="20"
+          class="inspector-range"
+          data-testid="dark-cutoff-slider"
+          :value="masterDark.cutoffHz"
+          @input="
+            daw.updateMasterDarkTone({
+              cutoffHz: Number(($event.target as HTMLInputElement).value),
+            })
+          "
+        />
+        <div class="dark-toggle-row">
+          <label>
+            <input
+              type="checkbox"
+              data-testid="dark-lfo-toggle"
+              :checked="masterDark.lfoEnabled"
+              @change="
+                daw.updateMasterDarkTone({
+                  lfoEnabled: ($event.target as HTMLInputElement).checked,
+                })
+              "
+            />
+            LFO breathe
+          </label>
+          <span class="mono-val">{{ masterDark.lfoRateHz.toFixed(2) }} Hz</span>
+        </div>
+        <input
+          type="range"
+          min="0"
+          max="1200"
+          step="10"
+          class="inspector-range"
+          aria-label="LFO depth"
+          :value="masterDark.lfoDepthHz"
+          @input="
+            daw.updateMasterDarkTone({
+              lfoDepthHz: Number(($event.target as HTMLInputElement).value),
+            })
+          "
+        />
+        <label class="inspector-small-label">
+          Low-mid thicken
+          <span class="mono-val">{{ masterDark.lowMidDb.toFixed(1) }} dB</span>
+        </label>
+        <input
+          type="range"
+          min="0"
+          max="8"
+          step="0.5"
+          class="inspector-range"
+          :value="masterDark.lowMidDb"
+          @input="
+            daw.updateMasterDarkTone({
+              lowMidDb: Number(($event.target as HTMLInputElement).value),
+            })
+          "
+        />
+        <label class="inspector-small-label">
+          Lo-fi
+          <span class="mono-val">{{ Math.round(masterDark.lofi * 100) }}%</span>
+        </label>
+        <input
+          type="range"
+          min="0"
+          max="1"
+          step="0.02"
+          class="inspector-range"
+          data-testid="dark-lofi-slider"
+          :value="masterDark.lofi"
+          @input="
+            daw.updateMasterDarkTone({ lofi: Number(($event.target as HTMLInputElement).value) })
+          "
+        />
+        <label class="inspector-small-label">
+          Reverb damp
+          <span class="mono-val">{{ Math.round(masterDark.reverbDampHz) }} Hz</span>
+        </label>
+        <input
+          type="range"
+          min="1000"
+          max="4000"
+          step="50"
+          class="inspector-range"
+          data-testid="dark-reverb-damp-slider"
+          :value="masterDark.reverbDampHz"
+          @input="
+            daw.updateMasterDarkTone({
+              reverbDampHz: Number(($event.target as HTMLInputElement).value),
+            })
+          "
+        />
+        <div class="dark-preset-row">
+          <button
+            type="button"
+            data-testid="dark-sweep-underwater"
+            @click="daw.applyDarkSweepPreset('underwater-drop')"
+          >
+            Underwater → Drop
+          </button>
+          <button
+            type="button"
+            data-testid="dark-sweep-breathing"
+            @click="daw.applyDarkSweepPreset('breathing')"
+          >
+            Breathing
+          </button>
+          <button
+            type="button"
+            data-testid="dark-sweep-manual"
+            @click="daw.applyDarkSweepPreset('manual')"
+          >
+            Manual
+          </button>
+        </div>
+      </section>
 
       <!-- FX Rack Section -->
       <section class="inspector-section" data-testid="fx-rack-section">
@@ -636,9 +776,11 @@ import {
   type FxCatalogEntry,
   type FxCategory,
 } from "../lib/audio/mixerGraph";
+import { readMasterDarkTone } from "../lib/audio/darkTone";
 import { useDawStore } from "../stores/daw";
 
 const daw = useDawStore();
+const masterDark = computed(() => readMasterDarkTone(daw.mixerInserts));
 
 interface AutoMenuTarget {
   name: string;
@@ -1193,6 +1335,36 @@ onBeforeUnmount(() => {
 .strip-send-pill {
   background: rgba(167, 139, 250, 0.18);
   color: #a78bfa;
+}
+
+.dark-mode-btn {
+  border: 1px solid #3f2a55;
+  background: #1a1224;
+  color: #e9d5ff;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.dark-toggle-row,
+.dark-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: 11px;
+  color: #c4b5d8;
+}
+
+.dark-preset-row button {
+  border: 1px solid #3a3148;
+  background: #16121d;
+  color: #ddd6fe;
+  border-radius: 5px;
+  padding: 3px 6px;
+  font-size: 10px;
+  cursor: pointer;
 }
 
 /* Inspector */

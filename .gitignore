@@ -9,6 +9,11 @@ dist/
 playwright-report/
 test-results/
 
+# Local SQLite fallback
+data/
+*.sqlite
+*.sqlite3
+
 # Python
 .venv/
 __pycache__/

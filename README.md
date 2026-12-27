@@ -1,6 +1,8 @@
-# Musico
+# Musicly
 
-An AI-assisted browser music studio for generating MIDI melodies, exploring `music21` chord progressions, separating stems via async background jobs, and arranging tracks with Tone.js playback and `.mid` export.
+Musicly is a browser music studio for composing, arranging, and playing original tracks. The Vue 3 + Tone.js frontend and FastAPI + `music21` backend generate MIDI melodies, suggest chord progressions, and export MIDI, MusicXML, and JSON. Optional AI keys stay optional: the built-in theory and groove generators work with zero paid credentials.
+
+The repository still contains the earlier Musico service layout (`api/`, `web/`, `worker/`) so existing Postgres, Alembic, and CI workflows keep working.
 
 ## Architecture
 

@@ -798,6 +798,12 @@ onUnmounted(() => {
   font-size: 0.95rem;
 }
 
+@media (max-width: 420px) {
+  .daw-shell {
+    min-height: 100vh;
+  }
+}
+
 @media (max-width: 900px) {
   .daw-shell {
     height: auto;

@@ -1,9 +1,10 @@
 import { defineStore } from "pinia";
 import { ref } from "vue";
 
+import { getApiBaseUrl } from "../lib/api";
+
 export type HealthStatus = "idle" | "loading" | "ok" | "error";
 
-const DEFAULT_API_URL = "http://localhost:8000";
 export const HEALTH_CHECK_TIMEOUT_MS = 12_000;
 
 export const useHealthStore = defineStore("health", () => {
@@ -11,7 +12,7 @@ export const useHealthStore = defineStore("health", () => {
   const service = ref<string | null>(null);
   const errorMessage = ref<string | null>(null);
 
-  const apiBaseUrl = (import.meta.env.VITE_API_URL || DEFAULT_API_URL).replace(/\/+$/, "");
+  const apiBaseUrl = getApiBaseUrl();
 
   async function checkHealth(): Promise<void> {
     status.value = "loading";

@@ -1,21 +1,26 @@
 import logging
 import threading
 import time
+from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from musico_api import __version__
+from musico_api.bootstrap import ensure_schema
 from musico_api.config import Settings, get_settings
 from musico_api.db import check_database
 from musico_api.observability import configure_logging, init_sentry
-from musico_api.routers import admin, ai, assets, daw, jobs, me, projects, timeline
+from musico_api.routers import admin, ai, assets, daw, jobs, me, projects, session, studio, timeline
 from musico_api.security import SecurityMiddleware, SecurityState
 
 logger = logging.getLogger(__name__)
 
 _DB_CHECK_TTL_S = 10.0
+_SPA_SKIP_PREFIXES = ("/api/", "/healthz", "/readyz", "/docs", "/redoc", "/openapi.json")
 
 
 class _DbHealth:
@@ -43,23 +48,42 @@ class _DbHealth:
             return self._status
 
 
+def _frontend_dist(settings: Settings) -> Path | None:
+    raw = (settings.frontend_dist_dir or "").strip()
+    if raw:
+        path = Path(raw)
+        return path if path.is_dir() else None
+    fallback = Path(__file__).resolve().parents[2] / "web" / "dist"
+    return fallback if fallback.is_dir() else None
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     configure_logging(cfg.log_level, cfg.log_format)
     init_sentry(
         cfg.sentry_dsn,
         environment=cfg.app_env,
-        release=f"musico-api@{__version__}",
+        release=f"musicly-api@{__version__}",
         traces_sample_rate=cfg.sentry_traces_sample_rate,
     )
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if cfg.database_url:
+            try:
+                ensure_schema(cfg)
+            except Exception:
+                logger.exception("Failed to ensure database schema")
+        yield
+
     docs_enabled = cfg.api_docs_enabled
     application = FastAPI(
-        title="Musico API",
+        title="Musicly API",
         version=__version__,
         docs_url="/docs" if docs_enabled else None,
         redoc_url="/redoc" if docs_enabled else None,
         openapi_url="/openapi.json" if docs_enabled else None,
+        lifespan=lifespan,
     )
     application.state.settings = cfg
     application.state.security = SecurityState(cfg)
@@ -119,6 +143,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             content={"status": "ready" if ready else "not_ready", "db": db_status},
         )
 
+    application.include_router(session.router, prefix="/api")
+    application.include_router(studio.router, prefix="/api")
     application.include_router(me.router, prefix="/api")
     application.include_router(projects.router, prefix="/api")
     application.include_router(timeline.router, prefix="/api")
@@ -127,6 +153,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(assets.router, prefix="/api")
     application.include_router(jobs.router, prefix="/api")
     application.include_router(admin.router, prefix="/api")
+
+    dist = _frontend_dist(cfg)
+    if dist is not None:
+        assets_dir = dist / "assets"
+        if assets_dir.is_dir():
+            application.mount("/assets", StaticFiles(directory=assets_dir), name="frontend-assets")
+
+        @application.exception_handler(404)
+        async def spa_fallback(request: Request, exc: HTTPException):
+            path = request.url.path
+            if path.startswith(_SPA_SKIP_PREFIXES) or path in {"/healthz", "/readyz"}:
+                return JSONResponse(status_code=404, content={"detail": exc.detail})
+            relative = path.lstrip("/")
+            candidate = (dist / relative).resolve() if relative else dist / "index.html"
+            try:
+                candidate.relative_to(dist.resolve())
+            except ValueError:
+                return JSONResponse(status_code=404, content={"detail": "Not found."})
+            if relative and candidate.is_file():
+                return FileResponse(candidate)
+            index = dist / "index.html"
+            if index.is_file():
+                return FileResponse(index)
+            return JSONResponse(status_code=404, content={"detail": "Frontend build is missing."})
 
     return application
 

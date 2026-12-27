@@ -2,6 +2,18 @@ import * as Tone from "tone";
 
 import type { MixerEffectSlot, MixerEffectType, MixerInsert, MixerSendRoute } from "../api";
 import { SILENT_METER, StereoMeterTap, type StereoMeterReading } from "./meterWorklet";
+import {
+  DARK_CUTOFF_MAX_HZ,
+  DARK_CUTOFF_MIN_HZ,
+  readMasterDarkTone,
+  type MasterDarkTone,
+} from "./darkTone";
+import {
+  createFxReturnDamper,
+  createMasterWarmthChain,
+  createTrackToneFilter,
+  type MasterWarmthChain,
+} from "./warmth";
 
 export const MAX_FX_SLOTS = 6;
 
@@ -190,6 +202,71 @@ export const FX_CATALOG: FxCatalogEntry[] = [
     ],
   },
   {
+    type: "darktone",
+    label: "Dark Tone",
+    category: "Tone & Filter",
+    defaultWet: 0.28,
+    defaultParams: {
+      cutoffHz: 720,
+      lfoEnabled: 1,
+      lfoRateHz: 0.16,
+      lfoDepthHz: 220,
+      lowMidDb: 3.5,
+      lofi: 0.28,
+      reverbDampHz: 1600,
+      reverbSend: 0.32,
+      sweepPreset: "underwater-drop",
+    },
+    paramSpecs: [
+      {
+        key: "cutoffHz",
+        label: "Cutoff",
+        min: 400,
+        max: 12000,
+        step: 20,
+        defaultValue: 720,
+        unit: "Hz",
+      },
+      {
+        key: "lfoRateHz",
+        label: "LFO Rate",
+        min: 0.04,
+        max: 2,
+        step: 0.02,
+        defaultValue: 0.16,
+        unit: "Hz",
+      },
+      {
+        key: "lfoDepthHz",
+        label: "LFO Depth",
+        min: 0,
+        max: 1200,
+        step: 10,
+        defaultValue: 220,
+        unit: "Hz",
+      },
+      {
+        key: "lowMidDb",
+        label: "Low-Mid",
+        min: 0,
+        max: 8,
+        step: 0.5,
+        defaultValue: 3.5,
+        unit: "dB",
+      },
+      { key: "lofi", label: "Lo-Fi", min: 0, max: 1, step: 0.02, defaultValue: 0.28 },
+      {
+        key: "reverbDampHz",
+        label: "Verb Damp",
+        min: 1000,
+        max: 4000,
+        step: 50,
+        defaultValue: 1600,
+        unit: "Hz",
+      },
+    ],
+  },
+  {
     type: "bitcrusher",
     label: "Bitcrusher / Lo-Fi",
     category: "Drive & Lo-Fi",
@@ -290,16 +367,16 @@ export const FX_CATALOG: FxCatalogEntry[] = [
     label: "Lush Reverb",
     category: "Space",
     defaultWet: 0.35,
-    defaultParams: { roomSize: 0.72, dampening: 3200 },
+    defaultParams: { roomSize: 0.64, dampening: 2600 },
     paramSpecs: [
-      { key: "roomSize", label: "Size", min: 0.05, max: 0.98, step: 0.02, defaultValue: 0.72 },
+      { key: "roomSize", label: "Size", min: 0.05, max: 0.98, step: 0.02, defaultValue: 0.64 },
       {
         key: "dampening",
         label: "Damp",
         min: 400,
         max: 10000,
         step: 100,
-        defaultValue: 3200,
+        defaultValue: 2600,
         unit: "Hz",
       },
     ],
@@ -436,6 +513,7 @@ interface InsertBusNodes {
   fxChain: FxNodeHandle[];
   fxSlotIds: string[];
   fxSignature: string;
+  trackTone: Tone.Filter | null;
   widener: Tone.StereoWidener;
   panner: Tone.Panner;
   fader: Tone.Gain;
@@ -457,6 +535,35 @@ function buildQuantizerCurve(bits: number): Float32Array {
     curve[i] = Math.round(x * steps) / steps;
   }
   return curve;
+}
+
+function wrapSpaceEffect(
+  node: Tone.ToneAudioNode,
+  kind: "reverb" | "delay",
+  update: (slot: MixerEffectSlot) => void,
+): FxNodeHandle {
+  const damper = createFxReturnDamper(kind);
+  node.connect(damper);
+  return {
+    input: node,
+    output: damper,
+    primaryNode: node as unknown as Record<string, unknown>,
+    update,
+    dispose: () => {
+      try {
+        node.disconnect();
+        node.dispose();
+      } catch {
+        // ignore
+      }
+      try {
+        damper.disconnect();
+        damper.dispose();
+      } catch {
+        // ignore
+      }
+    },
+  };
 }
 
 function wrapSingleNode(
@@ -606,17 +713,34 @@ function createToneEffectHandle(slot: MixerEffectSlot): FxNodeHandle {
       });
     }
     case "reverb": {
-      const verb = new Tone.Freeverb({
-        roomSize: Math.max(0.05, Math.min(0.98, Number(p.roomSize ?? 0.72))),
-        dampening: Math.max(400, Math.min(12000, Number(p.dampening ?? 3200))),
+      // Freeverb's comb-filter bank froze Chromium once a send was active.
+      // A single feedback delay plus the existing return damper stays responsive
+      // and still lets dampening darken the tail down to 1–2 kHz.
+      const verb = new Tone.FeedbackDelay({
+        delayTime: 0.19,
+        feedback: Math.max(0.05, Math.min(0.82, Number(p.roomSize ?? 0.64) * 0.8)),
         wet: Math.max(0, Math.min(1, slot.wet)),
       });
-      return wrapSingleNode(verb, (s) => {
+      const handle = wrapSpaceEffect(verb, "reverb", (s) => {
         const sp = s.params ?? {};
-        verb.roomSize.value = Math.max(0.05, Math.min(0.98, Number(sp.roomSize ?? 0.72)));
-        verb.dampening = Math.max(400, Math.min(12000, Number(sp.dampening ?? 3200)));
+        verb.feedback.value = Math.max(0.05, Math.min(0.82, Number(sp.roomSize ?? 0.64) * 0.8));
         verb.wet.value = Math.max(0, Math.min(1, s.wet));
       });
+      const applyDamp = (slot: MixerEffectSlot) => {
+        const damp = Math.max(1000, Math.min(4000, Number(slot.params?.dampening ?? 2600)));
+        try {
+          (handle.output as Tone.Filter).frequency.value = damp;
+        } catch {
+          // ignore
+        }
+      };
+      const baseUpdate = handle.update;
+      handle.update = (slot) => {
+        baseUpdate(slot);
+        applyDamp(slot);
+      };
+      applyDamp(slot);
+      return handle;
     }
     case "delay": {
       const del = new Tone.PingPongDelay({
@@ -624,7 +748,7 @@ function createToneEffectHandle(slot: MixerEffectSlot): FxNodeHandle {
         feedback: Math.max(0, Math.min(0.9, Number(p.feedback ?? 0.35))),
         wet: Math.max(0, Math.min(1, slot.wet)),
       });
-      return wrapSingleNode(del, (s) => {
+      return wrapSpaceEffect(del, "delay", (s) => {
         const sp = s.params ?? {};
         del.delayTime.value = Math.max(0.02, Math.min(1, Number(sp.delayTime ?? 0.25)));
         del.feedback.value = Math.max(0, Math.min(0.9, Number(sp.feedback ?? 0.35)));
@@ -700,6 +824,12 @@ function createToneEffectHandle(slot: MixerEffectSlot): FxNodeHandle {
         dist.wet.value = Math.max(0, Math.min(1, s.wet));
       });
     }
+    case "darktone": {
+      // Settings carrier only. The steep master low-pass, LFO, and low-mid shelf
+      // live on the dedicated master dark chain so this slot stays a unity pass-through.
+      const pass = new Tone.Gain(1);
+      return wrapSingleNode(pass, () => undefined);
+    }
     case "bitcrusher":
       return createBitcrusherHandle(slot);
   }
@@ -707,36 +837,146 @@ function createToneEffectHandle(slot: MixerEffectSlot): FxNodeHandle {
 
 export class MixerGraph {
   private readonly buses = new Map<number, InsertBusNodes>();
-  private masterSafetyLimiter: Tone.Limiter | null = null;
+  private masterWarmth: MasterWarmthChain | null = null;
+  private darkInput: Tone.Gain | null = null;
+  private darkLowMid: Tone.Filter | null = null;
+  private darkFilter: Tone.Filter | null = null;
+  private darkLofi: Tone.Filter | null = null;
+  private darkBreathTimer: number | null = null;
+  private darkBreathDepth = 0;
+  private darkBreathRate = 0.16;
+  private darkBreathBase = DARK_CUTOFF_MAX_HZ;
   private initialized = false;
 
   private ensureInitialized(): void {
     if (this.initialized || typeof window === "undefined") return;
     this.initialized = true;
-    this.masterSafetyLimiter = new Tone.Limiter(-0.3).toDestination();
+    this.masterWarmth = createMasterWarmthChain();
+    this.masterWarmth.output.toDestination();
+    this.darkInput = new Tone.Gain(1);
+    this.darkInput.connect(this.masterWarmth.input);
     for (let i = 0; i <= 16; i++) {
       this.createBus(i);
     }
   }
 
+  private masterDestination(): Tone.ToneAudioNode {
+    return this.darkInput ?? this.masterWarmth?.input ?? Tone.getDestination();
+  }
+
+  private ensureDarkNodes(): void {
+    if (this.darkFilter || !this.darkInput || !this.masterWarmth) return;
+    this.darkLowMid = new Tone.Filter({ type: "lowshelf", frequency: 320, gain: 0 });
+    this.darkFilter = new Tone.Filter({
+      type: "lowpass",
+      frequency: DARK_CUTOFF_MAX_HZ,
+      rolloff: -24,
+      Q: 0.7,
+    });
+    this.darkLofi = new Tone.Filter({
+      type: "lowpass",
+      frequency: 14000,
+      rolloff: -12,
+      Q: 0.6,
+    });
+    try {
+      this.darkInput.disconnect();
+    } catch {
+      // ignore
+    }
+    this.darkInput.connect(this.darkLowMid);
+    this.darkLowMid.connect(this.darkFilter);
+    this.darkFilter.connect(this.darkLofi);
+    this.darkLofi.connect(this.masterWarmth.input);
+  }
+
+  private stopDarkBreath(): void {
+    if (this.darkBreathTimer !== null) {
+      window.clearInterval(this.darkBreathTimer);
+      this.darkBreathTimer = null;
+    }
+  }
+
+  private startDarkBreath(): void {
+    if (this.darkBreathTimer !== null || typeof window === "undefined") return;
+    const started = performance.now();
+    this.darkBreathTimer = window.setInterval(() => {
+      if (!this.darkFilter || this.darkBreathDepth <= 1) return;
+      const phase = ((performance.now() - started) / 1000) * this.darkBreathRate * Math.PI * 2;
+      const next = this.darkBreathBase + Math.sin(phase) * this.darkBreathDepth;
+      this.darkFilter.frequency.value = Math.max(
+        DARK_CUTOFF_MIN_HZ,
+        Math.min(DARK_CUTOFF_MAX_HZ, next),
+      );
+    }, 120);
+  }
+
+  applyMasterDarkTone(settings: MasterDarkTone): void {
+    if (!settings.enabled) {
+      this.stopDarkBreath();
+      return;
+    }
+    this.ensureDarkNodes();
+    if (!this.darkFilter || !this.darkLowMid || !this.darkLofi) return;
+    const cutoff = Math.max(DARK_CUTOFF_MIN_HZ, Math.min(DARK_CUTOFF_MAX_HZ, settings.cutoffHz));
+    this.darkBreathBase = cutoff;
+    this.darkBreathRate = settings.lfoRateHz;
+    this.darkBreathDepth = settings.lfoEnabled ? settings.lfoDepthHz : 0;
+    this.darkFilter.frequency.value = cutoff;
+    this.darkLowMid.gain.value = settings.lowMidDb;
+    this.darkLofi.frequency.value = Math.max(1800, 14000 - settings.lofi * 11000);
+    if (this.darkBreathDepth > 1) this.startDarkBreath();
+    else this.stopDarkBreath();
+  }
+
+  setDarkCutoff(hz: number, time?: number, rampDurationSec?: number, rampToHz?: number): void {
+    this.ensureDarkNodes();
+    if (!this.darkFilter) return;
+    const clampHz = (value: number) =>
+      Math.max(DARK_CUTOFF_MIN_HZ, Math.min(DARK_CUTOFF_MAX_HZ, value));
+    const next = clampHz(hz);
+    this.darkBreathBase = next;
+    try {
+      if (time !== undefined) {
+        this.darkFilter.frequency.setValueAtTime(next, time);
+        if (rampDurationSec && rampDurationSec > 0.002 && rampToHz !== undefined) {
+          this.darkFilter.frequency.linearRampToValueAtTime(
+            clampHz(rampToHz),
+            time + rampDurationSec,
+          );
+        }
+      } else {
+        this.darkFilter.frequency.value = next;
+      }
+    } catch {
+      this.darkFilter.frequency.value = next;
+    }
+  }
+
   private createBus(insertIndex: number): InsertBusNodes {
     const input = new Tone.Gain(1);
+    const trackTone = insertIndex === 0 ? null : createTrackToneFilter();
     const widener = new Tone.StereoWidener(0.5); // 0.5 = normal 1.0 stereo width
     const panner = new Tone.Panner(0);
     const fader = new Tone.Gain(0.85);
 
-    input.connect(widener);
+    if (trackTone) {
+      input.connect(trackTone);
+      trackTone.connect(widener);
+    } else {
+      input.connect(widener);
+    }
     widener.connect(panner);
     panner.connect(fader);
 
     if (insertIndex === 0) {
-      fader.connect(this.masterSafetyLimiter ?? Tone.getDestination());
+      fader.connect(this.masterDestination());
     } else {
       const master = this.buses.get(0);
       if (master) {
         fader.connect(master.input);
       } else {
-        fader.connect(this.masterSafetyLimiter ?? Tone.getDestination());
+        fader.connect(this.masterDestination());
       }
     }
 
@@ -756,6 +996,7 @@ export class MixerGraph {
       fxChain: [],
       fxSlotIds: [],
       fxSignature: "",
+      trackTone,
       widener,
       panner,
       fader,
@@ -777,6 +1018,7 @@ export class MixerGraph {
     if (typeof window === "undefined") return;
     this.ensureInitialized();
     if (validateSendGraph(inserts) !== null) return;
+    this.applyMasterDarkTone(readMasterDarkTone(inserts));
 
     const anySolo = inserts.some((ins) => ins.insert_index > 0 && ins.solo);
 
@@ -844,7 +1086,11 @@ export class MixerGraph {
         // Skip effect if WebAudio node fails in headless environment
       }
     }
-    cursor.connect(bus.widener);
+    if (bus.trackTone) {
+      cursor.connect(bus.trackTone);
+    } else {
+      cursor.connect(bus.widener);
+    }
   }
 
   private syncBusSends(sourceIndex: number, bus: InsertBusNodes, sends: MixerSendRoute[]): void {
@@ -960,6 +1206,8 @@ export class MixerGraph {
           Math.max(0, Math.min(1, value * 0.5)),
           rampToValue !== undefined ? Math.max(0, Math.min(1, rampToValue * 0.5)) : undefined,
         );
+      } else if (paramPath === "filterCutoff" || paramPath === "cutoffHz") {
+        this.setDarkCutoff(value, time, rampDurationSec, rampToValue);
       }
       return;
     }

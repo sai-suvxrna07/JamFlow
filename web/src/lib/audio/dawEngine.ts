@@ -4,8 +4,10 @@ import type { AutomationClip, Channel, MixerInsert, Pattern, PlaylistLane } from
 import { compileSongAutomationEvents } from "./automationScheduler";
 import { ChannelVoicePool } from "./instruments";
 import type { StereoMeterReading } from "./meterWorklet";
+import { expandHalfTimeEvents, expandSubOctaveEvents } from "./darkTone";
 import { mixerGraph } from "./mixerGraph";
 import type { InstrumentPreset } from "./presets";
+import { createMasterWarmthChain, type MasterWarmthChain } from "./warmth";
 import {
   compilePatternSchedule,
   compileSongSchedule,
@@ -27,7 +29,7 @@ export interface SongLoopRange {
 class DawAudioEngine {
   private readonly voicePool = new ChannelVoicePool();
   private masterCompressor: Tone.Compressor | null = null;
-  private masterLimiter: Tone.Limiter | null = null;
+  private masterWarmth: MasterWarmthChain | null = null;
   private metronomeSynth: Tone.MembraneSynth | null = null;
   private metronomeEventId: number | null = null;
   private scheduledEventIds: number[] = [];
@@ -41,8 +43,9 @@ class DawAudioEngine {
 
   private ensureMasterBus(): void {
     if (typeof window === "undefined") return;
-    if (!this.masterLimiter) {
-      this.masterLimiter = new Tone.Limiter(-0.5).toDestination();
+    if (!this.masterWarmth) {
+      this.masterWarmth = createMasterWarmthChain();
+      this.masterWarmth.output.toDestination();
     }
     if (!this.masterCompressor) {
       this.masterCompressor = new Tone.Compressor({
@@ -50,7 +53,7 @@ class DawAudioEngine {
         ratio: 3,
         attack: 0.01,
         release: 0.15,
-      }).connect(this.masterLimiter);
+      }).connect(this.masterWarmth.input);
       this.voicePool.setDestinationResolver((insertIdx) => mixerGraph.getInsertInput(insertIdx));
     }
   }
@@ -158,7 +161,13 @@ class DawAudioEngine {
     transport.loopEnd = this.loopBeats * secPerBeat;
     transport.seconds = 0;
 
-    const events = compilePatternSchedule(pattern, channels, projectSwing);
+    const baseEvents = compilePatternSchedule(pattern, channels, projectSwing);
+    const events = [
+      ...expandSubOctaveEvents(baseEvents, channels),
+      ...expandHalfTimeEvents(baseEvents, channels, this.loopBeats).filter(
+        (ev) => !baseEvents.includes(ev),
+      ),
+    ];
     for (const ev of events) {
       const eventSec = ev.beat * secPerBeat;
       const durationSec = Math.max(0.04, ev.durationBeats * secPerBeat);
@@ -192,7 +201,13 @@ class DawAudioEngine {
     transport.loopEnd = this.loopBeats * secPerBeat;
 
     this.clearScheduledEvents();
-    const events = compilePatternSchedule(pattern, channels, projectSwing);
+    const baseEvents = compilePatternSchedule(pattern, channels, projectSwing);
+    const events = [
+      ...expandSubOctaveEvents(baseEvents, channels),
+      ...expandHalfTimeEvents(baseEvents, channels, this.loopBeats).filter(
+        (ev) => !baseEvents.includes(ev),
+      ),
+    ];
     for (const ev of events) {
       const eventSec = ev.beat * secPerBeat;
       const durationSec = Math.max(0.04, ev.durationBeats * secPerBeat);
@@ -240,7 +255,7 @@ class DawAudioEngine {
     const clampedStart = Math.max(0, Math.min(startBeat, this.loopBeats - 0.1));
     transport.seconds = clampedStart * secPerBeat;
 
-    this.scheduleSongEvents(schedule, secPerBeat);
+    this.scheduleSongEvents(schedule, channels, secPerBeat);
     this.scheduleAutomationEvents(
       lanes,
       automationClips,
@@ -283,7 +298,7 @@ class DawAudioEngine {
 
     this.clearScheduledEvents();
     mixerGraph.cancelAutomationSchedules();
-    this.scheduleSongEvents(schedule, secPerBeat);
+    this.scheduleSongEvents(schedule, channels, secPerBeat);
     this.scheduleAutomationEvents(
       lanes,
       automationClips,
@@ -324,10 +339,17 @@ class DawAudioEngine {
 
   private scheduleSongEvents(
     schedule: ReturnType<typeof compileSongSchedule>,
+    channels: Channel[],
     secPerBeat: number,
   ): void {
     const transport = Tone.getTransport();
-    for (const ev of schedule.notes) {
+    const notes = [
+      ...expandSubOctaveEvents(schedule.notes, channels),
+      ...expandHalfTimeEvents(schedule.notes, channels, schedule.totalBeats).filter(
+        (ev) => !schedule.notes.includes(ev),
+      ),
+    ];
+    for (const ev of notes) {
       const eventSec = ev.beat * secPerBeat;
       const durationSec = Math.max(0.04, ev.durationBeats * secPerBeat);
       const id = transport.schedule((time) => {

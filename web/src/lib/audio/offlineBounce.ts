@@ -2,13 +2,32 @@ import * as Tone from "tone";
 
 import type { AutomationClip, Channel, MixerInsert, Pattern, PlaylistLane } from "../api";
 import { compileSongAutomationEvents, resolveAutomatedParamAtBeat } from "./automationScheduler";
+import {
+  expandHalfTimeEvents,
+  expandSubOctaveEvents,
+  readChannelDarkTone,
+  readMasterDarkTone,
+} from "./darkTone";
 import { getChannelPreset } from "./presets";
+import { createMasterWarmthChain, fallbackSynthCutoffHz } from "./warmth";
 import {
   compilePatternSchedule,
   compileSongSchedule,
   type ScheduledNoteEvent,
   stepCountToBeats,
 } from "./scheduler";
+
+/** One-pole low-pass so software bounces share the live master's warmer top end. */
+function applyWarmTopEnd(samples: Float32Array, sampleRate: number, cutoffHz = 9000): void {
+  const rc = 1 / (2 * Math.PI * cutoffHz);
+  const dt = 1 / Math.max(1, sampleRate);
+  const alpha = dt / (rc + dt);
+  let y = 0;
+  for (let i = 0; i < samples.length; i++) {
+    y += alpha * ((samples[i] ?? 0) - y);
+    samples[i] = y;
+  }
+}
 
 /**
  * Encodes stereo Float32 PCM channels (-1..+1) into a standard 16-bit signed PCM RIFF/WAVE file.
@@ -217,6 +236,7 @@ export function synthesizeEventsToStereoPcm(
         : isPadOrStrings
           ? Math.min(1, t / 0.08) * Math.min(1, (endFrame - f) / (sampleRate * 0.04 + 1))
           : Math.min(1, t / 0.01) * Math.min(1, (endFrame - f) / (sampleRate * 0.02 + 1));
+      const darkCh = ch ? readChannelDarkTone(ch) : null;
       const sample = isPerc
         ? Math.sin(2 * Math.PI * (freq * 0.35 * Math.exp(-t * 10) + 45) * t) * env
         : isSub
@@ -226,8 +246,13 @@ export function synthesizeEventsToStereoPcm(
               Math.sin(4 * Math.PI * freq * t) * 0.25 +
               Math.sin(6 * Math.PI * freq * t) * 0.1) *
             env;
-      left[f] = (left[f] ?? 0) + sample * gainL;
-      right[f] = (right[f] ?? 0) + sample * gainR;
+      const subSample =
+        darkCh && darkCh.subMix > 0.01 && !isPerc
+          ? Math.sin(2 * Math.PI * (freq * 0.5) * t) * env * darkCh.subMix * 0.7
+          : 0;
+      const voiced = sample + subSample;
+      left[f] = (left[f] ?? 0) + voiced * gainL;
+      right[f] = (right[f] ?? 0) + voiced * gainR;
     }
   }
 
@@ -235,6 +260,13 @@ export function synthesizeEventsToStereoPcm(
   for (let i = 0; i < totalFrames; i++) {
     left[i] = Math.tanh(left[i] ?? 0);
     right[i] = Math.tanh(right[i] ?? 0);
+  }
+  applyWarmTopEnd(left, sampleRate);
+  applyWarmTopEnd(right, sampleRate);
+  const dark = readMasterDarkTone(mixerInserts);
+  if (dark.enabled) {
+    applyWarmTopEnd(left, sampleRate, dark.cutoffHz);
+    applyWarmTopEnd(right, sampleRate, dark.cutoffHz);
   }
   return { left, right };
 }
@@ -283,6 +315,13 @@ export async function renderDawToWavBytes(options: BounceWavOptions): Promise<Ui
     }
   }
 
+  const baseEvents = events;
+  events = [
+    ...expandSubOctaveEvents(baseEvents, options.channels),
+    ...expandHalfTimeEvents(baseEvents, options.channels, totalBeats).filter(
+      (ev) => !baseEvents.includes(ev),
+    ),
+  ];
   const durationSec = Math.min(180, Math.max(1, totalBeats * secPerBeat + 0.35));
 
   // Attempt Tone.Offline rendering first in real browser environments
@@ -295,8 +334,23 @@ export async function renderDawToWavBytes(options: BounceWavOptions): Promise<Ui
 
       const audioBuffer = await Tone.Offline(
         ({ transport }) => {
-          const limiter = new Tone.Limiter(-0.5).toDestination();
-          const masterGain = new Tone.Gain(masterVol).connect(limiter);
+          const warmth = createMasterWarmthChain();
+          warmth.output.toDestination();
+          const dark = readMasterDarkTone(options.mixerInserts);
+          const darkFilter = new Tone.Filter({
+            type: "lowpass",
+            frequency: dark.enabled ? dark.cutoffHz : 12000,
+            rolloff: -24,
+            Q: 0.7,
+          }).connect(warmth.input);
+          const lowMid = new Tone.Filter({
+            type: "lowshelf",
+            frequency: 320,
+            gain: dark.enabled ? dark.lowMidDb : 0,
+          }).connect(darkFilter);
+          const masterGain = new Tone.Gain(masterVol).connect(lowMid);
+          void darkFilter;
+          void lowMid;
           const insertGainByIdx = new Map<number, Tone.Gain>();
           const insertPanByIdx = new Map<number, Tone.Panner>();
           const channelGainById = new Map<string, Tone.Gain>();
@@ -321,27 +375,40 @@ export async function renderDawToWavBytes(options: BounceWavOptions): Promise<Ui
             channelPanById.set(ch.id, chPan);
             channelGainById.set(ch.id, chGain);
             const preset = getChannelPreset(ch);
+            const waveform =
+              typeof ch.instrument_json?.waveform === "string" ? ch.instrument_json.waveform : null;
             const oscType =
               preset?.category === "bass_808"
                 ? "sine"
                 : preset?.category === "pianos_keys"
                   ? "triangle"
-                  : ch.kind === "synth"
-                    ? "sawtooth"
-                    : "triangle";
+                  : waveform === "sine" ||
+                      waveform === "triangle" ||
+                      waveform === "sawtooth" ||
+                      waveform === "square"
+                    ? waveform
+                    : ch.kind === "synth"
+                      ? "triangle"
+                      : "triangle";
             const isPercussive =
               ch.kind === "sampler" || ch.kind === "drum_kit" || preset?.category === "drums_perc";
             const isSlow =
               preset?.category === "strings_orchestral" || Boolean(preset?.id.includes("pad"));
+            const tone = new Tone.Filter({
+              type: "lowpass",
+              frequency: isPercussive ? 7200 : fallbackSynthCutoffHz(oscType),
+              Q: 0.75,
+              rolloff: -12,
+            }).connect(chGain);
             const synth = new Tone.PolySynth(Tone.Synth, {
               oscillator: { type: oscType },
               envelope: {
-                attack: isPercussive ? 0.003 : isSlow ? 0.12 : 0.015,
-                decay: isPercussive ? 0.14 : 0.25,
-                sustain: isPercussive ? 0.05 : isSlow ? 0.75 : 0.45,
-                release: isSlow ? 0.5 : 0.18,
+                attack: isPercussive ? 0.003 : isSlow ? 0.12 : 0.028,
+                decay: isPercussive ? 0.14 : 0.28,
+                sustain: isPercussive ? 0.05 : isSlow ? 0.75 : 0.42,
+                release: isSlow ? 0.5 : 0.32,
               },
-            }).connect(chGain);
+            }).connect(tone);
             synthByCh.set(ch.id, synth);
           }
 
@@ -369,6 +436,11 @@ export async function renderDawToWavBytes(options: BounceWavOptions): Promise<Ui
                 } | null = null;
                 if (aev.targetType === "master" && aev.paramPath === "volume") {
                   param = masterGain.gain;
+                } else if (
+                  aev.targetType === "master" &&
+                  (aev.paramPath === "filterCutoff" || aev.paramPath === "cutoffHz")
+                ) {
+                  param = darkFilter.frequency;
                 } else if (aev.targetType === "mixer_insert") {
                   const idx = Number.parseInt(aev.targetId, 10);
                   if (aev.paramPath === "volume") param = insertGainByIdx.get(idx)?.gain ?? null;

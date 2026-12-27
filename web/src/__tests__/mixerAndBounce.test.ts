@@ -55,7 +55,8 @@ describe("Mixer DAG sends & FX rack helpers", () => {
     const moved = reorderEffects(original, 2, 0);
     expect(moved.map((s) => s.type)).toEqual(["compressor", "eq3", "delay"]);
     expect(original.map((s) => s.type)).toEqual(["eq3", "delay", "compressor"]);
-    expect(FX_CATALOG.length).toBe(12);
+    expect(FX_CATALOG.length).toBe(13);
+    expect(FX_CATALOG.map((e) => e.type)).toContain("darktone");
     expect(FX_CATALOG.map((e) => e.type)).toEqual(
       expect.arrayContaining([
         "eq3",

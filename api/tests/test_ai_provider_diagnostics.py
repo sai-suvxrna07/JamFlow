@@ -885,7 +885,8 @@ def test_openai_model_fallback_on_model_not_found(
     assert item["model_requested"] == "gpt-nonexistent-premium"
     assert item["model_used"] == "gpt-4.1-mini"
     assert item["key_well_formed"] is True
-    assert item["key_prefix"] in {"sk-proj", "sk-proj-"}
+    assert item["key_prefix"] is None
+    assert item["key_length"] is None
     assert openai_key not in resp.text
     assert "gpt-nonexistent-premium" in seen_models
     assert "gpt-4.1-mini" in seen_models

@@ -22,7 +22,7 @@ export function exportTracksToMidiBytes(
   tracks: Track[],
 ): Uint8Array {
   const midi = new Midi();
-  midi.header.name = projectTitle || "Musico Sketch";
+  midi.header.name = projectTitle || "Musicly Sketch";
   midi.header.setTempo(bpm);
 
   const [num, den] = parseTimeSignature(timeSignature);
@@ -68,7 +68,7 @@ export function exportSongToMidiBytes(
   projectSwing = 0,
 ): Uint8Array {
   const midi = new Midi();
-  midi.header.name = projectTitle || "Musico Song";
+  midi.header.name = projectTitle || "Musicly Song";
   midi.header.setTempo(bpm);
 
   const [num, den] = parseTimeSignature(timeSignature);

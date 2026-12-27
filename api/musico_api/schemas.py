@@ -680,6 +680,7 @@ MixerEffectType = Literal[
     "tremolo",
     "distortion",
     "bitcrusher",
+    "darktone",
 ]
 
 

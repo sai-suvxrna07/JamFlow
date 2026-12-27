@@ -119,10 +119,10 @@ export const useTimelineStore = defineStore("timeline", () => {
 
   function requireToken(): string {
     const auth = useAuthStore();
-    if (!auth.accessToken) {
+    if (!auth.isAuthenticated) {
       throw new Error("You must be signed in to open the studio.");
     }
-    return auth.accessToken;
+    return auth.accessToken ?? "";
   }
 
   async function loadTimeline(projectId: string): Promise<void> {

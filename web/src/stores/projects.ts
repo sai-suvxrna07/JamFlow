@@ -5,6 +5,7 @@ import {
   createProject as apiCreateProject,
   deleteProject as apiDeleteProject,
   listProjects as apiListProjects,
+  seedStarterProjects as apiSeedStarterProjects,
   updateProject as apiUpdateProject,
   type Project,
   type ProjectCreateInput,
@@ -20,10 +21,10 @@ export const useProjectsStore = defineStore("projects", () => {
 
   function requireToken(): string {
     const auth = useAuthStore();
-    if (!auth.accessToken) {
+    if (!auth.isAuthenticated) {
       throw new Error("You must be signed in to manage projects.");
     }
-    return auth.accessToken;
+    return auth.accessToken ?? "";
   }
 
   async function fetchProjects(): Promise<void> {
@@ -31,7 +32,8 @@ export const useProjectsStore = defineStore("projects", () => {
     error.value = null;
     try {
       const token = requireToken();
-      projects.value = await apiListProjects(token);
+      const listed = await apiListProjects(token);
+      projects.value = listed.length === 0 ? await apiSeedStarterProjects(token) : listed;
     } catch (err) {
       error.value = err instanceof Error ? err.message : "Failed to load projects.";
     } finally {
