@@ -134,8 +134,13 @@ export const useAuthStore = defineStore("auth", () => {
       }
 
       const info = await fetchSessionInfo();
-      if (info.mode === "cursor" && info.authenticated) {
-        applyLocalSession(info, null);
+      if (info.mode === "cursor") {
+        authMode.value = "cursor";
+        if (info.authenticated) {
+          applyLocalSession(info, null);
+        } else {
+          error.value = "A signed-in studio session is required.";
+        }
         return;
       }
       if (info.mode === "supabase") {
@@ -147,6 +152,15 @@ export const useAuthStore = defineStore("auth", () => {
       error.value = err instanceof Error ? err.message : "Failed to initialize authentication.";
       if (!supabase) {
         try {
+          const info = await fetchSessionInfo();
+          if (info.mode === "cursor") {
+            authMode.value = "cursor";
+            if (info.authenticated) {
+              applyLocalSession(info, null);
+              error.value = null;
+            }
+            return;
+          }
           await startGuestSession();
           error.value = null;
         } catch (guestErr) {

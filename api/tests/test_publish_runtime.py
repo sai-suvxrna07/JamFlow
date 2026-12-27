@@ -114,3 +114,34 @@ def test_guest_session_can_seed_starters_export_and_serve_frontend(tmp_path: Pat
         )
         assert stolen.status_code == 404
     reset_engine()
+
+
+def test_cursor_publish_mode_rejects_guest_sessions(tmp_path: Path) -> None:
+    reset_engine()
+    settings = Settings(
+        _env_file=None,
+        app_env="test",
+        database_url=f"sqlite:///{tmp_path / 'cursor.sqlite'}",
+        db_rls_role=None,
+        guest_jwt_secret="musicly-test-guest-secret-32bytes!",
+        cursor_app_id="app_test_musicly",
+        cursor_app_identity_issuer="https://identity.example.test",
+        audit_db_enabled=False,
+        cors_origins="http://localhost:5173",
+        rate_limit_enabled=False,
+    )
+    with TestClient(create_app(settings)) as client:
+        session = client.get("/api/session")
+        assert session.status_code == 200
+        assert session.json()["mode"] == "cursor"
+        assert session.json()["authenticated"] is False
+
+        guest = client.post("/api/session/guest")
+        assert guest.status_code == 401
+
+        forged = client.get(
+            "/api/projects",
+            headers={"Authorization": "Bearer guest-token"},
+        )
+        assert forged.status_code == 401
+    reset_engine()

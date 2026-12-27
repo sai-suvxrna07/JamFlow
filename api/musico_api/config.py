@@ -265,12 +265,11 @@ def apply_runtime_defaults(settings: Settings) -> Settings:
     elif database_url != settings.database_url:
         updates["database_url"] = database_url
 
-    if not settings.guest_jwt_secret:
-        updates["guest_jwt_secret"] = secrets.token_urlsafe(32)
-
     cursor_app_id = (
         settings.cursor_app_id or (os.environ.get("CURSOR_APP_ID") or "").strip() or None
     )
+    if not settings.guest_jwt_secret and not cursor_app_id:
+        updates["guest_jwt_secret"] = secrets.token_urlsafe(32)
     cursor_issuer = (
         settings.cursor_app_identity_issuer
         or (os.environ.get("CURSOR_APP_IDENTITY_ISSUER") or "").strip()

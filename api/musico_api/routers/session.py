@@ -5,7 +5,7 @@ import uuid
 from typing import Annotated
 
 import jwt
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
 from musico_api.auth import (
@@ -77,6 +77,11 @@ def create_guest_session(
             email=identity.email,
         )
     mode = resolved_auth_mode(settings)
+    if mode == "cursor" or settings.cursor_app_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="A signed-in studio session is required.",
+        )
     if mode == "supabase":
         return SessionResponse(mode="supabase", authenticated=False)
     user_id = uuid.uuid4()

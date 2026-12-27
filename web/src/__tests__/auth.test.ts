@@ -63,4 +63,28 @@ describe("auth store", () => {
     expect(auth.accessToken).toBe("test-jwt-token");
     expect(auth.user?.email).toBe("sai@example.com");
   });
+
+  it("does not mint a guest session when the studio requires a signed-in viewer", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo) => {
+      const url = String(input);
+      if (url.endsWith("/api/session")) {
+        return new Response(JSON.stringify({ mode: "cursor", authenticated: false }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const auth = useAuthStore();
+    await auth.init();
+
+    expect(auth.initialized).toBe(true);
+    expect(auth.authMode).toBe("cursor");
+    expect(auth.isAuthenticated).toBe(false);
+    expect(
+      fetchMock.mock.calls.some((call) => String(call[0]).includes("/api/session/guest")),
+    ).toBe(false);
+  });
 });

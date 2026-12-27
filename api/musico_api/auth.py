@@ -166,17 +166,12 @@ def get_app_settings(request: Request) -> Settings:
 def _user_from_bearer(token: str, settings: Settings) -> AuthenticatedUser:
     mode = resolved_auth_mode(settings)
     errors: list[HTTPException] = []
-    if mode in {"guest", "auto"} or settings.guest_jwt_secret:
+    if mode == "guest":
         try:
-            header = jwt.get_unverified_header(token)
-            if header.get("alg") == "HS256":
-                try:
-                    return verify_guest_jwt(token, settings)
-                except HTTPException as exc:
-                    errors.append(exc)
-        except jwt.InvalidTokenError:
-            pass
-    if mode in {"supabase", "auto"} or supabase_auth_configured(settings):
+            return verify_guest_jwt(token, settings)
+        except HTTPException as exc:
+            errors.append(exc)
+    if mode in {"supabase", "auto"} or (mode != "cursor" and supabase_auth_configured(settings)):
         try:
             return verify_supabase_jwt(token, settings)
         except HTTPException as exc:
